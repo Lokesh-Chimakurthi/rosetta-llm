@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import assert_never
+from typing import Any, assert_never
 
 from rosetta.config import Config, ModelConfig, ProviderConfig
 
@@ -42,6 +42,26 @@ class Route:
                 return False
             case unreachable:
                 assert_never(unreachable)
+
+    def request_body(self, body: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """The final upstream body of an inference call, and the keys `drop_params` removed.
+
+        Precedence (top level only, right side wins): provider `request_defaults`, model `request_defaults`, the request, provider `request_overrides`, model `request_overrides`. Then every `drop_params` key of either is removed and recorded as `dropped_params`.
+
+        On a translated call `body` is the rendered request, so a field the
+        renderer always sets (Anthropic's `max_tokens`) wins over any default.
+        """
+        provider, model = self.provider, self.model
+        merged = {
+            **provider.request_defaults,
+            **(model.request_defaults if model else {}),
+            **body,
+            **provider.request_overrides,
+            **(model.request_overrides if model else {}),
+        }
+        drop = {*provider.drop_params, *(model.drop_params if model else ())}
+        dropped = sorted(drop & merged.keys())
+        return {key: value for key, value in merged.items() if key not in drop}, dropped
 
 
 class ModelNotFound(ValueError):

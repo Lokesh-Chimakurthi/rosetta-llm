@@ -52,8 +52,10 @@ class ConfigError(Exception):
 
 
 class _Table(BaseModel):
-    # hide_input_in_errors: a failing table's input holds literal secrets.
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    # strict: no coercion ("yes" is not true, "600" is not 600 — the YAML
+    # pitfall TOML was chosen to avoid). hide_input_in_errors: a failing
+    # table's input holds literal secrets.
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
 
 def _require_env(name: str) -> str:
@@ -142,7 +144,8 @@ class TlsConfig(_Table):
     verify: bool = True
     # A PEM bundle that replaces the system trust store (as SSL_CERT_FILE does);
     # include public roots in it if the provider needs them.
-    ca_bundle: Path | None = None
+    # strict=False: TOML has no path type, so a string is the only way to write one.
+    ca_bundle: Annotated[Path, Field(strict=False)] | None = None
 
     @model_validator(mode="after")
     def _check_bundle(self) -> TlsConfig:
@@ -164,7 +167,7 @@ class TlsConfig(_Table):
 class ProviderConfig(_RequestParams):
     format: Format
     base_url: str
-    api_key: SecretStr | None = None
+    api_key: Annotated[SecretStr, Field(min_length=1)] | None = None
     api_key_env: EnvVarName | None = None
     extra_headers: dict[str, str] = Field(default_factory=dict)
     # Header name -> environment variable holding its (secret) value.

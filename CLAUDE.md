@@ -162,7 +162,7 @@ forward_cache_control = false        # openai_chat only
 classifier_model = "<key>/<model>"   # timeout_seconds, max_output_tokens, builtin_rules, claude_cli, instructions_file
 ```
 
-- Every table is `extra="forbid"` with `hide_input_in_errors`; `load_config` raises `ConfigError` naming each failing key by dotted path.
+- Every table is `extra="forbid"`, `strict` (no type coercion; `ca_bundle` alone accepts a string path) and `hide_input_in_errors`; `load_config` raises `ConfigError` naming each failing key by dotted path.
 - Secrets resolve at load (`ProviderConfig.credential`, `.headers`, `ProxyConfig.resolved_api_keys()`); they live in private attributes, so `repr(config)` never shows them. Every named env var must be set and non-empty.
 - Legacy JSON (`.json`/`.jsonc`) is converted by `_convert_legacy` into the same `Config`, warning `config_deprecated` (and `config_field_ignored` for `models_ttl_seconds`). Removed in the next minor release.
 

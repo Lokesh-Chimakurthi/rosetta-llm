@@ -154,10 +154,22 @@ def test_toml_loads_without_warnings(tmp_path: Path) -> None:
             'models."chat/m".supports.tool: Extra inputs are not permitted',
         ),
         ({"proxy": {"api_key": ["k"]}}, "proxy.api_key: Extra inputs are not permitted"),
+        (
+            {"providers": {"chat": _CHAT}, "models": {"chat/m": {"supports": {"tools": "yes"}}}},
+            'models."chat/m".supports.tools: Input should be a valid boolean',
+        ),
+        (
+            {"providers": {"chat": {**_CHAT, "timeout": {"read": "600"}}}},
+            "providers.chat.timeout.read: Input should be a valid number",
+        ),
+        (
+            {"providers": {"chat": {**_CHAT, "api_key": ""}}},
+            "providers.chat.api_key: Value should have at least 1 item after validation, not 0",
+        ),
         ({"log-level": "info"}, "log-level: Extra inputs are not permitted"),
     ],
 )
-def test_unknown_key_is_rejected_by_its_dotted_path(
+def test_invalid_key_or_value_is_rejected_by_its_dotted_path(
     tmp_path: Path, data: dict[str, Any], line: str
 ) -> None:
     assert _error(tmp_path, data).splitlines() == [f"  {line}"]

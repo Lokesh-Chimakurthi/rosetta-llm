@@ -131,6 +131,7 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[providers.<key>] extra_headers` | `{}` | Headers added to every upstream request |
 | `[providers.<key>] extra_headers_env` | `{}` | Header name → variable holding its value; a header cannot be in both tables |
 | `[providers.<key>] forward_headers` | `["anthropic-*"]` for `anthropic`, `[]` otherwise | Inbound headers sent on; see [Headers forwarded upstream](#headers-forwarded-upstream) |
+| `[providers.<key>]` / `[models."<p>/<m>"]` `request_defaults`, `request_overrides`, `drop_params` | none | See [Request parameters](#request-parameters) |
 | `[providers.<key>] discover` | `false` | List the upstream's models on `/v1/models` |
 | `[providers.<key>] timeout` | `{ connect = 30, read = 600, pool = 10 }` | Seconds per phase; `write` defaults to `read`; `pool` is the wait for a free connection |
 | `[providers.<key>] limits` | `{ max_connections = 100, max_keepalive_connections = 20, keepalive_expiry = 5 }` | Connection pool; past `max_connections`, a request waits up to `timeout.pool`, then fails as a timeout |
@@ -146,6 +147,23 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 - A provider key matches `^[A-Za-z0-9_.-]+$`; `claude-code` is reserved. A `[models]` key is `<existing provider>/<model name>`.
 - Every variable named by `api_keys_env`, `api_key_env` or `extra_headers_env` must be set and non-empty, or startup fails naming it. Keys never appear in logs, `check` output or error messages.
 - A model needs no `[models]` entry to be used: any name is forwarded to a known provider. Without `discover`, `/v1/models` lists the provider's `[models]` entries; with it, the upstream's list, and the entries only configure those models.
+
+### Request parameters
+
+Providers and models can fill in, force or remove top-level fields of the request body Rosetta sends upstream, in the provider's own format — for example a `reasoning_effort` a gateway requires, or a `top_p` a model rejects:
+
+```toml
+[providers.gateway]
+request_defaults = { seed = 7 }          # used when the client sends no seed
+drop_params = ["top_p"]                  # removed whatever the client sends
+
+[models."gateway/kimi-k2.5"]
+request_overrides = { temperature = 0.6 } # replaces the client's value
+```
+
+- Precedence (top level only, right side wins): provider `request_defaults`, model `request_defaults`, the request, provider `request_overrides`, model `request_overrides`. Then every `drop_params` key of either is removed and recorded as `dropped_params`.
+- Applied to inference requests (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`; passthrough and translated, streaming or not), not to `count_tokens`, model discovery or the auto mode classifier.
+- `model` and `stream` cannot be set; `model`, `stream`, `messages` and `input` cannot be dropped.
 
 ### Migrating from JSON
 
@@ -439,7 +457,7 @@ With `log_completed`, each request also logs `request_completed` — at `info` f
 
 ### Debug
 
-Adds `upstream_request` and `upstream_response`; with `log_completed`, `request_completed` also carries `cache_read_tokens`, `cache_creation_tokens`, `reasoning_tokens`, `upstream_stop_reason`, `upstream_status`, `session_id` (from `x-claude-code-session-id`) and `dropped_fields`. `dropped_fields` lists, by name only, the request fields translation dropped because the target format doesn't define them, and `cache_control` when the target model does not accept prompt-cache breakpoints (see [Prompt caching](#prompt-caching)). Between Chat and Responses, Rosetta forwards only the fields both define the same way: `parallel_tool_calls`, `prompt_cache_key`, `prompt_cache_options`, `prompt_cache_retention`, `safety_identifier`, `service_tier` and `store`. It forwards none between Anthropic and either OpenAI format.
+Adds `upstream_request` and `upstream_response`; with `log_completed`, `request_completed` also carries `cache_read_tokens`, `cache_creation_tokens`, `reasoning_tokens`, `upstream_stop_reason`, `upstream_status`, `session_id` (from `x-claude-code-session-id`), `dropped_fields` and `dropped_params` (keys removed by `drop_params`; see [Request parameters](#request-parameters)). `dropped_fields` lists, by name only, the request fields translation dropped because the target format doesn't define them, and `cache_control` when the target model does not accept prompt-cache breakpoints (see [Prompt caching](#prompt-caching)). Between Chat and Responses, Rosetta forwards only the fields both define the same way: `parallel_tool_calls`, `prompt_cache_key`, `prompt_cache_options`, `prompt_cache_retention`, `safety_identifier`, `service_tier` and `store`. It forwards none between Anthropic and either OpenAI format.
 
 ```json
 {"ts":"2026-09-30T13:31:17.664Z","level":"debug","event":"upstream_request","request_id":"b4f81a35294d4639","provider":"octo","path":"/v1/chat/completions","upstream_model":"deepseek-v4.1-flash","stream":true,"body_bytes":48211}

@@ -57,6 +57,9 @@ limits = { max_connections = 100, max_keepalive_connections = 20, keepalive_expi
 # tls = { ca_bundle = "~/.rosetta-llm/corp-ca.pem" }
 # Send prompt-cache breakpoints as cache_control (openai_chat only; default true).
 forward_cache_control = true
+# Top-level request fields: filled in when absent, forced, or removed (see README "Request parameters").
+request_defaults = { seed = 7 }
+drop_params = ["top_p"]
 
 [providers.local]
 format = "openai_chat"
@@ -72,6 +75,7 @@ upstream_name = "moonshotai/kimi-k2.5"   # the name sent upstream
 supports = { vision = false }
 thinking_budget_default = 12288
 forward_cache_control = false            # overrides the provider's
+request_overrides = { temperature = 0.6 }
 
 [models."local/qwen3"]
 

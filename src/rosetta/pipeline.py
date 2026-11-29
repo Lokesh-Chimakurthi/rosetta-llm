@@ -41,7 +41,7 @@ from rosetta.ir.events import MessageDeltaEvent
 from rosetta.ir.response import StopInfo, Usage
 from rosetta.observability import RequestLog, log_translation_failed, request_log
 from rosetta.routes.health import record_provider_status
-from rosetta.routing import ModelNotFound, resolve_model
+from rosetta.routing import ModelNotFound, Route, resolve_model
 from rosetta.stream_codecs import anthropic as ac_stream
 from rosetta.upstream import UpstreamClient, UpstreamError, UpstreamStatusError
 
@@ -119,7 +119,7 @@ async def handle(
         return await _passthrough(
             provider_key,
             upstream_path,
-            upstream_body,
+            _with_request_params(upstream_body, route),
             is_stream,
             inbound_format,
             request,
@@ -141,8 +141,29 @@ async def handle(
         client_headers,
         status_dict,
         review,
-        forward_cache_control=route.forwards_cache_control,
+        route=route,
     )
+
+
+def _with_request_params(body: dict[str, Any], route: Route) -> dict[str, Any]:
+    """The final upstream body of an inference request (passthrough or translated).
+
+    Precedence (top level only, right side wins): provider `request_defaults`, model `request_defaults`, the request, provider `request_overrides`, model `request_overrides`. Then every `drop_params` key of either is removed and recorded as `dropped_params`.
+    """
+    provider, model = route.provider, route.model
+    merged = {
+        **provider.request_defaults,
+        **(model.request_defaults if model else {}),
+        **body,
+        **provider.request_overrides,
+        **(model.request_overrides if model else {}),
+    }
+    drop = {*provider.drop_params, *(model.drop_params if model else ())}
+    dropped = sorted(drop & merged.keys())
+    if dropped:
+        rec = request_log()
+        rec.dropped_params = [*(rec.dropped_params or []), *dropped]
+    return {key: value for key, value in merged.items() if key not in drop}
 
 
 def _rosetta_reviews(provider: ProviderConfig, inbound_format: Format) -> bool:
@@ -290,15 +311,15 @@ async def _translate(
     status_dict: dict[str, Any],
     review: Review | None,
     *,
-    forward_cache_control: bool,
+    route: Route,
 ) -> Response:
     try:
         ir = PARSE_REQUEST[inbound_format](payload)
         dropped = set(ir.raw_extras.keys() - extras_for(ir, provider_format).keys())
-        if not forward_cache_control and ir.has_cache_control():
+        if not route.forwards_cache_control and ir.has_cache_control():
             ir = ir.without_cache_control()
             dropped.add("cache_control")
-        upstream_body = RENDER_REQUEST[provider_format](ir)
+        upstream_body = _with_request_params(RENDER_REQUEST[provider_format](ir), route)
     except Exception as e:  # noqa: BLE001 - any codec failure on client input becomes a 400; logged
         log_translation_failed("request", e)
         return JSONResponse(

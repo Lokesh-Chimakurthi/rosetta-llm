@@ -19,6 +19,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     PrivateAttr,
     SecretStr,
     StringConstraints,
@@ -69,7 +70,38 @@ class Capabilities(_Table):
     structured_output: bool = True
 
 
-class ModelConfig(_Table):
+# Rosetta owns these, or a request without them is not a request.
+_RESERVED_PARAMS = frozenset({"model", "stream"})
+_UNDROPPABLE_PARAMS = _RESERVED_PARAMS | {"messages", "input"}
+
+
+class _RequestParams(_Table):
+    """Top-level fields merged into, or removed from, the upstream request body.
+
+    `pipeline._with_request_params` applies them and states the precedence.
+    """
+
+    request_defaults: dict[str, JsonValue] = Field(default_factory=dict)
+    request_overrides: dict[str, JsonValue] = Field(default_factory=dict)
+    drop_params: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_params(self) -> _RequestParams:
+        problems = [
+            f"{table} cannot set {key!r}"
+            for table in ("request_defaults", "request_overrides")
+            for key in sorted(_RESERVED_PARAMS & getattr(self, table).keys())
+        ]
+        problems += [
+            f"drop_params cannot drop {key!r}"
+            for key in sorted(_UNDROPPABLE_PARAMS & set(self.drop_params))
+        ]
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+
+class ModelConfig(_RequestParams):
     """Settings for one model, keyed `"<provider>/<model>"` under `[models]`."""
 
     upstream_name: Annotated[str, StringConstraints(min_length=1)] | None = None
@@ -129,7 +161,7 @@ class TlsConfig(_Table):
         return self
 
 
-class ProviderConfig(_Table):
+class ProviderConfig(_RequestParams):
     format: Format
     base_url: str
     api_key: SecretStr | None = None

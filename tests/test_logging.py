@@ -344,3 +344,18 @@ def test_debug_completion_names_fields_dropped_by_translation(
     completed = mine[-1]
     assert completed["dropped_fields"] == ["cache_control", "context_management", "safeguards"]
     assert "sk-in-body" not in json.dumps(mine)
+
+
+def test_debug_completion_names_params_removed_by_drop_params(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    method, path, kwargs = _CHAT
+    _, mine, _ = _run(
+        "debug",
+        capsys,
+        _fake("ok"),
+        (method, path, {"json": {**kwargs["json"], "top_p": 0.9}}),
+        log_completed=True,
+        providers={"chat": {**_PROVIDERS["chat"], "drop_params": ["user", "top_p"]}},
+    )
+    assert mine[-1]["dropped_params"] == ["top_p"]

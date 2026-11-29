@@ -352,3 +352,25 @@ def test_unusable_ca_bundle_fails_the_load(
     message = _error(tmp_path, {"providers": {"p": {**_CHAT, "tls": tls}}})
     assert fragment in message
     assert message.splitlines()[0].startswith("  providers.p.tls: ")
+
+
+@pytest.mark.parametrize(
+    ("params", "fragment"),
+    [
+        ({"request_defaults": {"model": "x"}}, "request_defaults cannot set 'model'"),
+        ({"request_overrides": {"stream": True}}, "request_overrides cannot set 'stream'"),
+        ({"drop_params": ["messages"]}, "drop_params cannot drop 'messages'"),
+        ({"drop_params": ["input"]}, "drop_params cannot drop 'input'"),
+        ({"drop_params": ["stream"]}, "drop_params cannot drop 'stream'"),
+    ],
+)
+@pytest.mark.parametrize("table", ["provider", "model"])
+def test_request_params_that_would_break_routing_fail_the_load(
+    tmp_path: Path, params: dict[str, Any], fragment: str, table: str
+) -> None:
+    data: dict[str, Any] = {"providers": {"p": _CHAT}}
+    if table == "provider":
+        data["providers"]["p"] = {**_CHAT, **params}
+    else:
+        data["models"] = {"p/m": params}
+    assert fragment in _error(tmp_path, data)

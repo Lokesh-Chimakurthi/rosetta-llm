@@ -83,6 +83,7 @@
       "title": "Capabilities",
       "type": "object"
     },
+    "JsonValue": {},
     "LimitsConfig": {
       "additionalProperties": false,
       "description": "Connection pool of one provider.",
@@ -113,6 +114,13 @@
       "additionalProperties": false,
       "description": "Settings for one model, keyed `\"<provider>/<model>\"` under `[models]`.",
       "properties": {
+        "drop_params": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Drop Params",
+          "type": "array"
+        },
         "forward_cache_control": {
           "anyOf": [
             {
@@ -124,6 +132,20 @@
           ],
           "default": null,
           "title": "Forward Cache Control"
+        },
+        "request_defaults": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Request Defaults",
+          "type": "object"
+        },
+        "request_overrides": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Request Overrides",
+          "type": "object"
         },
         "supports": {
           "$ref": "#/$defs/Capabilities"
@@ -199,6 +221,13 @@
           "title": "Discover",
           "type": "boolean"
         },
+        "drop_params": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Drop Params",
+          "type": "array"
+        },
         "extra_headers": {
           "additionalProperties": {
             "type": "string"
@@ -246,6 +275,20 @@
         },
         "limits": {
           "$ref": "#/$defs/LimitsConfig"
+        },
+        "request_defaults": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Request Defaults",
+          "type": "object"
+        },
+        "request_overrides": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Request Overrides",
+          "type": "object"
         },
         "timeout": {
           "$ref": "#/$defs/TimeoutConfig"

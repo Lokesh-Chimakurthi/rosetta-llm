@@ -66,6 +66,7 @@ _COMPLETED_DEBUG_FIELDS = (
     "upstream_status",
     "session_id",
     "dropped_fields",
+    "dropped_params",
 )
 
 
@@ -145,6 +146,7 @@ class RequestLog:
     reasoning_tokens: int | None = None
     session_id: str | None = None
     dropped_fields: list[str] | None = None
+    dropped_params: list[str] | None = None
     auto_mode_review: AutoModeReviewOutcome | None = None
     auto_mode_flagged: int | None = None
     auto_mode_review_ms: int | None = None

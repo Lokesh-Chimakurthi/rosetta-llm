@@ -747,3 +747,106 @@ def test_configured_patterns_forward_but_never_credentials_or_configured_headers
         "x-team-id": "configured",
         "authorization": "Bearer sk-custom",
     }
+
+
+_PARAMS_CONFIG: dict[str, Any] = {
+    "providers": {
+        "gw": {
+            "format": "openai_chat",
+            "base_url": "https://gw.test/v1",
+            "request_defaults": {"seed": 1, "shared": "provider-default"},
+            "request_overrides": {"temperature": 0.1, "provider_forced": True},
+            "drop_params": ["top_p"],
+        }
+    },
+    "models": {
+        "gw/tuned": {
+            "request_defaults": {"shared": "model-default", "model_default": "m"},
+            "request_overrides": {"temperature": 0.2},
+            "drop_params": ["user"],
+        }
+    },
+}
+_CLIENT_PARAMS = {"shared": "client", "temperature": 0.9, "top_p": 0.5, "user": "u-1"}
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        (
+            "gw/tuned",
+            {
+                "seed": 1,
+                "model_default": "m",
+                "shared": "client",
+                "temperature": 0.2,
+                "provider_forced": True,
+            },
+        ),
+        (
+            "gw/plain",
+            {
+                "seed": 1,
+                "shared": "client",
+                "temperature": 0.1,
+                "provider_forced": True,
+                "user": "u-1",
+            },
+        ),
+    ],
+)
+def test_passthrough_body_merges_defaults_request_overrides_then_drops(
+    model: str, expected: dict[str, Any]
+) -> None:
+    fake = FakeUpstream()
+    fake.add_json("gw", "POST", "/chat/completions", 200, _CHAT_COMPLETION)
+    messages = [{"role": "user", "content": "hi"}]
+    with build_client(_PARAMS_CONFIG, fake) as client:
+        body = {"model": model, "messages": messages, **_CLIENT_PARAMS}
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+    sent = fake.requests[-1].json()
+    # ProxyRequest always carries `stream`.
+    assert sent == {
+        "model": model.split("/", 1)[1],
+        "messages": messages,
+        "stream": False,
+        **expected,
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_translated_body_gets_configured_params(stream: bool) -> None:
+    fake = FakeUpstream()
+    if stream:
+        fake.add_sse("gw", "/chat/completions", "text")
+    else:
+        fake.add_json("gw", "POST", "/chat/completions", 200, _CHAT_COMPLETION)
+    body = {
+        "model": "gw/tuned",
+        "max_tokens": 8,
+        "temperature": 0.9,
+        "top_p": 0.5,
+        "stream": stream,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    with build_client(_PARAMS_CONFIG, fake) as client:
+        assert client.post("/v1/messages", json=body).status_code == 200
+    sent = fake.requests[-1].json()
+    assert {
+        k: sent.get(k) for k in ("seed", "model_default", "temperature", "provider_forced")
+    } == {
+        "seed": 1,
+        "model_default": "m",
+        "temperature": 0.2,
+        "provider_forced": True,
+    }
+    assert "top_p" not in sent
+    assert sent.get("stream", False) is stream
+
+
+def test_count_tokens_ignores_configured_params() -> None:
+    fake = FakeUpstream()
+    with build_client(_PARAMS_CONFIG, fake) as client:
+        body = {"model": "gw/tuned", "messages": [{"role": "user", "content": "hi"}]}
+        assert client.post("/v1/messages/count_tokens", json=body).status_code == 200
+    assert fake.requests == []

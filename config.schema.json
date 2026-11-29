@@ -1,0 +1,378 @@
+{
+  "$defs": {
+    "AutoModeConfig": {
+      "additionalProperties": false,
+      "description": "How Rosetta answers Claude Code's auto mode review (`safeguards`).",
+      "properties": {
+        "builtin_rules": {
+          "default": "claude_cli",
+          "enum": [
+            "claude_cli",
+            "none"
+          ],
+          "title": "Builtin Rules",
+          "type": "string"
+        },
+        "classifier_model": {
+          "minLength": 1,
+          "title": "Classifier Model",
+          "type": "string"
+        },
+        "claude_cli": {
+          "default": "claude",
+          "minLength": 1,
+          "title": "Claude Cli",
+          "type": "string"
+        },
+        "instructions_file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Instructions File"
+        },
+        "max_output_tokens": {
+          "default": 4096,
+          "minimum": 1,
+          "title": "Max Output Tokens",
+          "type": "integer"
+        },
+        "timeout_seconds": {
+          "default": 30.0,
+          "exclusiveMinimum": 0,
+          "maximum": 600,
+          "title": "Timeout Seconds",
+          "type": "number"
+        }
+      },
+      "required": [
+        "classifier_model"
+      ],
+      "title": "AutoModeConfig",
+      "type": "object"
+    },
+    "Capabilities": {
+      "additionalProperties": false,
+      "properties": {
+        "structured_output": {
+          "default": true,
+          "title": "Structured Output",
+          "type": "boolean"
+        },
+        "thinking": {
+          "default": true,
+          "title": "Thinking",
+          "type": "boolean"
+        },
+        "tools": {
+          "default": true,
+          "title": "Tools",
+          "type": "boolean"
+        },
+        "vision": {
+          "default": true,
+          "title": "Vision",
+          "type": "boolean"
+        }
+      },
+      "title": "Capabilities",
+      "type": "object"
+    },
+    "ModelConfig": {
+      "additionalProperties": false,
+      "description": "Settings for one model, keyed `\"<provider>/<model>\"` under `[models]`.",
+      "properties": {
+        "forward_cache_control": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Forward Cache Control"
+        },
+        "supports": {
+          "$ref": "#/$defs/Capabilities"
+        },
+        "thinking_budget_default": {
+          "default": 12288,
+          "minimum": 1,
+          "title": "Thinking Budget Default",
+          "type": "integer"
+        },
+        "upstream_name": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upstream Name"
+        }
+      },
+      "title": "ModelConfig",
+      "type": "object"
+    },
+    "ProviderConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "api_key": {
+          "anyOf": [
+            {
+              "format": "password",
+              "type": "string",
+              "writeOnly": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Key"
+        },
+        "api_key_env": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Key Env"
+        },
+        "auto_mode_review": {
+          "default": "upstream",
+          "enum": [
+            "upstream",
+            "rosetta"
+          ],
+          "title": "Auto Mode Review",
+          "type": "string"
+        },
+        "base_url": {
+          "title": "Base Url",
+          "type": "string"
+        },
+        "discover": {
+          "default": false,
+          "title": "Discover",
+          "type": "boolean"
+        },
+        "extra_headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Extra Headers",
+          "type": "object"
+        },
+        "extra_headers_env": {
+          "additionalProperties": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Extra Headers Env",
+          "type": "object"
+        },
+        "format": {
+          "enum": [
+            "openai_chat",
+            "openai_responses",
+            "anthropic"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "forward_cache_control": {
+          "default": true,
+          "title": "Forward Cache Control",
+          "type": "boolean"
+        },
+        "timeout": {
+          "$ref": "#/$defs/TimeoutConfig"
+        }
+      },
+      "required": [
+        "format",
+        "base_url"
+      ],
+      "title": "ProviderConfig",
+      "type": "object"
+    },
+    "ProxyConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_unauthenticated": {
+          "default": false,
+          "title": "Allow Unauthenticated",
+          "type": "boolean"
+        },
+        "api_keys": {
+          "items": {
+            "format": "password",
+            "minLength": 1,
+            "type": "string",
+            "writeOnly": true
+          },
+          "title": "Api Keys",
+          "type": "array"
+        },
+        "api_keys_env": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Api Keys Env",
+          "type": "array"
+        },
+        "forwarded_allow_ips": {
+          "default": "127.0.0.1",
+          "title": "Forwarded Allow Ips",
+          "type": "string"
+        },
+        "trust_proxy_headers": {
+          "default": false,
+          "title": "Trust Proxy Headers",
+          "type": "boolean"
+        }
+      },
+      "title": "ProxyConfig",
+      "type": "object"
+    },
+    "TimeoutConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "connect": {
+          "default": 30.0,
+          "exclusiveMinimum": 0,
+          "title": "Connect",
+          "type": "number"
+        },
+        "read": {
+          "default": 600.0,
+          "exclusiveMinimum": 0,
+          "title": "Read",
+          "type": "number"
+        }
+      },
+      "title": "TimeoutConfig",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "aliases": {
+      "additionalProperties": {
+        "pattern": "^[A-Za-z0-9_.-]+/.+$",
+        "type": "string"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Aliases",
+      "type": "object"
+    },
+    "auto_mode": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AutoModeConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "default_provider": {
+      "anyOf": [
+        {
+          "pattern": "^[A-Za-z0-9_.-]+$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Default Provider"
+    },
+    "host": {
+      "default": "127.0.0.1",
+      "title": "Host",
+      "type": "string"
+    },
+    "log_bodies": {
+      "default": false,
+      "title": "Log Bodies",
+      "type": "boolean"
+    },
+    "log_completed": {
+      "default": false,
+      "title": "Log Completed",
+      "type": "boolean"
+    },
+    "log_headers": {
+      "default": false,
+      "title": "Log Headers",
+      "type": "boolean"
+    },
+    "log_level": {
+      "default": "info",
+      "enum": [
+        "debug",
+        "info",
+        "warning",
+        "error"
+      ],
+      "title": "Log Level",
+      "type": "string"
+    },
+    "models": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[A-Za-z0-9_.-]+/.+$": {
+          "$ref": "#/$defs/ModelConfig"
+        }
+      },
+      "title": "Models",
+      "type": "object"
+    },
+    "port": {
+      "default": 7860,
+      "maximum": 65535,
+      "minimum": 1,
+      "title": "Port",
+      "type": "integer"
+    },
+    "providers": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[A-Za-z0-9_.-]+$": {
+          "$ref": "#/$defs/ProviderConfig"
+        }
+      },
+      "title": "Providers",
+      "type": "object"
+    },
+    "proxy": {
+      "$ref": "#/$defs/ProxyConfig"
+    }
+  },
+  "title": "Config",
+  "type": "object"
+}

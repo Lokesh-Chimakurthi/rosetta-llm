@@ -18,15 +18,14 @@ _CONFIG: dict[str, Any] = {
             "format": "openai_chat",
             "base_url": "https://upstream.test/v1",
             "api_key": "sk-up",
-            "models": [{"id": "m1"}],
         },
         "anth": {
             "format": "anthropic",
             "base_url": "https://anth.test/v1",
             "api_key": "sk-up",
-            "models": [{"id": "claude"}],
         },
     },
+    "models": {"abc/m1": {}, "anth/claude": {}},
 }
 
 _CHAT_COMPLETION: dict[str, Any] = {
@@ -408,7 +407,6 @@ def test_translated_anthropic_stream_is_valid_for_every_upstream_fixture(
                 "format": fmt,
                 "base_url": "https://up.test/v1",
                 "api_key": "sk-up",
-                "models": [{"id": "m"}],
             }
         }
     }
@@ -502,10 +500,11 @@ def _gateway_config(**provider: Any) -> dict[str, Any]:
                 "format": "openai_chat",
                 "base_url": "https://gw.test/v1",
                 "api_key": "sk-up",
-                "models": ["*", {"id": "gemini", "forward_cache_control": False}],
+                "discover": True,
                 **provider,
             }
-        }
+        },
+        "models": {"gw/gemini": {"forward_cache_control": False}},
     }
 
 
@@ -550,10 +549,7 @@ def test_breakpoints_reach_chat_models_by_default() -> None:
         pytest.param("claude-haiku", {"forward_cache_control": False}, id="provider-opted-out"),
         pytest.param(
             "gemini",
-            {
-                "forward_cache_control": True,
-                "models": [{"id": "gemini", "forward_cache_control": False}],
-            },
+            {"forward_cache_control": True},
             id="model-overrides-provider",
         ),
     ],

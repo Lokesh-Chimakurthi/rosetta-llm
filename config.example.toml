@@ -1,0 +1,79 @@
+#:schema https://raw.githubusercontent.com/Lokesh-Chimakurthi/rosetta-llm/main/config.schema.json
+# Rosetta configuration. Copy to ~/.rosetta-llm/config.toml.
+# Every table rejects unknown keys; see README "Configuration" for each field.
+
+# Bind address. A non-loopback host needs [proxy] api_keys / api_keys_env or
+# allow_unauthenticated, otherwise startup is refused.
+host = "127.0.0.1"
+port = 7860
+
+# "debug" | "info" | "warning" | "error". See README "Logging".
+log_level = "info"
+log_completed = false
+# Debug only: headers (credentials redacted) / bodies (first 64 KiB).
+log_headers = false
+log_bodies = false
+
+# Bare model names (no "<provider>/" prefix) go to this provider.
+# default_provider = "openai"
+
+[proxy]
+# Keys clients send as "Authorization: Bearer <key>" or "x-api-key: <key>".
+# Each named variable must be set and non-empty. Literal keys: api_keys = ["..."].
+api_keys_env = ["ROSETTA_API_KEY"]
+allow_unauthenticated = false
+trust_proxy_headers = false
+forwarded_allow_ips = "127.0.0.1"
+
+# --- Providers: the key is the prefix of model ids, "<provider>/<model>". ---
+
+[providers.openai]
+format = "openai_responses"          # "openai_chat" | "openai_responses" | "anthropic"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"       # or api_key = "sk-..."; omit both for no credential
+discover = true                      # list the upstream's models on /v1/models
+
+[providers.anthropic]
+format = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+discover = true
+# "upstream" (the provider reviews auto mode tool calls) or "rosetta" (auto_mode.classifier_model).
+auto_mode_review = "upstream"
+
+[providers.gateway]
+format = "openai_chat"
+base_url = "https://gateway.example.com/v1"
+api_key_env = "GATEWAY_API_KEY"
+extra_headers = { "X-Team" = "platform" }
+# Header name -> environment variable holding its value.
+extra_headers_env = { "X-Gateway-Token" = "GATEWAY_TOKEN" }
+timeout = { connect = 30, read = 600 }
+# Send prompt-cache breakpoints as cache_control (openai_chat only; default true).
+forward_cache_control = true
+
+[providers.local]
+format = "openai_chat"
+base_url = "http://127.0.0.1:11434/v1"   # no key: no credential header is sent
+
+# --- Models: optional per-model settings, keyed by the id clients send. ---
+
+[models."openai/gpt-5"]
+supports = { tools = true, vision = true, thinking = true, structured_output = true }
+
+[models."gateway/kimi-k2.5"]
+upstream_name = "moonshotai/kimi-k2.5"   # the name sent upstream
+supports = { vision = false }
+thinking_budget_default = 12288
+forward_cache_control = false            # overrides the provider's
+
+[models."local/qwen3"]
+
+# --- Auto mode: answer Claude Code's tool-call review for providers that cannot. ---
+# [auto_mode]
+# classifier_model = "gateway/kimi-k2.5"
+# timeout_seconds = 30
+# max_output_tokens = 4096
+# builtin_rules = "claude_cli"           # or "none"
+# claude_cli = "claude"
+# instructions_file = "~/.rosetta-llm/auto-mode.md"

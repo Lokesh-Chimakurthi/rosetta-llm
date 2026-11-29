@@ -19,7 +19,6 @@ _CONFIG: dict[str, Any] = {
             "format": "openai_chat",
             "base_url": "https://secret-host.test/v1",
             "api_key": "sk-up",
-            "models": [{"id": "m1"}],
         },
     },
 }
@@ -111,3 +110,32 @@ def test_translated_stream_upstream_error_status_becomes_error_event(
     assert b"event: error" in body
     assert b"Upstream returned 429" in body
     assert b"slow down" in body
+
+
+@pytest.mark.parametrize(
+    ("fmt", "credential", "expected"),
+    [
+        ("openai_chat", {"api_key": "sk-up"}, {"authorization": "Bearer sk-up"}),
+        ("anthropic", {"api_key": "sk-up"}, {"x-api-key": "sk-up"}),
+        ("openai_chat", {}, {}),
+        ("anthropic", {}, {}),
+    ],
+)
+async def test_credential_header_is_sent_only_when_a_key_is_configured(
+    fmt: str, credential: dict[str, str], expected: dict[str, str], fake: FakeUpstream
+) -> None:
+    provider = {"format": fmt, "base_url": "https://local.test/v1", **credential}
+    cfg = Config.model_validate({"providers": {"local": provider}})
+    fake.bind(cfg)
+    fake.add_sse("local", "/messages", b"data: [DONE]\n\n")
+    client = UpstreamClient(cfg, transport=fake)
+    await client.start()
+    try:
+        async with client.stream("local", "/messages", b"{}", {}) as stream:
+            _ = [chunk async for chunk in stream.iter_bytes()]
+    finally:
+        await client.close()
+    sent = fake.requests[-1].headers
+    assert {
+        name: sent[name] for name in ("authorization", "x-api-key") if name in sent
+    } == expected

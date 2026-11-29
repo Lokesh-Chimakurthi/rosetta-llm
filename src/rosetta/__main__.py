@@ -7,25 +7,20 @@ Precedence for every setting a flag can override: CLI flag > config > default.
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import sys
 from collections.abc import Sequence
-from pathlib import Path
 from typing import NoReturn, get_args
 
 import uvicorn
-from pydantic import ValidationError
 
 from rosetta import __version__
 from rosetta.app import create_app
 from rosetta.auth import InsecureBindError, ensure_safe_bind
 from rosetta.auto_mode.classifier import describe, prepare
 from rosetta.auto_mode.instructions import SECTIONS, AutoModeSetupError
-from rosetta.config import Config, LogLevel, load_config
+from rosetta.config import Config, ConfigError, LogLevel, load_config, resolve_config_path
 from rosetta.observability import setup_logging
 
-DEFAULT_CONFIG = str(Path.home() / ".rosetta-llm" / "config.json")
 _COMMANDS = frozenset({"serve", "check", "version"})
 _ROOT_FLAGS = frozenset({"-h", "--help", "--version"})
 
@@ -36,8 +31,10 @@ def _config_options() -> argparse.ArgumentParser:
     parent.add_argument(
         "--config",
         "-c",
-        default=os.environ.get("ROSETTA_CONFIG", DEFAULT_CONFIG),
-        help=f"Config file (default: $ROSETTA_CONFIG, else {DEFAULT_CONFIG})",
+        help=(
+            "Config file (default: $ROSETTA_CONFIG, else ~/.rosetta-llm/config.toml, "
+            "else the deprecated ~/.rosetta-llm/config.json)"
+        ),
     )
     parent.add_argument("--host", help="Bind address (overrides config; default: 127.0.0.1)")
     parent.add_argument(
@@ -138,15 +135,16 @@ def _fail(message: str) -> NoReturn:
 
 def _load(args: argparse.Namespace) -> Config:
     """Load the config and apply CLI overrides; exits 2 with the reason on failure."""
+    args.config = resolve_config_path(args.config)
+    # Until the config sets the level: a legacy JSON file warns while loading.
+    setup_logging(args.log_level or "info")
     try:
         config = load_config(args.config)
     except FileNotFoundError:
         _fail(f"config file not found: {args.config} (pass --config or set ROSETTA_CONFIG)")
     except OSError as exc:
         _fail(f"cannot read config file {args.config}: {exc.strerror}")
-    except json.JSONDecodeError as exc:
-        _fail(f"config file {args.config} is not valid JSON: {exc}")
-    except ValidationError as exc:
+    except ConfigError as exc:
         _fail(f"config file {args.config} is invalid:\n{exc}")
     if args.host is not None:
         config.host = args.host
@@ -194,8 +192,8 @@ def _serve(args: argparse.Namespace) -> None:
 
 def _auth_summary(config: Config) -> str:
     proxy = config.proxy
-    if proxy.api_keys:
-        count = len(proxy.api_keys)
+    if keys := proxy.resolved_api_keys():
+        count = len(keys)
         return f"{count} API key{'s' if count != 1 else ''} (Bearer or x-api-key)"
     if proxy.allow_unauthenticated:
         return "none (allow_unauthenticated)"
@@ -233,9 +231,9 @@ def _check(args: argparse.Namespace) -> None:
     ]
     width = max((len(key) for key in config.providers), default=0)
     for key, prov in config.providers.items():
-        count = len(prov.static_models)
+        count = len(config.provider_models(key))
         listed = f"{count} model{'s' if count != 1 else ''}"
-        if prov.is_auto_discover:
+        if prov.discover:
             models = f"discovers models, {listed} configured" if count else "discovers models"
         else:
             models = listed

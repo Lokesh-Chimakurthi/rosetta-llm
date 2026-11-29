@@ -44,14 +44,14 @@ def ensure_safe_bind(config: Config) -> None:
         InsecureBindError: naming every remedy.
     """
     proxy = config.proxy
-    if _is_loopback(config.host) or proxy.api_keys or proxy.allow_unauthenticated:
+    if _is_loopback(config.host) or proxy.resolved_api_keys() or proxy.allow_unauthenticated:
         return
     raise InsecureBindError(
         f"Refusing to serve on {config.host!r} without authentication: anyone who can reach "
         "it could spend your provider credits. Fix one of: bind to a loopback address "
-        '(--host 127.0.0.1); set "proxy": {"api_keys": [...]} in the config; or, if another '
-        'layer authenticates, pass --allow-unauthenticated (or "proxy": '
-        '{"allow_unauthenticated": true}).'
+        "(--host 127.0.0.1); set api_keys_env (or api_keys) under [proxy] in the config; or, "
+        "if another layer authenticates, pass --allow-unauthenticated (or set "
+        "allow_unauthenticated = true under [proxy])."
     )
 
 

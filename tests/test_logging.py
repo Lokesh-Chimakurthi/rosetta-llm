@@ -24,7 +24,6 @@ _PROVIDERS: dict[str, Any] = {
         "format": "openai_chat",
         "base_url": "https://chat.test/v1",
         "api_key": _PROVIDER_KEY,
-        "models": [{"id": "m"}],
     },
 }
 _LIFECYCLE_EVENTS = frozenset({"startup", "models_refreshed"})

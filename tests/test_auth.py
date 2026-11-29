@@ -19,7 +19,6 @@ _PROVIDERS: dict[str, Any] = {
         "format": "openai_chat",
         "base_url": "https://chat.test/v1",
         "api_key": "sk-up",
-        "models": [{"id": "m"}],
     },
 }
 _KEYED: dict[str, Any] = {"proxy": {"api_keys": ["sk-proxy"]}, "providers": _PROVIDERS}

@@ -42,25 +42,21 @@ _PROVIDERS: dict[str, Any] = {
         "format": "openai_chat",
         "base_url": "https://abc.test/v1",
         "api_key": "k",
-        "models": [{"id": "m1"}],
     },
     "cls": {
         "format": "openai_chat",
         "base_url": "https://cls.test/v1",
         "api_key": "k",
-        "models": [{"id": "judge"}],
     },
     "anth": {
         "format": "anthropic",
         "base_url": "https://anth.test/v1",
         "api_key": "k",
-        "models": [{"id": "claude"}],
     },
     "mirror": {
         "format": "anthropic",
         "base_url": "https://mirror.test/v1",
         "api_key": "k",
-        "models": [{"id": "glm"}],
         "auto_mode_review": "rosetta",
     },
 }

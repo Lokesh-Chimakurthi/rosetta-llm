@@ -181,12 +181,15 @@ class UpstreamClient:
         if self._transport is None:
             ssl_context = httpx2.create_ssl_context()
         for key, prov in self._config.providers.items():
-            headers = dict(prov.extra_headers)
+            headers = prov.headers
             if prov.format == "anthropic":
-                headers["x-api-key"] = prov.api_key or ""
                 headers.setdefault("anthropic-version", "2023-06-01")
-            else:
-                headers["Authorization"] = f"Bearer {prov.api_key or ''}"
+            # No key (a local server): send no credential header at all.
+            if prov.credential is not None:
+                if prov.format == "anthropic":
+                    headers["x-api-key"] = prov.credential
+                else:
+                    headers["Authorization"] = f"Bearer {prov.credential}"
             headers.setdefault("user-agent", _USER_AGENT)
 
             self._clients[key] = httpx2.AsyncClient(

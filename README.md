@@ -9,8 +9,8 @@ Multi-format bidirectional translation proxy for LLM APIs. Translates between Op
 ```bash
 # Create your config
 mkdir -p ~/.rosetta-llm
-cp config.example.jsonc ~/.rosetta-llm/config.json
-# Edit ~/.rosetta-llm/config.json with your providers and API keys
+cp config.example.toml ~/.rosetta-llm/config.toml
+# Edit ~/.rosetta-llm/config.toml with your providers; keys come from env vars
 
 # Run instantly
 uvx rosetta-llm
@@ -19,10 +19,10 @@ uvx rosetta-llm
 Or point to a custom config:
 
 ```bash
-uvx rosetta-llm --config /path/to/config.json
+uvx rosetta-llm --config /path/to/config.toml
 
 # Equivalent via env var:
-ROSETTA_CONFIG=/path/to/config.json uvx rosetta-llm
+ROSETTA_CONFIG=/path/to/config.toml uvx rosetta-llm
 ```
 
 ### uv tool install (persistent)
@@ -30,7 +30,7 @@ ROSETTA_CONFIG=/path/to/config.json uvx rosetta-llm
 ```bash
 uv tool install rosetta-llm
 rosetta-llm --help
-rosetta-llm --config ~/my-config.json --port 9999
+rosetta-llm --config ~/my-config.toml --port 9999
 ```
 
 ### Command line
@@ -45,14 +45,14 @@ Options for `serve` and `check` (each overrides the config; precedence: flag > c
 
 | Option | Default |
 |--------|---------|
-| `--config`, `-c PATH` | `$ROSETTA_CONFIG`, else `~/.rosetta-llm/config.json` |
+| `--config`, `-c PATH` | see [Configuration](#configuration) for which file is read |
 | `--host HOST` | `127.0.0.1` |
 | `--port`, `-p PORT` | `7860` |
 | `--log-level {debug,info,warning,error}` | `info` |
 | `--log-completed` / `--no-log-completed` | off (see [Logging](#logging)) |
 | `--log-headers` / `--no-log-headers` | off; debug only |
 | `--log-bodies` / `--no-log-bodies` | off; debug only |
-| `--allow-unauthenticated` | off: a non-loopback host needs `proxy.api_keys` |
+| `--allow-unauthenticated` | off: a non-loopback host needs `proxy.api_keys` or `proxy.api_keys_env` |
 | `--proxy-headers` / `--no-proxy-headers` | off |
 | `--forwarded-allow-ips IPS` | `127.0.0.1` |
 
@@ -68,28 +68,28 @@ A missing, unreadable or invalid config, or an unsafe bind, prints the reason an
 
 ### Docker
 
-The image binds `0.0.0.0` inside the container, so the mounted config must set `proxy.api_keys` (or `proxy.allow_unauthenticated: true` when another layer authenticates) — otherwise the proxy refuses to start. Publish the port on loopback unless other machines need it:
+The image binds `0.0.0.0` inside the container, so the mounted config must set `proxy.api_keys_env` or `proxy.api_keys` (or `proxy.allow_unauthenticated = true` when another layer authenticates) — otherwise the proxy refuses to start. Publish the port on loopback unless other machines need it:
 
-```json
-{
-  "proxy": {"api_keys": ["sk-proxy-change-me"]},
-  "providers": {"...": "..."}
-}
+```toml
+[proxy]
+api_keys_env = ["ROSETTA_API_KEY"]
 ```
 
 ```bash
 docker run -p 127.0.0.1:7860:7860 \
-  -v ~/.rosetta-llm/config.json:/app/config.json \
+  -v ~/.rosetta-llm/config.toml:/app/config.toml \
+  -e ROSETTA_CONFIG=/app/config.toml \
+  -e ROSETTA_API_KEY=sk-proxy-change-me \
   -e ANTHROPIC_API_KEY=sk-ant-... \
   -e OPENAI_API_KEY=sk-... \
   ghcr.io/lokesh-chimakurthi/rosetta-llm:latest
 ```
 
-Clients then send `Authorization: Bearer sk-proxy-change-me` or `x-api-key: sk-proxy-change-me`.
+The image defaults `ROSETTA_CONFIG` to `/app/config.json`, so a mounted JSON config keeps working (deprecated) without the `-e ROSETTA_CONFIG` line. Clients then send `Authorization: Bearer sk-proxy-change-me` or `x-api-key: sk-proxy-change-me`.
 
 ### Network exposure and authentication
 
-- `host` defaults to `127.0.0.1`. Binding any non-loopback address with no `proxy.api_keys` is refused at startup (exit status 2) unless `proxy.allow_unauthenticated` is true.
+- `host` defaults to `127.0.0.1`. Binding any non-loopback address with no `proxy.api_keys` or `proxy.api_keys_env` is refused at startup (exit status 2) unless `proxy.allow_unauthenticated` is true.
 - With keys configured, every request needs `Authorization: Bearer <key>` or `x-api-key: <key>` matching any key, except `/health`, `/docs`, `/docs/oauth2-redirect` and `/openapi.json`. A 401 uses the error envelope of the API the path belongs to (Anthropic for `/v1/messages*`, and for `/v1/models*` when `anthropic-version` is sent).
 - `X-Forwarded-*` headers are ignored unless `proxy.trust_proxy_headers` is true, and then only from `proxy.forwarded_allow_ips` (default `127.0.0.1`).
 - Precedence for each of these: CLI flag (`--host`, `--allow-unauthenticated`, `--proxy-headers/--no-proxy-headers`, `--forwarded-allow-ips`) > config > default.
@@ -102,6 +102,59 @@ cd rosetta-llm
 uv sync
 python -m rosetta
 ```
+
+## Configuration
+
+Rosetta reads one [TOML 1.0](https://toml.io/en/v1.0.0) file. Which file — precedence: `--config` > `ROSETTA_CONFIG` > `~/.rosetta-llm/config.toml` > `~/.rosetta-llm/config.json` (deprecated). [`config.example.toml`](config.example.toml) shows every table. Its first line, `#:schema <url>`, binds [`config.schema.json`](config.schema.json) in editors that support the [directive](https://taplo.tamasfe.dev/configuration/directives.html) (Taplo, Even Better TOML), for completion and validation as you type.
+
+Every table rejects unknown keys, and an invalid file stops startup (exit status 2) with each failing key's dotted path, for example `providers.openai.timeout.conect: Extra inputs are not permitted`. `rosetta-llm check` validates a file without serving.
+
+Connection settings live under `[providers.<key>]`; per-model settings live in a separate top-level `[models."<provider>/<model>"]` table keyed by the id clients send, so nesting stays two levels deep and a model cannot be configured twice.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `host` | `"127.0.0.1"` | Bind address |
+| `port` | `7860` | Bind port |
+| `log_level` | `"info"` | `debug`, `info`, `warning` or `error` (see [Logging](#logging)) |
+| `log_completed` | `false` | Also log `request_completed` for every request |
+| `log_headers`, `log_bodies` | `false` | At debug: add headers (credentials redacted) or bodies (first 64 KiB) |
+| `default_provider` | none | Provider for bare model names with no `<provider>/` prefix |
+| `[proxy] api_keys` | `[]` | Keys clients may send (Bearer or `x-api-key`) |
+| `[proxy] api_keys_env` | `[]` | Environment variables holding more keys |
+| `[proxy] allow_unauthenticated` | `false` | Serve a non-loopback host without keys |
+| `[proxy] trust_proxy_headers` | `false` | Honour `X-Forwarded-*` from `forwarded_allow_ips` |
+| `[proxy] forwarded_allow_ips` | `"127.0.0.1"` | Comma-separated IPs trusted for proxy headers |
+| `[providers.<key>] format` | required | `openai_chat`, `openai_responses` or `anthropic` |
+| `[providers.<key>] base_url` | required | Provider root; Rosetta appends `/chat/completions`, `/responses` or `/messages` |
+| `[providers.<key>] api_key` / `api_key_env` | none | The key, or the variable holding it; at most one. With neither, no credential header is sent (local servers) |
+| `[providers.<key>] extra_headers` | `{}` | Headers added to every upstream request |
+| `[providers.<key>] extra_headers_env` | `{}` | Header name → variable holding its value; a header cannot be in both tables |
+| `[providers.<key>] discover` | `false` | List the upstream's models on `/v1/models` |
+| `[providers.<key>] timeout` | `{ connect = 30, read = 600 }` | Seconds |
+| `[providers.<key>] forward_cache_control` | `true` | `openai_chat` only; see [Prompt caching](#prompt-caching) |
+| `[providers.<key>] auto_mode_review` | `"upstream"` | `anthropic` only; see [Auto mode classifier](#auto-mode-classifier) |
+| `[models."<p>/<m>"] upstream_name` | the model name | Name sent upstream |
+| `[models."<p>/<m>"] supports` | all `true` | `tools`, `vision`, `thinking`, `structured_output`, reported on `/v1/models` |
+| `[models."<p>/<m>"] thinking_budget_default` | `12288` | Reasoning budget when the target takes a budget, not an effort |
+| `[models."<p>/<m>"] forward_cache_control` | the provider's | `openai_chat` only |
+| `[auto_mode]` | off | See [Auto mode classifier](#auto-mode-classifier) |
+
+- A provider key matches `^[A-Za-z0-9_.-]+$`; `claude-code` is reserved. A `[models]` key is `<existing provider>/<model name>`.
+- Every variable named by `api_keys_env`, `api_key_env` or `extra_headers_env` must be set and non-empty, or startup fails naming it. Keys never appear in logs, `check` output or error messages.
+- A model needs no `[models]` entry to be used: any name is forwarded to a known provider. Without `discover`, `/v1/models` lists the provider's `[models]` entries; with it, the upstream's list, and the entries only configure those models.
+
+### Migrating from JSON
+
+A `config.json` still loads in this release, with a `config_deprecated` warning at startup; support ends in the next minor release. Convert it to TOML:
+
+| JSON (v1) | TOML |
+|-----------|------|
+| `"providers": {"openai": {...}}` | `[providers.openai]` |
+| `"models": ["*"]` on a provider | `discover = true` on the provider |
+| `"models": [{"id": "gpt-5", "upstream_name": "x"}]` on provider `openai` | `[models."openai/gpt-5"]` with `upstream_name = "x"` |
+| `"models": ["*", {"id": "gpt-5", ...}]` | `discover = true` plus `[models."openai/gpt-5"]` |
+| `"models_ttl_seconds": 300` | remove it: nothing read it (a `config_field_ignored` warning names the providers) |
+| `"proxy": {"api_keys": ["sk-..."]}` | `[proxy]` with `api_keys = ["sk-..."]`, or `api_keys_env = ["ROSETTA_API_KEY"]` to keep the key out of the file |
 
 ## Features
 
@@ -182,19 +235,18 @@ Claude Code marks what to cache with `cache_control` breakpoints. An `anthropic`
 
 Forwarding is on by default. Turn it off where the upstream rejects the field (strict Chat servers) or fails on it (LiteLLM's Gemini route answers 404 for large prompts):
 
-```jsonc
-"gateway": {
-  "format": "openai_chat",
-  "forward_cache_control": true,          // provider default; true when omitted
-  "models": [
-    "*",                                  // keep discovering models
-    { "id": "light", "forward_cache_control": false }
-  ]
-}
+```toml
+[providers.gateway]
+format = "openai_chat"
+forward_cache_control = true    # provider default; true when omitted
+discover = true                 # keep discovering models
+
+[models."gateway/light"]
+forward_cache_control = false
 ```
 
 - A model entry's `forward_cache_control` overrides the provider's.
-- Entries next to `"*"` configure discovered models without adding to the list `/v1/models` returns.
+- With `discover`, `[models]` entries configure discovered models without adding to the list `/v1/models` returns.
 - `openai_responses` providers never receive breakpoints; setting `forward_cache_control` on them or on `anthropic` providers is a config error.
 - A gateway that also serves the Messages API (LiteLLM does at `/v1/messages`) can instead be configured as an `anthropic` provider, which forwards Claude Code's requests unchanged.
 - A removed breakpoint appears as `cache_control` in `dropped_fields` (see [Logging](#logging)); `cache_read_tokens` and `cache_creation_tokens` show whether the upstream cached.
@@ -205,19 +257,16 @@ In [auto mode](https://code.claude.com/docs/en/permission-modes#server-side-clas
 
 | Provider | Who reviews | What Rosetta does |
 | --- | --- | --- |
-| `anthropic` with `auto_mode_review: "upstream"` (the default) | The provider, as the Anthropic API does | Forwards `safeguards`, the beta value and `safeguard_results` byte for byte, and never rewrites tool-use ids |
-| `anthropic` with `auto_mode_review: "rosetta"` | `auto_mode.classifier_model` | Strips `safeguards` and its beta value before forwarding, then adds the verdicts; every other event passes through byte for byte |
+| `anthropic` with `auto_mode_review = "upstream"` (the default) | The provider, as the Anthropic API does | Forwards `safeguards`, the beta value and `safeguard_results` byte for byte, and never rewrites tool-use ids |
+| `anthropic` with `auto_mode_review = "rosetta"` | `auto_mode.classifier_model` | Strips `safeguards` and its beta value before forwarding, then adds the verdicts; every other event passes through byte for byte |
 | `openai_chat`, `openai_responses` | `auto_mode.classifier_model` | Translates as usual, then adds the verdicts |
 
 Set `auto_mode.classifier_model` to any model in your config:
 
-```json
-{
-  "auto_mode": {
-    "classifier_model": "octo/qwen38-flash-next",
-    "instructions_file": "~/.rosetta-llm/auto-mode.md"
-  }
-}
+```toml
+[auto_mode]
+classifier_model = "octo/qwen38-flash-next"
+instructions_file = "~/.rosetta-llm/auto-mode.md"
 ```
 
 | Key | Default | Meaning |
@@ -267,7 +316,7 @@ Claude Code denies every `unavailable` call; nothing defaults to allowed. A resp
 
 **Data.** With `auto_mode` on, the transcript (your messages, CLAUDE.md and tool call inputs) and `classifier_context` (including your home directory, user identity and git remotes) go to the classifier's provider. Pick that provider as you would for the conversation itself.
 
-**Startup.** With `builtin_rules: "claude_cli"`, every start runs `claude auto-mode defaults` and `claude --version`, so the rules follow the Claude Code installed on the machine running Rosetta. That version can differ from your clients' versions. If the command fails, Rosetta refuses to start (exit status 2) and says why, as it does for an unreadable `instructions_file`. The Docker image does not include Claude Code: set `builtin_rules` to `none` there, or install Claude Code in a derived image. `rosetta-llm check` sets the classifier up the same way and prints a summary.
+**Startup.** With `builtin_rules = "claude_cli"`, every start runs `claude auto-mode defaults` and `claude --version`, so the rules follow the Claude Code installed on the machine running Rosetta. That version can differ from your clients' versions. If the command fails, Rosetta refuses to start (exit status 2) and says why, as it does for an unreadable `instructions_file`. The Docker image does not include Claude Code: set `builtin_rules` to `none` there, or install Claude Code in a derived image. `rosetta-llm check` sets the classifier up the same way and prints a summary.
 
 ## Translation Matrix
 
@@ -374,8 +423,8 @@ Adds `upstream_request` and `upstream_response`; with `log_completed`, `request_
 
 | Variable | Purpose |
 |----------|---------|
-| `ROSETTA_CONFIG` | Path to config.json (default: `~/.rosetta-llm/config.json`) |
-| Provider-specific | Set via `api_key_env` in config (e.g., `ANTHROPIC_API_KEY`) |
+| `ROSETTA_CONFIG` | Config file path; see [Configuration](#configuration) for the precedence |
+| Named in the config | `api_key_env`, `api_keys_env` and `extra_headers_env` values (e.g., `ANTHROPIC_API_KEY`) |
 
 ## Development
 

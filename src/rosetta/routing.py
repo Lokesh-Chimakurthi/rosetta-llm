@@ -17,7 +17,7 @@ class Route:
     provider: ProviderConfig
     provider_key: str
     upstream_name: str
-    # The provider's `models` entry for this id; None when it lists no such model.
+    # The `[models]` entry for this id; None when the config has none.
     model: ModelConfig | None
 
     @property
@@ -71,6 +71,6 @@ def resolve_model(model_id: str, config: Config) -> Route:
     provider = config.providers.get(provider_key)
     if provider is None:
         raise ValueError(f"Unknown provider '{provider_key}'")
-    model = next((m for m in provider.static_models if m.id == model_name), None)
-    upstream_name = model.effective_upstream_name if model else model_name
+    model = config.models.get(f"{provider_key}/{model_name}")
+    upstream_name = (model.upstream_name if model else None) or model_name
     return Route(provider, provider_key, upstream_name, model)

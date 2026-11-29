@@ -28,7 +28,6 @@ def _make_config(default_provider: str | None = None) -> Config:
                     "format": "openai_chat",
                     "base_url": "https://upstream.test/v1",
                     "api_key_env": "UP_KEY",
-                    "models": [{"id": "m1"}],
                 },
             },
             "default_provider": default_provider,

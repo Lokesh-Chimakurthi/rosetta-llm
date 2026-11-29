@@ -236,7 +236,7 @@ def _leading_keys_first(
 
 
 def setup_logging(level: LogLevel) -> None:
-    """Configure structlog once, before the app starts serving requests."""
+    """Configure structlog; called again when the config sets a different level."""
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,

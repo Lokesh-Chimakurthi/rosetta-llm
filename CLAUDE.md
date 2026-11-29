@@ -10,7 +10,7 @@ uv run pytest tests/ -q        # run tests
 uv run ruff check src/ tests/  # lint
 uv run ruff format src/ tests/ # format
 uv run pyrefly check           # type-check (strict preset, src + tests)
-uv run python -m rosetta       # start the proxy (reads ~/.rosetta-llm/config.json)
+uv run python -m rosetta       # start the proxy (reads ~/.rosetta-llm/config.toml)
 ```
 
 ## Running
@@ -21,12 +21,12 @@ uvx rosetta-llm
 
 # uv tool (persistent)
 uv tool install rosetta-llm
-rosetta-llm serve --config /path/to/config.json --port 7860   # `serve` is the default command
-rosetta-llm check --config /path/to/config.json               # validate + secret-free summary; exit 2 if serve would refuse
+rosetta-llm serve --config /path/to/config.toml --port 7860   # `serve` is the default command
+rosetta-llm check --config /path/to/config.toml               # validate + secret-free summary; exit 2 if serve would refuse
 rosetta-llm version
 
-# Docker (config must set proxy.api_keys: the container binds 0.0.0.0)
-docker run -p 127.0.0.1:7860:7860 -v ~/.rosetta-llm/config.json:/app/config.json \
+# Docker (config must set proxy.api_keys or api_keys_env: the container binds 0.0.0.0)
+docker run -p 127.0.0.1:7860:7860 -v ~/.rosetta-llm/config.toml:/app/config.toml -e ROSETTA_CONFIG=/app/config.toml \
   ghcr.io/lokesh-chimakurthi/rosetta-llm:latest
 ```
 
@@ -46,7 +46,7 @@ CLI (`__main__.py`, argparse only): `serve` and `check` share `--config/-c`, `--
 - **No pydantic-ai** — pure httpx2 async. pydantic-ai's agent abstraction obscures wire-level fidelity.
 - **Upstream seam** — `upstream.py` is the only module that imports httpx2. Everything else uses `UpstreamClient.post/get/stream`, `UpstreamResponse`, `UpstreamStream`, `UpstreamError` (connect/timeout/protocol, message never names the host) and `UpstreamStatusError` (stream status >= 400, raised on enter). Stream requests send `accept-encoding: identity`; all providers share one TLS context (system trust store via truststore).
 - **No BaseHTTPMiddleware** — blocks SSE streaming. Auth and request-id are pure ASGI middleware.
-- **Dockerfile** — multi-stage build using uv. Project is installed into the venv; CMD uses the `rosetta-llm` CLI. Config is mounted at `/app/config.json` via the `ROSETTA_CONFIG` env var.
+- **Dockerfile** — multi-stage build using uv. Project is installed into the venv; CMD uses the `rosetta-llm` CLI. `ROSETTA_CONFIG` defaults to `/app/config.json` until JSON support is removed; TOML users set it to their mount.
 - **Dockerfile.hf** — Hugging Face Spaces variant. Pulls the GHCR image directly (`FROM ghcr.io/...`) — no clone, no build. Just COPY your config.json in.
 
 ## Claude Code gateway
@@ -115,41 +115,50 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 
 ### Models endpoint
 - Static models: listed in config, emitted immediately.
-- `["*"]` auto-discover: queries upstream `/models` first, falls back to `/v1/models`. Results cached with per-provider `models_ttl_seconds`. Model entries beside `"*"` configure discovered models (routing reads them) without adding to the list.
+- `discover = true`: queries upstream `/models` first, falls back to `/v1/models`, on a fixed refresh interval. `[models]` entries of a discovering provider configure discovered models (routing reads them) without adding to the list.
 - `display_name` from upstream is preserved when present.
 - Per-provider `asyncio.Lock` prevents concurrent fan-out on cache miss.
 - **Claude Code**: detected via `x-claude-code-session-id` header. Returns models with `claude-code/` prefix for non-Anthropic models so they appear in the picker.
 
-## Config.json shape
+## Config
 
-```json
-{
-  "host": "127.0.0.1",
-  "port": 7860,
-  "proxy": {"api_keys": [], "allow_unauthenticated": false, "trust_proxy_headers": false, "forwarded_allow_ips": "127.0.0.1"},
-  "log_level": "info",
-  "log_completed": false,
-  "log_headers": false,
-  "log_bodies": false,
-  "providers": {
-    "<key>": {
-      "format": "openai_chat | openai_responses | anthropic",
-      "base_url": "https://...",
-      "api_key": "sk-..." or "api_key_env": "ENV_VAR",
-      "extra_headers": {},
-      "extra_headers_env": {},
-      "timeout": {"connect": 30, "read": 600},
-      "models": [{"id": "model-name", "upstream_name": "...", "supports": {...}, "thinking_budget_default": 12288, "forward_cache_control": false}],  // or ["*", {...entries configuring discovered models}]
-      "forward_cache_control": true,
-      "models_ttl_seconds": 300,
-      "auto_mode_review": "upstream | rosetta (anthropic format only)"
-    }
-  },
-  "auto_mode": {"classifier_model": "<provider>/<model>", "timeout_seconds": 30, "max_output_tokens": 4096, "builtin_rules": "claude_cli | none", "claude_cli": "claude", "instructions_file": "~/.rosetta-llm/auto-mode.md"}
-}
+TOML (`tomllib`, no dependency); `config.example.toml` is the reference and `config.schema.json` is generated from `Config` (`tests/test_config.py` fails when it is stale). Path precedence lives in `config.resolve_config_path`: `--config` > `ROSETTA_CONFIG` > `~/.rosetta-llm/config.toml` > `~/.rosetta-llm/config.json` (deprecated).
+
+```toml
+host = "127.0.0.1"
+port = 7860
+log_level = "info"            # log_completed, log_headers, log_bodies: false
+default_provider = "<key>"    # optional: bare model names route here
+
+[proxy]
+api_keys_env = ["ROSETTA_API_KEY"]   # and/or api_keys = [...]; allow_unauthenticated, trust_proxy_headers, forwarded_allow_ips
+
+[providers.<key>]                    # key: ^[A-Za-z0-9_.-]+$, not "claude-code"
+format = "openai_chat"               # | openai_responses | anthropic
+base_url = "https://..."
+api_key_env = "ENV_VAR"              # or api_key; neither = no credential header
+extra_headers = {}
+extra_headers_env = {}               # header -> env var
+discover = false
+timeout = { connect = 30, read = 600 }
+forward_cache_control = true         # openai_chat only
+auto_mode_review = "upstream"        # anthropic only: upstream | rosetta
+
+[models."<key>/<model>"]             # optional; keyed by the id clients send
+upstream_name = "..."
+supports = { tools = true, vision = true, thinking = true, structured_output = true }
+thinking_budget_default = 12288
+forward_cache_control = false        # openai_chat only
+
+[auto_mode]
+classifier_model = "<key>/<model>"   # timeout_seconds, max_output_tokens, builtin_rules, claude_cli, instructions_file
 ```
 
-Model id format: `<provider_key>/<model_name>` (e.g., `anthropic/claude-opus-4-7`). Config lives at `~/.rosetta-llm/config.json` by default. Override with `--config` flag or `ROSETTA_CONFIG` env var.
+- Every table is `extra="forbid"` with `hide_input_in_errors`; `load_config` raises `ConfigError` naming each failing key by dotted path.
+- Secrets resolve at load (`ProviderConfig.credential`, `.headers`, `ProxyConfig.resolved_api_keys()`); they live in private attributes, so `repr(config)` never shows them. Every named env var must be set and non-empty.
+- Legacy JSON (`.json`/`.jsonc`) is converted by `_convert_legacy` into the same `Config`, warning `config_deprecated` (and `config_field_ignored` for `models_ttl_seconds`). Removed in the next minor release.
+
+Model id format: `<provider_key>/<model_name>` (e.g., `anthropic/claude-opus-4-7`).
 
 ## Tests
 
@@ -158,8 +167,9 @@ Model id format: `<provider_key>/<model_name>` (e.g., `anthropic/claude-opus-4-7
 - `tests/support/contracts.py` — SDK-schema plus lifecycle validators for every wire format (`validate_anthropic_message/stream`, `validate_chat_completion/stream`, `validate_response/responses_stream`); each failure starts with `[<rule>]`.
 - `tests/fixtures/sse/<format>/` — upstream SSE fixtures (text, tool_call, reasoning, error_midstream; anthropic also tool_call_safeguards), each opening with a comment naming the documentation it follows.
 - `tests/test_harness.py` — the harness itself: fixtures pass, targeted mutations fail their named rule, passthrough stays byte-identical under any upstream chunking (hypothesis).
-- `tests/test_upstream.py` — `UpstreamClient` contract: error-status streams, capped error body, stream headers, transport-error kinds without host leakage.
-- `tests/test_e2e.py` — FastAPI TestClient + FakeUpstream: health, models, count_tokens, Chat passthrough, Anthropic→Chat translation, unknown provider 400, upstream-error format matching, auth, stream passthrough, auto mode passthrough (keeps `safeguards`/`safeguard_results`), prompt-cache breakpoints sent to Chat models unless opted out at provider or model level, model entries beside `"*"`.
+- `tests/test_upstream.py` — `UpstreamClient` contract: error-status streams, capped error body, stream headers, credential header only with a key, transport-error kinds without host leakage.
+- `tests/test_config.py` — TOML and its legacy-JSON equivalent load equal, unknown keys by dotted path, reference and env-var failures, secrets absent from `repr` and errors, path precedence, schema freshness, the example loads. `tests/support/toml.py` writes TOML for test configs.
+- `tests/test_e2e.py` — FastAPI TestClient + FakeUpstream: health, models, count_tokens, Chat passthrough, Anthropic→Chat translation, unknown provider 400, upstream-error format matching, auth, stream passthrough, auto mode passthrough (keeps `safeguards`/`safeguard_results`), prompt-cache breakpoints sent to Chat models unless opted out at provider or model level, `[models]` entries of a discovering provider.
 - `tests/test_auto_mode.py` — Rosetta's auto mode review end to end: verdicts on translated and `auto_mode_review: "rosetta"` responses (JSON and SSE), what the classifier is sent (no tool results or assistant prose), every failure as `unavailable`, truncated tool calls, the unconfigured 400, built-in rules from a fake `claude` executable, setup errors, logging.
 
 Run with: `uv run pytest tests/ -q`.

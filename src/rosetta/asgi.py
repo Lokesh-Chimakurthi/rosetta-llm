@@ -5,14 +5,12 @@ uvicorn rosetta.asgi:app --host 0.0.0.0 --port 7860
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
-
 from rosetta.app import create_app
-from rosetta.config import load_config
+from rosetta.config import load_config, resolve_config_path
 from rosetta.observability import setup_logging
 
-config_path = os.environ.get("ROSETTA_CONFIG", str(Path.home() / ".rosetta-llm" / "config.json"))
-config = load_config(config_path)
+# Until the config sets the level: a legacy JSON file warns while loading.
+setup_logging("info")
+config = load_config(resolve_config_path(None))
 setup_logging(config.log_level)
 app = create_app(config)

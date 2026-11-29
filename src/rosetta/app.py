@@ -66,7 +66,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         port=config.port,
         log_level=config.log_level,
         providers=[
-            {"key": key, "format": prov.format, "discover": prov.is_auto_discover}
+            {"key": key, "format": prov.format, "discover": prov.discover}
             for key, prov in config.providers.items()
         ],
         **extra,
@@ -127,7 +127,7 @@ def create_app(config: Config, *, upstream: UpstreamClient | None = None) -> Fas
     app.state.model_snapshot = {}
     app.state.model_refresh_lock = asyncio.Lock()
 
-    app.add_middleware(AuthMiddleware, api_keys=config.proxy.api_keys)
+    app.add_middleware(AuthMiddleware, api_keys=config.proxy.resolved_api_keys())
     app.add_middleware(RequestContextMiddleware, config=config)
 
     app.include_router(health_router)

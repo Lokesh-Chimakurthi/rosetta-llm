@@ -386,3 +386,13 @@ def test_request_params_that_would_break_routing_fail_the_load(
     else:
         data["models"] = {"p/m": params}
     assert fragment in _error(tmp_path, data)
+
+
+def test_legacy_json_errors_explain_their_toml_paths(tmp_path: Path) -> None:
+    data = {"providers": {"p": {**_CHAT, "models": [{"id": "m", "display_name": "M"}]}}}
+    with pytest.raises(ConfigError) as info:
+        load_config(_write(tmp_path, "config.json", json.dumps(data)))
+    first, note = str(info.value).splitlines()
+    assert first == '  models."p/m".display_name: Extra inputs are not permitted'
+    assert "paths name the TOML layout" in note
+    assert note.endswith("#migrating-from-json)")

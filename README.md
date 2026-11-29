@@ -179,6 +179,8 @@ A `config.json` still loads in this release, with a `config_deprecated` warning 
 | `"models_ttl_seconds": 300` | remove it: nothing read it (a `config_field_ignored` warning names the providers) |
 | `"proxy": {"api_keys": ["sk-..."]}` | `[proxy]` with `api_keys = ["sk-..."]`, or `api_keys_env = ["ROSETTA_API_KEY"]` to keep the key out of the file |
 
+Two JSON configs that loaded before now fail, because the JSON goes through the same strict validation: a key Rosetta does not know (it used to be ignored; remove it or fix its spelling), and a provider with both `api_key` and `api_key_env` (`api_key` used to win; keep one). Errors in a JSON file name the TOML path the setting converts to, so a model listed under `providers.openai.models` is reported as `models."openai/<id>"`.
+
 ## Features
 
 - **Three endpoint families**: `/v1/chat/completions`, `/v1/responses`, `/v1/messages` — all with full streaming support

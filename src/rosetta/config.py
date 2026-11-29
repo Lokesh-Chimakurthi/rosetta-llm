@@ -396,7 +396,14 @@ def load_config(path: Path) -> Config:
     try:
         return Config.model_validate(data)
     except ValidationError as exc:
-        raise ConfigError(_describe(exc)) from exc
+        message = _describe(exc)
+        if path.suffix != ".toml":
+            # The JSON was converted first, so the paths are TOML ones.
+            message += (
+                "\n  (paths name the TOML layout this JSON converts to: a model listed under "
+                f'providers.<p>.models is models."<p>/<id>"; see {_MIGRATION_DOCS})'
+            )
+        raise ConfigError(message) from exc
 
 
 def json_schema() -> str:

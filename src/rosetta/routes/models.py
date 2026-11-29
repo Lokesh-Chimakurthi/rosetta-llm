@@ -320,7 +320,7 @@ def _snapshot(
     summary="List models",
     description=(
         "Every routable `<provider>/<model>` id: configured models plus those discovered from "
-        'providers with `discover = true`, refreshed in the background. With an '
+        "providers with `discover = true`, refreshed in the background. With an "
         "`anthropic-version` header the reply is an Anthropic model page (`after_id`, "
         "`before_id`, `limit` paginate it), and so is the 401 envelope; otherwise an OpenAI "
         "model list. Claude Code clients get non-Anthropic ids prefixed with `claude-code/` so "

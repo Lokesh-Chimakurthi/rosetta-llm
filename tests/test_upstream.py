@@ -303,3 +303,32 @@ async def test_disabled_tls_verification_is_logged_at_startup(fake: FakeUpstream
         await client.start()
     await client.close()
     assert [(e["event"], e["providers"]) for e in logs] == [("tls_verification_disabled", ["lax"])]
+
+
+async def test_hop_by_hop_fields_are_never_forwarded_even_with_a_wildcard(
+    fake: FakeUpstream,
+) -> None:
+    provider = {"format": "openai_chat", "base_url": "https://w.test/v1", "forward_headers": ["*"]}
+    cfg = Config.model_validate({"providers": {"w": provider}})
+    fake.bind(cfg)
+    fake.add_json("w", "POST", "/chat/completions", 200, {})
+    client = UpstreamClient(cfg, transport=fake)
+    await client.start()
+    inbound = {
+        "Connection": "keep-alive, X-Hop",
+        "x-hop": "per-connection",
+        "expect": "100-continue",
+        "x-end-to-end": "kept",
+    }
+    try:
+        await client.post("w", "/chat/completions", b"{}", inbound)
+    finally:
+        await client.close()
+    sent = fake.requests[-1].headers
+    assert {name: sent.get(name) for name in ("x-hop", "expect", "x-end-to-end")} == {
+        "x-hop": None,
+        "expect": None,
+        "x-end-to-end": "kept",
+    }
+    # httpx2 sets its own Connection; the client's never passes through.
+    assert sent.get("connection") != "keep-alive, X-Hop"

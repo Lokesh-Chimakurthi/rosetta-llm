@@ -275,7 +275,7 @@ Each provider's `forward_headers` lists the inbound request headers it receives.
 forward_headers = ["x-request-source", "x-team-*"]
 ```
 
-- Never forwarded, whatever the list says: `authorization`, `x-api-key`, `proxy-authorization`, `cookie`, `host`, `content-length`, `content-encoding`, `transfer-encoding`, `accept-encoding`, and the hop-by-hop fields of [RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1) (`connection`, `keep-alive`, `proxy-connection`, `te`, `trailer`, `upgrade`).
+- Never forwarded, whatever the list says: `authorization`, `x-api-key`, `proxy-authorization`, `cookie`, `host`, `content-length`, `content-encoding`, `transfer-encoding`, `accept-encoding`, `expect`, and the hop-by-hop fields of [RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1): `connection`, `keep-alive`, `proxy-connection`, `te`, `trailer`, `upgrade`, and every field the inbound `Connection` header names.
 - Precedence: the provider's credential header > `extra_headers` > forwarded inbound headers > defaults (`anthropic-version: 2023-06-01` for `anthropic` providers, `user-agent`).
 - `X-Claude-Code-Session-Id` is not forwarded by default; at debug with `log_completed` it is logged as `session_id` (see [Logging](#logging)).
 

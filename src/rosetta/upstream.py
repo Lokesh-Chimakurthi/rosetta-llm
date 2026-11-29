@@ -41,6 +41,8 @@ _NEVER_FORWARDED = frozenset(
         "content-encoding",
         "transfer-encoding",
         "accept-encoding",
+        # 100-continue is negotiated per connection; the client never asks for it.
+        "expect",
         "connection",
         "keep-alive",
         "proxy-connection",
@@ -193,10 +195,13 @@ class _Forwarding:
     configured: frozenset[str]
 
     def select(self, inbound: Mapping[str, str]) -> dict[str, str]:
+        # RFC 9110 §7.6.1: fields named in Connection are hop-by-hop too.
+        connection = next((v for k, v in inbound.items() if k.lower() == "connection"), "")
+        hop_by_hop = {option.strip().lower() for option in connection.split(",")}
         selected: dict[str, str] = {}
         for name, value in inbound.items():
             lower = name.lower()
-            if lower in _NEVER_FORWARDED or lower in self.configured:
+            if lower in _NEVER_FORWARDED or lower in self.configured or lower in hop_by_hop:
                 continue
             if lower in self.exact or lower.startswith(self.prefixes):
                 selected[lower] = value

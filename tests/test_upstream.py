@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx2
 import pytest
+from structlog.testing import capture_logs
 
 from rosetta import __version__
 from rosetta.config import Config
@@ -238,3 +239,67 @@ async def test_credential_beats_extra_headers_beat_defaults_in_any_case(
         await client.close()
     # A header sent twice would arrive as one comma-joined value.
     assert fake.requests[-1].headers[name] == expected
+
+
+@pytest.mark.parametrize(
+    ("limits", "connections"),
+    [
+        ({}, 1),
+        ({"max_keepalive_connections": 0}, 2),
+        ({"keepalive_expiry": 0}, 2),
+    ],
+)
+async def test_keepalive_limits_decide_whether_a_connection_is_reused(
+    limits: dict[str, float], connections: int
+) -> None:
+    accepted = 0
+
+    async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal accepted
+        accepted += 1
+        try:
+            while True:
+                await reader.readuntil(b"\r\n\r\n")
+                await reader.readexactly(2)  # the b"{}" body
+                writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(answer, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    provider = {
+        "format": "openai_chat",
+        "base_url": f"http://127.0.0.1:{port}/v1",
+        "limits": limits,
+    }
+    client = UpstreamClient(Config.model_validate({"providers": {"local": provider}}))
+    await client.start()
+    try:
+        async with asyncio.timeout(5):
+            for _ in range(2):
+                assert (await client.post("local", "/chat/completions", b"{}", {})).status == 200
+    finally:
+        await client.close()
+        server.close()
+        async with asyncio.timeout(5):
+            await server.wait_closed()
+    assert accepted == connections
+
+
+async def test_disabled_tls_verification_is_logged_at_startup(fake: FakeUpstream) -> None:
+    providers = {
+        "lax": {
+            "format": "openai_chat",
+            "base_url": "https://lax.test/v1",
+            "tls": {"verify": False},
+        },
+        "strict": {"format": "openai_chat", "base_url": "https://strict.test/v1"},
+    }
+    client = UpstreamClient(Config.model_validate({"providers": providers}), transport=fake)
+    with capture_logs() as logs:
+        await client.start()
+    await client.close()
+    assert [(e["event"], e["providers"]) for e in logs] == [("tls_verification_disabled", ["lax"])]

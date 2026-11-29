@@ -44,7 +44,7 @@ CLI (`__main__.py`, argparse only): `serve` and `check` share `--config/-c`, `--
 
 - **uv project** — always use `uv run <cmd>`, never `.venv/bin/python` directly.
 - **No pydantic-ai** — pure httpx2 async. pydantic-ai's agent abstraction obscures wire-level fidelity.
-- **Upstream seam** — `upstream.py` is the only module that imports httpx2. Everything else uses `UpstreamClient.post/get/stream`, `UpstreamResponse`, `UpstreamStream`, `UpstreamError` (connect/timeout/protocol, message never names the host) and `UpstreamStatusError` (stream status >= 400, raised on enter). Stream requests send `accept-encoding: identity`; all providers share one TLS context (system trust store via truststore).
+- **Upstream seam** — `upstream.py` is the only module that imports httpx2. Everything else uses `UpstreamClient.post/get/stream`, `UpstreamResponse`, `UpstreamStream`, `UpstreamError` (connect/timeout/protocol, message never names the host) and `UpstreamStatusError` (stream status >= 400, raised on enter). Stream requests send `accept-encoding: identity`; one TLS context per distinct `tls` (`verify`, `ca_bundle`) setting, shared across providers (system trust store via truststore unless `ca_bundle` replaces it); per-provider `timeout` and `limits` map onto the client.
 - **No BaseHTTPMiddleware** — blocks SSE streaming. Auth and request-id are pure ASGI middleware.
 - **Dockerfile** — multi-stage build using uv. Project is installed into the venv; CMD uses the `rosetta-llm` CLI. `ROSETTA_CONFIG` defaults to `/app/config.json` until JSON support is removed; TOML users set it to their mount.
 - **Dockerfile.hf** — Hugging Face Spaces variant. Pulls the GHCR image directly (`FROM ghcr.io/...`) — no clone, no build. Just COPY your config.json in.
@@ -140,7 +140,9 @@ api_key_env = "ENV_VAR"              # or api_key; neither = no credential heade
 extra_headers = {}
 extra_headers_env = {}               # header -> env var
 discover = false
-timeout = { connect = 30, read = 600 }
+timeout = { connect = 30, read = 600, pool = 10 }   # write defaults to read
+limits = { max_connections = 100, max_keepalive_connections = 20, keepalive_expiry = 5 }
+tls = { verify = true }              # ca_bundle = "<pem>" replaces the trust store
 forward_cache_control = true         # openai_chat only
 auto_mode_review = "upstream"        # anthropic only: upstream | rosetta
 
@@ -167,7 +169,7 @@ Model id format: `<provider_key>/<model_name>` (e.g., `anthropic/claude-opus-4-7
 - `tests/support/contracts.py` — SDK-schema plus lifecycle validators for every wire format (`validate_anthropic_message/stream`, `validate_chat_completion/stream`, `validate_response/responses_stream`); each failure starts with `[<rule>]`.
 - `tests/fixtures/sse/<format>/` — upstream SSE fixtures (text, tool_call, reasoning, error_midstream; anthropic also tool_call_safeguards), each opening with a comment naming the documentation it follows.
 - `tests/test_harness.py` — the harness itself: fixtures pass, targeted mutations fail their named rule, passthrough stays byte-identical under any upstream chunking (hypothesis).
-- `tests/test_upstream.py` — `UpstreamClient` contract: error-status streams, capped error body, stream headers, credential header only with a key, transport-error kinds without host leakage.
+- `tests/test_upstream.py` — `UpstreamClient` contract: error-status streams, capped error body, stream headers, credential header only with a key, configured timeouts on each request, `max_connections` and `pool` against a loopback server, transport-error kinds without host leakage.
 - `tests/test_config.py` — TOML and its legacy-JSON equivalent load equal, unknown keys by dotted path, reference and env-var failures, secrets absent from `repr` and errors, path precedence, schema freshness, the example loads. `tests/support/toml.py` writes TOML for test configs.
 - `tests/test_e2e.py` — FastAPI TestClient + FakeUpstream: health, models, count_tokens, Chat passthrough, Anthropic→Chat translation, unknown provider 400, upstream-error format matching, auth, stream passthrough, auto mode passthrough (keeps `safeguards`/`safeguard_results`), prompt-cache breakpoints sent to Chat models unless opted out at provider or model level, `[models]` entries of a discovering provider.
 - `tests/test_auto_mode.py` — Rosetta's auto mode review end to end: verdicts on translated and `auto_mode_review: "rosetta"` responses (JSON and SSE), what the classifier is sent (no tool results or assistant prose), every failure as `unavailable`, truncated tool calls, the unconfigured 400, built-in rules from a fake `claude` executable, setup errors, logging.

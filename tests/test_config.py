@@ -331,3 +331,24 @@ def test_example_config_loads(monkeypatch: pytest.MonkeyPatch) -> None:
     config = load_config(example)
     assert set(config.providers) == {"openai", "anthropic", "gateway", "local"}
     assert config.providers["local"].credential is None
+
+
+@pytest.mark.parametrize(
+    ("tls", "fragment"),
+    [
+        ({"ca_bundle": "missing.pem"}, "missing.pem is not a file"),
+        ({"ca_bundle": "not-pem.txt"}, "not-pem.txt is not a readable PEM bundle"),
+        (
+            {"verify": False, "ca_bundle": "not-pem.txt"},
+            "ca_bundle has no effect with verify = false",
+        ),
+    ],
+)
+def test_unusable_ca_bundle_fails_the_load(
+    tmp_path: Path, tls: dict[str, Any], fragment: str
+) -> None:
+    (tmp_path / "not-pem.txt").write_text("not a certificate")
+    tls = {**tls, "ca_bundle": str(tmp_path / tls["ca_bundle"])}
+    message = _error(tmp_path, {"providers": {"p": {**_CHAT, "tls": tls}}})
+    assert fragment in message
+    assert message.splitlines()[0].startswith("  providers.p.tls: ")

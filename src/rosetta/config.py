@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import tomllib
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -77,8 +78,53 @@ class ModelConfig(_Table):
 
 
 class TimeoutConfig(_Table):
+    """Seconds per phase of an upstream request."""
+
     connect: float = Field(default=30.0, gt=0)
     read: float = Field(default=600.0, gt=0)
+    # None follows `read`: a large request body uploads at the pace the
+    # upstream reads it.
+    write: float | None = Field(default=None, gt=0)
+    # Wait for a free connection when `limits.max_connections` are all busy.
+    pool: float = Field(default=10.0, gt=0)
+
+    @property
+    def effective_write(self) -> float:
+        return self.read if self.write is None else self.write
+
+
+class LimitsConfig(_Table):
+    """Connection pool of one provider."""
+
+    max_connections: int = Field(default=100, ge=1)
+    max_keepalive_connections: int = Field(default=20, ge=0)
+    keepalive_expiry: float = Field(default=5.0, ge=0)
+
+
+class TlsConfig(_Table):
+    """How one provider's certificate is verified."""
+
+    # false accepts any certificate, so anyone on the path can read the traffic.
+    verify: bool = True
+    # A PEM bundle that replaces the system trust store (as SSL_CERT_FILE does);
+    # include public roots in it if the provider needs them.
+    ca_bundle: Path | None = None
+
+    @model_validator(mode="after")
+    def _check_bundle(self) -> TlsConfig:
+        if self.ca_bundle is None:
+            return self
+        if not self.verify:
+            raise ValueError("ca_bundle has no effect with verify = false; remove one")
+        path = self.ca_bundle.expanduser()
+        if not path.is_file():
+            raise ValueError(f"ca_bundle {path} is not a file")
+        try:
+            ssl.create_default_context(cafile=path)
+        except (ssl.SSLError, OSError) as exc:
+            raise ValueError(f"ca_bundle {path} is not a readable PEM bundle: {exc}") from exc
+        self.ca_bundle = path
+        return self
 
 
 class ProviderConfig(_Table):
@@ -92,6 +138,8 @@ class ProviderConfig(_Table):
     # List the upstream's models on /v1/models; `[models]` entries still configure them.
     discover: bool = False
     timeout: TimeoutConfig = Field(default_factory=TimeoutConfig)
+    limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    tls: TlsConfig = Field(default_factory=TlsConfig)
     # `openai_chat` only: send prompt-cache breakpoints as `cache_control`, the
     # extension LiteLLM and OpenRouter accept for Anthropic-backed models.
     # Opt a model out where its upstream rejects the field (strict Chat

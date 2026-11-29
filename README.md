@@ -130,7 +130,9 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[providers.<key>] extra_headers` | `{}` | Headers added to every upstream request |
 | `[providers.<key>] extra_headers_env` | `{}` | Header name → variable holding its value; a header cannot be in both tables |
 | `[providers.<key>] discover` | `false` | List the upstream's models on `/v1/models` |
-| `[providers.<key>] timeout` | `{ connect = 30, read = 600 }` | Seconds |
+| `[providers.<key>] timeout` | `{ connect = 30, read = 600, pool = 10 }` | Seconds per phase; `write` defaults to `read`; `pool` is the wait for a free connection |
+| `[providers.<key>] limits` | `{ max_connections = 100, max_keepalive_connections = 20, keepalive_expiry = 5 }` | Connection pool; past `max_connections`, a request waits up to `timeout.pool`, then fails as a timeout |
+| `[providers.<key>] tls` | `{ verify = true }` | `ca_bundle`: a PEM file that replaces the system trust store (as `SSL_CERT_FILE` does), checked at load; `verify = false` accepts any certificate and logs `tls_verification_disabled` at startup |
 | `[providers.<key>] forward_cache_control` | `true` | `openai_chat` only; see [Prompt caching](#prompt-caching) |
 | `[providers.<key>] auto_mode_review` | `"upstream"` | `anthropic` only; see [Auto mode classifier](#auto-mode-classifier) |
 | `[models."<p>/<m>"] upstream_name` | the model name | Name sent upstream |

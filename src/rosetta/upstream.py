@@ -11,6 +11,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -18,7 +19,7 @@ import httpx2
 import orjson
 
 from rosetta import __version__
-from rosetta.config import Config
+from rosetta.config import Config, TlsConfig
 from rosetta.observability import body_fields, get_logger, ms_since, redact_headers, request_log
 
 type TransportErrorKind = Literal["connect", "timeout", "protocol"]
@@ -26,7 +27,6 @@ type TransportErrorKind = Literal["connect", "timeout", "protocol"]
 # Error bodies on streams are only ever shown to clients as a message; a
 # misbehaving upstream must not make us buffer an unbounded body.
 _STREAM_ERROR_BODY_LIMIT = 1024 * 1024
-_POOL_TIMEOUT_S = 10.0
 _USER_AGENT = f"rosetta/{__version__}"
 _KIND_MESSAGE: dict[TransportErrorKind, str] = {
     "connect": "connection failed",
@@ -160,13 +160,22 @@ class UpstreamStream:
         return b"".join(parts)
 
 
+def _ssl_context(tls: TlsConfig) -> ssl.SSLContext:
+    if not tls.verify:
+        return httpx2.create_ssl_context(verify=False)
+    if tls.ca_bundle is not None:
+        return ssl.create_default_context(cafile=tls.ca_bundle)
+    return httpx2.create_ssl_context()
+
+
 class UpstreamClient:
     """One pooled HTTP client per provider, created in `start()`.
 
     Args:
         config: Provider connection settings are read from `config.providers`.
         transport: Replaces the network for every provider (tests use an
-            in-memory transport). When set, TLS settings are not used.
+            in-memory transport). When set, TLS settings and connection limits
+            are not used.
     """
 
     def __init__(self, config: Config, transport: httpx2.AsyncBaseTransport | None = None) -> None:
@@ -175,11 +184,9 @@ class UpstreamClient:
         self._clients: dict[str, httpx2.AsyncClient] = {}
 
     async def start(self) -> None:
-        # One context for all providers: building it loads the trust store,
-        # which is the expensive part of client construction.
-        ssl_context: ssl.SSLContext | None = None
-        if self._transport is None:
-            ssl_context = httpx2.create_ssl_context()
+        # One context per distinct TLS setting: building one loads the trust
+        # store, which is the expensive part of client construction.
+        contexts: dict[tuple[bool, Path | None], ssl.SSLContext] = {}
         for key, prov in self._config.providers.items():
             headers = prov.headers
             if prov.format == "anthropic":
@@ -192,18 +199,33 @@ class UpstreamClient:
                     headers["Authorization"] = f"Bearer {prov.credential}"
             headers.setdefault("user-agent", _USER_AGENT)
 
+            verify: ssl.SSLContext | bool = True
+            if self._transport is None:
+                tls = (prov.tls.verify, prov.tls.ca_bundle)
+                if tls not in contexts:
+                    contexts[tls] = _ssl_context(prov.tls)
+                verify = contexts[tls]
+            limits = prov.limits
             self._clients[key] = httpx2.AsyncClient(
                 base_url=prov.base_url.rstrip("/"),
                 headers=headers,
                 timeout=httpx2.Timeout(
                     connect=prov.timeout.connect,
                     read=prov.timeout.read,
-                    write=prov.timeout.read,
-                    pool=_POOL_TIMEOUT_S,
+                    write=prov.timeout.effective_write,
+                    pool=prov.timeout.pool,
                 ),
-                verify=ssl_context if ssl_context is not None else True,
+                limits=httpx2.Limits(
+                    max_connections=limits.max_connections,
+                    max_keepalive_connections=limits.max_keepalive_connections,
+                    keepalive_expiry=limits.keepalive_expiry,
+                ),
+                verify=verify,
                 transport=self._transport,
             )
+        unverified = [key for key, prov in self._config.providers.items() if not prov.tls.verify]
+        if unverified:
+            get_logger().warning("tls_verification_disabled", providers=unverified)
 
     async def close(self) -> None:
         for client in self._clients.values():

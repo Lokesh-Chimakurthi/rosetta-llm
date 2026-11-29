@@ -48,7 +48,10 @@ api_key_env = "GATEWAY_API_KEY"
 extra_headers = { "X-Team" = "platform" }
 # Header name -> environment variable holding its value.
 extra_headers_env = { "X-Gateway-Token" = "GATEWAY_TOKEN" }
-timeout = { connect = 30, read = 600 }
+timeout = { connect = 30, read = 600, pool = 10 }      # write defaults to read
+limits = { max_connections = 100, max_keepalive_connections = 20, keepalive_expiry = 5 }
+# ca_bundle replaces the system trust store; verify = false accepts any certificate.
+# tls = { ca_bundle = "~/.rosetta-llm/corp-ca.pem" }
 # Send prompt-cache breakpoints as cache_control (openai_chat only; default true).
 forward_cache_control = true
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -139,3 +141,74 @@ async def test_credential_header_is_sent_only_when_a_key_is_configured(
     assert {
         name: sent[name] for name in ("authorization", "x-api-key") if name in sent
     } == expected
+
+
+@pytest.mark.parametrize(
+    ("phases", "expected"),
+    [
+        ({"connect": 1, "read": 2}, {"connect": 1, "read": 2, "write": 2, "pool": 10}),
+        (
+            {"connect": 1, "read": 2, "write": 3, "pool": 4},
+            {"connect": 1, "read": 2, "write": 3, "pool": 4},
+        ),
+    ],
+)
+async def test_configured_timeouts_reach_each_request(
+    phases: dict[str, float], expected: dict[str, float], fake: FakeUpstream
+) -> None:
+    provider = {"format": "openai_chat", "base_url": "https://t.test/v1", "timeout": phases}
+    cfg = Config.model_validate({"providers": {"t": provider}})
+    fake.bind(cfg)
+    fake.add_json("t", "POST", "/chat/completions", 200, {})
+    client = UpstreamClient(cfg, transport=fake)
+    await client.start()
+    try:
+        await client.post("t", "/chat/completions", b"{}", {})
+    finally:
+        await client.close()
+    assert fake.requests[-1].timeout == expected
+
+
+async def test_max_connections_and_pool_timeout_reach_the_network_pool() -> None:
+    """With one connection allowed and held, the next request waits `pool` seconds, then fails."""
+    accepted = 0
+    first_arrived = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal accepted
+        accepted += 1
+        await reader.readuntil(b"\r\n\r\n")
+        first_arrived.set()
+        await release.wait()  # hold the connection without answering
+        writer.close()
+
+    server = await asyncio.start_server(hold, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    provider = {
+        "format": "openai_chat",
+        "base_url": f"http://127.0.0.1:{port}/v1",
+        "timeout": {"connect": 5, "read": 30, "pool": 0.05},
+        "limits": {"max_connections": 1},
+    }
+    cfg = Config.model_validate({"providers": {"held": provider}})
+    client = UpstreamClient(cfg)
+    await client.start()
+    first = asyncio.create_task(client.post("held", "/chat/completions", b"{}", {}))
+    try:
+        async with asyncio.timeout(5):
+            await first_arrived.wait()
+            with pytest.raises(UpstreamError) as info:
+                await client.post("held", "/chat/completions", b"{}", {})
+        assert info.value.kind == "timeout"
+        assert accepted == 1
+    finally:
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+        await client.close()
+        release.set()
+        server.close()
+        # wait_closed also waits for open connections, so bound it.
+        async with asyncio.timeout(5):
+            await server.wait_closed()

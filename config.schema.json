@@ -83,6 +83,32 @@
       "title": "Capabilities",
       "type": "object"
     },
+    "LimitsConfig": {
+      "additionalProperties": false,
+      "description": "Connection pool of one provider.",
+      "properties": {
+        "keepalive_expiry": {
+          "default": 5.0,
+          "minimum": 0,
+          "title": "Keepalive Expiry",
+          "type": "number"
+        },
+        "max_connections": {
+          "default": 100,
+          "minimum": 1,
+          "title": "Max Connections",
+          "type": "integer"
+        },
+        "max_keepalive_connections": {
+          "default": 20,
+          "minimum": 0,
+          "title": "Max Keepalive Connections",
+          "type": "integer"
+        }
+      },
+      "title": "LimitsConfig",
+      "type": "object"
+    },
     "ModelConfig": {
       "additionalProperties": false,
       "description": "Settings for one model, keyed `\"<provider>/<model>\"` under `[models]`.",
@@ -202,8 +228,14 @@
           "title": "Forward Cache Control",
           "type": "boolean"
         },
+        "limits": {
+          "$ref": "#/$defs/LimitsConfig"
+        },
         "timeout": {
           "$ref": "#/$defs/TimeoutConfig"
+        },
+        "tls": {
+          "$ref": "#/$defs/TlsConfig"
         }
       },
       "required": [
@@ -255,6 +287,7 @@
     },
     "TimeoutConfig": {
       "additionalProperties": false,
+      "description": "Seconds per phase of an upstream request.",
       "properties": {
         "connect": {
           "default": 30.0,
@@ -262,14 +295,59 @@
           "title": "Connect",
           "type": "number"
         },
+        "pool": {
+          "default": 10.0,
+          "exclusiveMinimum": 0,
+          "title": "Pool",
+          "type": "number"
+        },
         "read": {
           "default": 600.0,
           "exclusiveMinimum": 0,
           "title": "Read",
           "type": "number"
+        },
+        "write": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Write"
         }
       },
       "title": "TimeoutConfig",
+      "type": "object"
+    },
+    "TlsConfig": {
+      "additionalProperties": false,
+      "description": "How one provider's certificate is verified.",
+      "properties": {
+        "ca_bundle": {
+          "anyOf": [
+            {
+              "format": "path",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ca Bundle"
+        },
+        "verify": {
+          "default": true,
+          "title": "Verify",
+          "type": "boolean"
+        }
+      },
+      "title": "TlsConfig",
       "type": "object"
     }
   },

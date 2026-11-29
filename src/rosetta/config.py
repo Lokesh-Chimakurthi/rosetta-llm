@@ -24,6 +24,7 @@ from pydantic import (
     SecretStr,
     StringConstraints,
     ValidationError,
+    ValidationInfo,
     model_validator,
 )
 
@@ -143,17 +144,21 @@ class TlsConfig(_Table):
     # false accepts any certificate, so anyone on the path can read the traffic.
     verify: bool = True
     # A PEM bundle that replaces the system trust store (as SSL_CERT_FILE does);
-    # include public roots in it if the provider needs them.
+    # include public roots in it if the provider needs them. A relative path is
+    # relative to the config file.
     # strict=False: TOML has no path type, so a string is the only way to write one.
     ca_bundle: Annotated[Path, Field(strict=False)] | None = None
 
     @model_validator(mode="after")
-    def _check_bundle(self) -> TlsConfig:
+    def _check_bundle(self, info: ValidationInfo) -> TlsConfig:
         if self.ca_bundle is None:
             return self
         if not self.verify:
             raise ValueError("ca_bundle has no effect with verify = false; remove one")
         path = self.ca_bundle.expanduser()
+        config_dir = (info.context or {}).get("config_dir")
+        if config_dir is not None and not path.is_absolute():
+            path = config_dir / path
         if not path.is_file():
             raise ValueError(f"ca_bundle {path} is not a file")
         try:
@@ -394,7 +399,7 @@ def load_config(path: Path) -> Config:
         case _:
             raise ConfigError(f"unsupported config file type {path.suffix!r}; use .toml")
     try:
-        return Config.model_validate(data)
+        return Config.model_validate(data, context={"config_dir": path.resolve().parent})
     except ValidationError as exc:
         message = _describe(exc)
         if path.suffix != ".toml":

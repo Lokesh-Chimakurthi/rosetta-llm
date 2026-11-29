@@ -396,3 +396,17 @@ def test_legacy_json_errors_explain_their_toml_paths(tmp_path: Path) -> None:
     assert first == '  models."p/m".display_name: Extra inputs are not permitted'
     assert "paths name the TOML layout" in note
     assert note.endswith("#migrating-from-json)")
+
+
+def test_relative_ca_bundle_is_relative_to_the_config_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "conf"
+    config_dir.mkdir()
+    (config_dir / "bundle.pem").write_text("not a certificate")
+    monkeypatch.chdir(tmp_path)
+    data = {"providers": {"p": {**_CHAT, "tls": {"ca_bundle": "bundle.pem"}}}}
+    with pytest.raises(ConfigError) as info:
+        load_config(_write(config_dir, "config.toml", toml.dumps(data)))
+    # Found next to the config (not in the working directory), then rejected as non-PEM.
+    assert f"{config_dir / 'bundle.pem'} is not a readable PEM bundle" in str(info.value)

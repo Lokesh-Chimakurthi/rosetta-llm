@@ -13,7 +13,15 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, MutableMapping
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Mapping,
+    MutableMapping,
+)
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -74,8 +82,14 @@ def ms_since(started: float) -> int:
     return round((time.perf_counter() - started) * 1000)
 
 
-def redact_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
-    return {k.lower(): ("***" if k.lower() in _REDACTED_HEADERS else v) for k, v in headers}
+def redact_headers(
+    headers: Iterable[tuple[str, str]], secret: Collection[str] = ()
+) -> dict[str, str]:
+    """Headers for a log line; credential headers and `secret` (lower-case names) become `***`."""
+    return {
+        k.lower(): ("***" if k.lower() in _REDACTED_HEADERS or k.lower() in secret else v)
+        for k, v in headers
+    }
 
 
 def body_fields(prefix: bytes, size: int) -> dict[str, Any]:

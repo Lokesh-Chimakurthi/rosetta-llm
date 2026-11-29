@@ -107,7 +107,9 @@ def _transport_error(provider_key: str, exc: httpx2.RequestError) -> UpstreamErr
     return UpstreamError(provider_key, "protocol")
 
 
-def _log_request(provider_key: str, request: httpx2.Request, *, stream: bool) -> bool:
+def _log_request(
+    provider_key: str, request: httpx2.Request, secret: frozenset[str], *, stream: bool
+) -> bool:
     """Emit `upstream_request` at debug; returns whether debug is on."""
     rec = request_log()
     if not rec.debug:
@@ -120,7 +122,7 @@ def _log_request(provider_key: str, request: httpx2.Request, *, stream: bool) ->
         "body_bytes": len(request.content),
     }
     if rec.log_headers:
-        event["headers"] = redact_headers(request.headers.items())
+        event["headers"] = redact_headers(request.headers.items(), secret)
     if rec.log_bodies:
         event.update(body_fields(request.content, len(request.content)))
     get_logger().debug("upstream_request", **event)
@@ -232,6 +234,8 @@ class UpstreamClient:
         self._transport = transport
         self._clients: dict[str, httpx2.AsyncClient] = {}
         self._forwarding: dict[str, _Forwarding] = {}
+        # Per provider: `extra_headers_env` names, whose values are secrets.
+        self._secret_headers: dict[str, frozenset[str]] = {}
 
     async def start(self) -> None:
         # One context per distinct TLS setting: building one loads the trust
@@ -255,6 +259,7 @@ class UpstreamClient:
                 defaults["anthropic-version"] = "2023-06-01"
             headers = {**defaults, **configured}
             self._forwarding[key] = _forwarding(prov.forward_header_patterns, configured)
+            self._secret_headers[key] = frozenset(name.lower() for name in prov.extra_headers_env)
 
             verify: ssl.SSLContext | bool = True
             if self._transport is None:
@@ -289,6 +294,7 @@ class UpstreamClient:
             await client.aclose()
         self._clients.clear()
         self._forwarding.clear()
+        self._secret_headers.clear()
 
     def _client(self, provider_key: str) -> httpx2.AsyncClient:
         client = self._clients.get(provider_key)
@@ -344,7 +350,9 @@ class UpstreamClient:
 
     async def _send_and_read(self, provider_key: str, request: httpx2.Request) -> UpstreamResponse:
         client = self._client(provider_key)
-        debug = _log_request(provider_key, request, stream=False)
+        debug = _log_request(
+            provider_key, request, self._secret_headers[provider_key], stream=False
+        )
         started = time.perf_counter()
         try:
             resp = await client.send(request, stream=True)
@@ -391,7 +399,9 @@ class UpstreamClient:
                 "accept-encoding": "identity",
             },
         )
-        debug = _log_request(provider_key, request, stream=True)
+        debug = _log_request(
+            provider_key, request, self._secret_headers[provider_key], stream=True
+        )
         started = time.perf_counter()
         try:
             response = await client.send(request, stream=True)

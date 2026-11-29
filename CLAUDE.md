@@ -106,7 +106,7 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 ### Logging
 - `RequestContextMiddleware` owns the per-request `RequestLog` (contextvar, `request_log()`); code sets fields on it instead of logging. `request_started` is emitted once (pipeline after model resolution, else at response start); `request_completed` only with `log_completed`, level by status. `/health` is never logged.
 - Debug adds `upstream_request`/`upstream_response` (from `upstream.py`). Headers and bodies appear only with debug plus `log_headers`/`log_bodies`; bodies come from a pass-through receive tap capped at 64 KiB — never buffer the body. No per-chunk counters or logs.
-- Credential header values are redacted; startup and error messages never contain provider URLs or keys. README "Logging" documents every event and field.
+- Credential header values, and values of a provider's `extra_headers_env` headers, are redacted; startup and error messages never contain provider URLs or keys. README "Logging" documents every event and field.
 
 ### Streaming
 - **Ping injection**: when outbound format is anthropic, `wrap_with_ping()` emits a `ping` event if 15s pass without an upstream event. Uses a producer-task + queue pattern so the source generator is never cancelled mid-await.

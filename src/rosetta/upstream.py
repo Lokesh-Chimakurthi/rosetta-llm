@@ -241,21 +241,19 @@ class UpstreamClient:
             # Precedence: credential > extra_headers > forwarded inbound > defaults.
             # Forwarded headers are per request, so they override the client's
             # headers; the ones the provider sets itself are never forwarded.
-            configured = prov.headers
+            # Names are lower-cased first: header names are case-insensitive, and
+            # two spellings of one name would both be sent.
+            configured = {name.lower(): value for name, value in prov.headers.items()}
             # No key (a local server): send no credential header at all.
             if prov.credential is not None:
                 if prov.format == "anthropic":
                     configured["x-api-key"] = prov.credential
                 else:
-                    configured["Authorization"] = f"Bearer {prov.credential}"
+                    configured["authorization"] = f"Bearer {prov.credential}"
             defaults = {"user-agent": _USER_AGENT}
             if prov.format == "anthropic":
                 defaults["anthropic-version"] = "2023-06-01"
-            configured_names = {name.lower() for name in configured}
-            headers = {
-                **{k: v for k, v in defaults.items() if k not in configured_names},
-                **configured,
-            }
+            headers = {**defaults, **configured}
             self._forwarding[key] = _forwarding(prov.forward_header_patterns, configured)
 
             verify: ssl.SSLContext | bool = True

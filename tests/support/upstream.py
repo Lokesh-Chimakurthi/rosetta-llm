@@ -173,6 +173,8 @@ class FakeUpstream(httpx2.AsyncBaseTransport):
                 provider_key,
                 request.method,
                 path,
+                # httpx2 joins repeated fields with ", " (RFC 9110 §5.3), so a
+                # header sent twice shows up as one combined value.
                 {k.lower(): v for k, v in request.headers.items()},
                 body,
                 dict(request.extensions.get("timeout", {})),

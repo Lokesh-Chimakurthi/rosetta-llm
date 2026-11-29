@@ -729,6 +729,31 @@ def test_anthropic_provider_receives_anthropic_headers_only() -> None:
     }
 
 
+def test_streaming_requests_forward_the_same_headers() -> None:
+    fake = FakeUpstream()
+    fake.add_sse("anth", "/messages", "text")
+    body: dict[str, Any] = {
+        "model": "anth/claude",
+        "max_tokens": 8,
+        "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    headers = {**_INBOUND, "accept-encoding": "gzip"}
+    with (
+        build_client(_HEADER_CONFIG, fake) as client,
+        client.stream("POST", "/v1/messages", json=body, headers=headers) as r,
+    ):
+        r.read()
+    sent = fake.requests[-1].headers
+    assert {name: sent[name] for name in _WATCHED if name in sent} == {
+        "anthropic-beta": "beta-1",
+        "anthropic-workspace-id": "ws-1",
+        "anthropic-version": "2023-06-01",
+        "x-api-key": "sk-anth",
+    }
+    assert sent["accept-encoding"] == "identity"
+
+
 def test_forwarded_anthropic_version_replaces_the_default() -> None:
     sent = _sent_headers("/v1/messages", "anth/claude", {"anthropic-version": "2099-01-01"})
     assert sent["anthropic-version"] == "2099-01-01"

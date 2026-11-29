@@ -212,3 +212,29 @@ async def test_max_connections_and_pool_timeout_reach_the_network_pool() -> None
         # wait_closed also waits for open connections, so bound it.
         async with asyncio.timeout(5):
             await server.wait_closed()
+
+
+@pytest.mark.parametrize(
+    ("fmt", "extra", "name", "expected"),
+    [
+        ("openai_chat", {"authorization": "Bearer other"}, "authorization", "Bearer sk-up"),
+        ("anthropic", {"X-Api-Key": "other"}, "x-api-key", "sk-up"),
+        ("anthropic", {"Anthropic-Version": "2024-01-01"}, "anthropic-version", "2024-01-01"),
+        ("openai_chat", {"User-Agent": "custom/1"}, "user-agent", "custom/1"),
+    ],
+)
+async def test_credential_beats_extra_headers_beat_defaults_in_any_case(
+    fmt: str, extra: dict[str, str], name: str, expected: str, fake: FakeUpstream
+) -> None:
+    provider = {"format": fmt, "base_url": "https://p.test/v1", "api_key": "sk-up"}
+    cfg = Config.model_validate({"providers": {"p": {**provider, "extra_headers": extra}}})
+    fake.bind(cfg)
+    fake.add_json("p", "POST", "/messages", 200, {})
+    client = UpstreamClient(cfg, transport=fake)
+    await client.start()
+    try:
+        await client.post("p", "/messages", b"{}", {})
+    finally:
+        await client.close()
+    # A header sent twice would arrive as one comma-joined value.
+    assert fake.requests[-1].headers[name] == expected

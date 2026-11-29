@@ -42,6 +42,8 @@ _RESERVED_PROVIDER_KEYS = frozenset({"claude-code"})
 ProviderKey = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+$")]
 ModelId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+/.+$")]
 EnvVarName = Annotated[str, StringConstraints(min_length=1)]
+# An RFC 9110 field name, optionally ending in `*` for a prefix match; `*` alone matches all.
+HeaderPattern = Annotated[str, StringConstraints(pattern=r"^([!#$%&'+.^_`|~0-9A-Za-z-]+\*?|\*)$")]
 
 
 class ConfigError(Exception):
@@ -135,6 +137,9 @@ class ProviderConfig(_Table):
     extra_headers: dict[str, str] = Field(default_factory=dict)
     # Header name -> environment variable holding its (secret) value.
     extra_headers_env: dict[str, EnvVarName] = Field(default_factory=dict)
+    # Inbound request headers sent on; None means `["anthropic-*"]` for
+    # `anthropic` providers and none otherwise. Case-insensitive.
+    forward_headers: list[HeaderPattern] | None = None
     # List the upstream's models on /v1/models; `[models]` entries still configure them.
     discover: bool = False
     timeout: TimeoutConfig = Field(default_factory=TimeoutConfig)
@@ -182,6 +187,13 @@ class ProviderConfig(_Table):
             )
         self._env_headers = {h: _require_env(v) for h, v in self.extra_headers_env.items()}
         return self
+
+    @property
+    def forward_header_patterns(self) -> tuple[str, ...]:
+        """Lower-cased `forward_headers`, or the format's default."""
+        if self.forward_headers is None:
+            return ("anthropic-*",) if self.format == "anthropic" else ()
+        return tuple(pattern.lower() for pattern in self.forward_headers)
 
     @property
     def credential(self) -> str | None:

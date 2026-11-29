@@ -130,6 +130,7 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[providers.<key>] api_key` / `api_key_env` | none | The key, or the variable holding it; at most one. With neither, no credential header is sent (local servers) |
 | `[providers.<key>] extra_headers` | `{}` | Headers added to every upstream request |
 | `[providers.<key>] extra_headers_env` | `{}` | Header name → variable holding its value; a header cannot be in both tables |
+| `[providers.<key>] forward_headers` | `["anthropic-*"]` for `anthropic`, `[]` otherwise | Inbound headers sent on; see [Headers forwarded upstream](#headers-forwarded-upstream) |
 | `[providers.<key>] discover` | `false` | List the upstream's models on `/v1/models` |
 | `[providers.<key>] timeout` | `{ connect = 30, read = 600, pool = 10 }` | Seconds per phase; `write` defaults to `read`; `pool` is the wait for a free connection |
 | `[providers.<key>] limits` | `{ max_connections = 100, max_keepalive_connections = 20, keepalive_expiry = 5 }` | Connection pool; past `max_connections`, a request waits up to `timeout.pool`, then fails as a timeout |
@@ -246,7 +247,16 @@ For example, if your config has an OpenAI provider with `gpt-5.4`, it appears in
 
 ### Headers forwarded upstream
 
-Rosetta forwards Claude Code's session headers (`anthropic-beta`, `anthropic-version`, `X-Claude-Code-Session-Id`) to every upstream call, preserving prompt caching and feature detection.
+Each provider's `forward_headers` lists the inbound request headers it receives. Matching is case-insensitive, and a trailing `*` matches a prefix (`*` alone matches every header). The default is `["anthropic-*"]` for `anthropic` providers — Claude Code's `anthropic-beta`, `anthropic-version` and any `anthropic-*` header added later, as [Anthropic's gateway guide](https://code.claude.com/docs/en/llm-gateway-protocol#forward-as-open-lists) asks — and none for the OpenAI formats.
+
+```toml
+[providers.gateway]
+forward_headers = ["x-request-source", "x-team-*"]
+```
+
+- Never forwarded, whatever the list says: `authorization`, `x-api-key`, `proxy-authorization`, `cookie`, `host`, `content-length`, `content-encoding`, `transfer-encoding`, `accept-encoding`, and the hop-by-hop fields of [RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1) (`connection`, `keep-alive`, `proxy-connection`, `te`, `trailer`, `upgrade`).
+- Precedence: the provider's credential header > `extra_headers` > forwarded inbound headers > defaults (`anthropic-version: 2023-06-01` for `anthropic` providers, `user-agent`).
+- `X-Claude-Code-Session-Id` is not forwarded by default; at debug with `log_completed` it is logged as `session_id` (see [Logging](#logging)).
 
 ### Prompt caching
 

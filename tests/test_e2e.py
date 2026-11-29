@@ -658,3 +658,92 @@ def test_chat_stream_from_anthropic_reports_prompt_tokens_from_message_start(
     ]
     usage = next(c["usage"] for c in reversed(chunks) if c.get("usage"))
     assert (usage["prompt_tokens"], usage["completion_tokens"]) == (25, 15)
+
+
+_HEADER_CONFIG: dict[str, Any] = {
+    "providers": {
+        "anth": {"format": "anthropic", "base_url": "https://anth.test/v1", "api_key": "sk-anth"},
+        "chat": {
+            "format": "openai_chat",
+            "base_url": "https://chat.test/v1",
+            "api_key": "sk-chat",
+        },
+        "custom": {
+            "format": "openai_chat",
+            "base_url": "https://custom.test/v1",
+            "api_key": "sk-custom",
+            "forward_headers": ["X-Custom", "x-team-*", "authorization", "cookie"],
+            "extra_headers": {"X-Team-Id": "configured"},
+        },
+    }
+}
+_ANTHROPIC_MESSAGE: dict[str, Any] = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude",
+    "content": [{"type": "text", "text": "hi"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+_INBOUND = {
+    "anthropic-beta": "beta-1",
+    "anthropic-workspace-id": "ws-1",
+    "x-claude-code-session-id": "sess-1",
+    "x-custom": "custom-1",
+    "x-team-a": "team-a",
+    "x-team-id": "inbound",
+    "authorization": "Bearer sk-proxy-client",
+    "cookie": "session=1",
+}
+_WATCHED = (*_INBOUND, "anthropic-version", "x-api-key")
+
+
+def _sent_headers(path: str, model: str, headers: dict[str, str]) -> dict[str, str]:
+    provider = model.split("/", 1)[0]
+    fake = FakeUpstream()
+    upstream_path, reply = (
+        ("/messages", _ANTHROPIC_MESSAGE)
+        if provider == "anth"
+        else ("/chat/completions", _CHAT_COMPLETION)
+    )
+    fake.add_json(provider, "POST", upstream_path, 200, reply)
+    body: dict[str, Any] = {
+        "model": model,
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    with build_client(_HEADER_CONFIG, fake) as client:
+        assert client.post(path, json=body, headers=headers).status_code == 200
+    sent = fake.requests[-1].headers
+    return {name: sent[name] for name in _WATCHED if name in sent}
+
+
+def test_anthropic_provider_receives_anthropic_headers_only() -> None:
+    assert _sent_headers("/v1/messages", "anth/claude", _INBOUND) == {
+        "anthropic-beta": "beta-1",
+        "anthropic-workspace-id": "ws-1",
+        "anthropic-version": "2023-06-01",
+        "x-api-key": "sk-anth",
+    }
+
+
+def test_forwarded_anthropic_version_replaces_the_default() -> None:
+    sent = _sent_headers("/v1/messages", "anth/claude", {"anthropic-version": "2099-01-01"})
+    assert sent["anthropic-version"] == "2099-01-01"
+
+
+def test_openai_provider_receives_no_inbound_headers_by_default() -> None:
+    assert _sent_headers("/v1/chat/completions", "chat/m", _INBOUND) == {
+        "authorization": "Bearer sk-chat"
+    }
+
+
+def test_configured_patterns_forward_but_never_credentials_or_configured_headers() -> None:
+    assert _sent_headers("/v1/chat/completions", "custom/m", _INBOUND) == {
+        "x-custom": "custom-1",
+        "x-team-a": "team-a",
+        "x-team-id": "configured",
+        "authorization": "Bearer sk-custom",
+    }

@@ -46,6 +46,9 @@ format = "openai_chat"
 base_url = "https://gateway.example.com/v1"
 api_key_env = "GATEWAY_API_KEY"
 extra_headers = { "X-Team" = "platform" }
+# Inbound headers sent on (case-insensitive; trailing * matches a prefix).
+# Default: ["anthropic-*"] for anthropic providers, [] otherwise.
+forward_headers = ["x-request-source"]
 # Header name -> environment variable holding its value.
 extra_headers_env = { "X-Gateway-Token" = "GATEWAY_TOKEN" }
 timeout = { connect = 30, read = 600, pool = 10 }      # write defaults to read

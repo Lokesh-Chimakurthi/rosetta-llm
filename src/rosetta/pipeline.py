@@ -45,20 +45,11 @@ from rosetta.routing import ModelNotFound, resolve_model
 from rosetta.stream_codecs import anthropic as ac_stream
 from rosetta.upstream import UpstreamClient, UpstreamError, UpstreamStatusError
 
-# Anthropic headers that MUST be forwarded upstream per the Claude Code LLM Gateway spec.
-_ANTHROPIC_FORWARD_HEADERS = frozenset(
-    {"anthropic-beta", "anthropic-version", "x-claude-code-session-id"}
-)
-
 _STREAM_HEADERS = {
     "Cache-Control": "no-cache",
     "Connection": "keep-alive",
     "X-Accel-Buffering": "no",
 }
-
-
-def _forwarded_headers(request: Request) -> dict[str, str]:
-    return {k: request.headers[k] for k in _ANTHROPIC_FORWARD_HEADERS if k in request.headers}
 
 
 async def handle(
@@ -105,7 +96,8 @@ async def handle(
     rec.route = "passthrough" if inbound_format == provider.format else "translate"
     rec.log_started()
 
-    fwd_headers = _forwarded_headers(request)
+    # upstream.py picks what each provider receives (`forward_headers`).
+    client_headers = dict(request.headers)
 
     review: Review | None = None
     if inbound_format == "anthropic" and _rosetta_reviews(provider, inbound_format):
@@ -121,7 +113,7 @@ async def handle(
                     status_code=400,
                 )
             review = Review(classifier, session)
-            upstream_body, fwd_headers = without_review_request(upstream_body, fwd_headers)
+            upstream_body, client_headers = without_review_request(upstream_body, client_headers)
 
     if inbound_format == provider.format:
         return await _passthrough(
@@ -132,7 +124,7 @@ async def handle(
             inbound_format,
             request,
             upstream,
-            fwd_headers,
+            client_headers,
             status_dict,
             review,
         )
@@ -146,7 +138,7 @@ async def handle(
         is_stream,
         request,
         upstream,
-        fwd_headers,
+        client_headers,
         status_dict,
         review,
         forward_cache_control=route.forwards_cache_control,
@@ -176,7 +168,7 @@ async def _passthrough(
     inbound_format: Format,
     request: Request,
     upstream: UpstreamClient,
-    fwd_headers: dict[str, str],
+    client_headers: dict[str, str],
     status_dict: dict[str, Any],
     review: Review | None,
 ) -> Response:
@@ -188,7 +180,7 @@ async def _passthrough(
                 provider_key,
                 upstream_path,
                 body_bytes,
-                fwd_headers,
+                client_headers,
                 request,
                 inbound_format,
                 status_dict,
@@ -198,7 +190,7 @@ async def _passthrough(
             headers=_STREAM_HEADERS,
         )
     try:
-        resp = await upstream.post(provider_key, upstream_path, body_bytes, fwd_headers)
+        resp = await upstream.post(provider_key, upstream_path, body_bytes, client_headers)
         record_provider_status(status_dict, provider_key, ok=resp.ok)
     except UpstreamError as e:
         request_log().error = f"upstream_{e.kind}"
@@ -261,7 +253,7 @@ async def _passthrough_stream_with_recovery(
     provider_key: str,
     upstream_path: str,
     body: bytes,
-    fwd_headers: dict[str, str],
+    client_headers: dict[str, str],
     request: Request,
     inbound_format: Format,
     status_dict: dict[str, Any],
@@ -269,7 +261,7 @@ async def _passthrough_stream_with_recovery(
 ) -> AsyncIterator[bytes]:
     rec = request_log()
     try:
-        async with upstream.stream(provider_key, upstream_path, body, fwd_headers) as stream:
+        async with upstream.stream(provider_key, upstream_path, body, client_headers) as stream:
             chunks = stream.iter_bytes()
             if review is not None:
                 chunks = review.stamp_stream(chunks)
@@ -294,7 +286,7 @@ async def _translate(
     is_stream: bool,
     request: Request,
     upstream: UpstreamClient,
-    fwd_headers: dict[str, str],
+    client_headers: dict[str, str],
     status_dict: dict[str, Any],
     review: Review | None,
     *,
@@ -326,7 +318,7 @@ async def _translate(
                 upstream_path,
                 request,
                 upstream,
-                fwd_headers,
+                client_headers,
                 status_dict,
                 review,
             ),
@@ -336,7 +328,7 @@ async def _translate(
 
     try:
         resp = await upstream.post(
-            provider_key, upstream_path, orjson.dumps(upstream_body), fwd_headers
+            provider_key, upstream_path, orjson.dumps(upstream_body), client_headers
         )
     except UpstreamError as e:
         request_log().error = f"upstream_{e.kind}"
@@ -388,14 +380,14 @@ async def _translate_stream(
     upstream_path: str,
     request: Request,
     upstream: UpstreamClient,
-    fwd_headers: dict[str, str],
+    client_headers: dict[str, str],
     status_dict: dict[str, Any],
     review: Review | None,
 ) -> AsyncIterator[bytes]:
     rec = request_log()
     try:
         async with upstream.stream(
-            provider_key, upstream_path, orjson.dumps(payload), fwd_headers
+            provider_key, upstream_path, orjson.dumps(payload), client_headers
         ) as stream:
             ir_events = _usage_tap(STREAM_PARSE[provider_format](stream.iter_bytes()), rec)
             if inbound_format == "anthropic":

@@ -56,7 +56,7 @@ When `ANTHROPIC_BASE_URL` points at Rosetta, Claude Code discovers models via `G
 - Models named `claude-*` or `anthropic/*` pass through unchanged.
 - All other models get a `claude-code/` prefix — this bypasses Claude Code's built-in filter (which only shows models starting with `claude` or `anthropic`).
 
-On inference, the `claude-code/` prefix is stripped and the model resolves normally. Session headers (`anthropic-beta`, `anthropic-version`, `x-claude-code-session-id`) are forwarded to every upstream call.
+On inference, the `claude-code/` prefix is stripped and the model resolves normally. `anthropic` providers receive Claude Code's `anthropic-*` headers (`forward_headers` default); other providers receive none unless configured. `x-claude-code-session-id` is logged as `session_id`, not forwarded.
 
 ## Critical invariants
 
@@ -86,7 +86,7 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 - **Server-side state**: a non-null `previous_response_id` or `conversation` refers to state stored on an OpenAI Responses server. Translating it raises a 400 with the remedy instead of answering without the history; same-format requests pass through unparsed.
 
 ### Pipeline
-- **Header forwarding**: `anthropic-beta`, `anthropic-version`, `x-claude-code-session-id` extracted from inbound request and forwarded to every upstream call.
+- **Header forwarding**: the pipeline hands `UpstreamClient` every inbound header; `upstream._Forwarding` is the one rule for what a provider receives: its `forward_headers` patterns (default `["anthropic-*"]` for `anthropic`, `[]` otherwise; case-insensitive, trailing `*` = prefix), never `_NEVER_FORWARDED` (credentials, cookie, client-computed and RFC 9110 hop-by-hop fields), never a header the provider sets itself. Precedence: credential > `extra_headers` > forwarded > defaults (`anthropic-version: 2023-06-01`, `user-agent`).
 - **Untranslated fields**: top-level request fields a codec doesn't translate land in `raw_extras`, tagged with `raw_extras_format`. `codecs/extras.py::extras_for` is the one rule for what a renderer forwards: everything to the same format, only `_SHARED_FIELDS` (same name and meaning) between Chat and Responses, nothing between Anthropic and either OpenAI format. Strict upstreams reject unknown fields. The pipeline logs dropped names (never values) as `dropped_fields` at debug.
 - **Auto mode review**: Claude Code sends `safeguards` (a `dangerous_tool_use` entry with `classifier_context`) plus a `dangerous-tool-use-*` beta, and from 2.1.319 denies any tool call without a verdict in `safeguard_results`; behind a gateway it no longer falls back to its own classifier. `pipeline._rosetta_reviews` is the one rule for who answers. An `anthropic` provider with `auto_mode_review: "upstream"` (the default) gets the request byte for byte, and its `safeguard_results` are relayed verbatim. Every other route gets verdicts from `auto_mode.classifier_model` (`auto_mode/`); `safeguards` and its beta are stripped before forwarding. Without `auto_mode` such a request is a 400 naming `safeguards`, Anthropic's documented gateway refusal. Never rewrite tool-use ids: verdicts are keyed by them. A classifier failure is an `unavailable` verdict, never `not_flagged`. The classifier answers only through the forced, strict `submit_verdicts` tool call; free text is never parsed for verdicts (models drop closing braces of hand-written nested JSON). The tool schema is static so it never breaks the prompt-cache prefix. The classifier's prompt is Rosetta's base prompt, then Claude Code's built-in rules (`claude auto-mode defaults`, run at startup), then the operator's `instructions_file`. The rules policy comes from Claude Code; Rosetta owns only the base prompt. The transcript mirrors Claude Code's own classifier: user text and tool calls, never tool results or assistant prose.
 - **Prompt-cache breakpoints**: `Route.forwards_cache_control` is the one rule: always for `anthropic`; for `openai_chat` the model entry's `forward_cache_control`, else the provider's (default true; opt out where LiteLLM's Gemini route fails or strict servers reject the field); never for `openai_responses`. Otherwise `_translate` strips them from the IR and logs `cache_control` in `dropped_fields`.
@@ -140,6 +140,7 @@ api_key_env = "ENV_VAR"              # or api_key; neither = no credential heade
 extra_headers = {}
 extra_headers_env = {}               # header -> env var
 discover = false
+forward_headers = ["anthropic-*"]   # the anthropic default; [] for other formats
 timeout = { connect = 30, read = 600, pool = 10 }   # write defaults to read
 limits = { max_connections = 100, max_keepalive_connections = 20, keepalive_expiry = 5 }
 tls = { verify = true }              # ca_bundle = "<pem>" replaces the trust store

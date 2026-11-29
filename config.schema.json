@@ -228,6 +228,22 @@
           "title": "Forward Cache Control",
           "type": "boolean"
         },
+        "forward_headers": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^([!#$%&'+.^_`|~0-9A-Za-z-]+\\*?|\\*)$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Forward Headers"
+        },
         "limits": {
           "$ref": "#/$defs/LimitsConfig"
         },

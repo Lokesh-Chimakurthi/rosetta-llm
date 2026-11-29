@@ -148,6 +148,9 @@ async def handle(
 def _with_request_params(body: dict[str, Any], route: Route) -> dict[str, Any]:
     """The final upstream body of an inference request (passthrough or translated).
 
+    On the translated path `body` is the rendered request, so a field the
+    renderer always sets (Anthropic's `max_tokens`) wins over any default.
+
     Precedence (top level only, right side wins): provider `request_defaults`, model `request_defaults`, the request, provider `request_overrides`, model `request_overrides`. Then every `drop_params` key of either is removed and recorded as `dropped_params`.
     """
     provider, model = route.provider, route.model

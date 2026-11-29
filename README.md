@@ -118,7 +118,8 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `log_level` | `"info"` | `debug`, `info`, `warning` or `error` (see [Logging](#logging)) |
 | `log_completed` | `false` | Also log `request_completed` for every request |
 | `log_headers`, `log_bodies` | `false` | At debug: add headers (credentials redacted) or bodies (first 64 KiB) |
-| `default_provider` | none | Provider for bare model names with no `<provider>/` prefix |
+| `default_provider` | none | Provider for bare model names with no `<provider>/` prefix (see [Model ID Format](#model-id-format)) |
+| `[aliases]` | `{}` | Model id a client sends → the `<provider>/<model>` it means; a target cannot itself be an alias |
 | `[proxy] api_keys` | `[]` | Keys clients may send (Bearer or `x-api-key`) |
 | `[proxy] api_keys_env` | `[]` | Environment variables holding more keys |
 | `[proxy] allow_unauthenticated` | `false` | Serve a non-loopback host without keys |
@@ -187,12 +188,28 @@ A `config.json` still loads in this release, with a `config_deprecated` warning 
 
 ## Model ID Format
 
-Models are addressed as `<provider_key>/<model_name>` where `provider_key` matches a key in your config's `providers` section.
+Models are addressed as `<provider_key>/<model_name>` where `provider_key` matches a key under `[providers]`. Every request resolves its `model` in this order:
+
+1. One leading `claude-code/` (the [model picker](#model-picker) prefix) is stripped.
+2. An exact `[aliases]` key is replaced by its target, which is always `<provider>/<model>`.
+3. The id splits at the first `/`; the prefix must be a provider key. The model name — everything after the slash, slashes included — is sent upstream, or the `[models]` entry's `upstream_name` instead.
+4. A bare id (no `/`) goes to `default_provider` when set, except after `claude-code/`, which the picker only adds to `<provider>/<model>` ids.
+5. Anything else is a 404: `not_found_error` on `/v1/messages`; `code: "model_not_found"`, `param: "model"` on the OpenAI endpoints. The message says which remedy applies. An unknown provider prefix is never rerouted to `default_provider`.
+
+Any model name is accepted for a known provider; the upstream decides whether it exists. An empty id or model name (`openai/`) is a 400.
+
+```toml
+default_provider = "openai"   # "gpt-5-mini" -> openai/gpt-5-mini
+
+[aliases]
+# Claude Code's background model, served by another provider
+"claude-haiku-4-5" = "gateway/kimi-k2.5"
+```
 
 Examples:
 - `abc/kimi-k2.5` — routes to the "abc" provider with model "kimi-k2.5"
-- `anthropic/claude-opus-4-7` — routes to the "anthropic" provider
-- `openai/gpt-5.4` — routes to the "openai" provider
+- `openrouter/moonshotai/kimi-k2` — routes to "openrouter" with model "moonshotai/kimi-k2"
+- `claude-code/openai/gpt-5.4` — the picker's form of `openai/gpt-5.4`
 
 ## Claude Code Integration
 
@@ -383,11 +400,11 @@ Precedence for each: flag > config > default. `log_headers` and `log_bodies` onl
 
 ```json
 {"ts":"2026-09-30T13:31:07.402Z","level":"info","event":"startup","version":"0.2.2","host":"127.0.0.1","port":7860,"log_level":"info","providers":[{"key":"octo","format":"openai_chat","discover":true}]}
-{"ts":"2026-09-30T13:31:17.661Z","level":"info","event":"request_started","request_id":"b4f81a35294d4639","path":"/v1/messages","model":"octo/deepseek-v4.1-flash","route":"translate","stream":true}
+{"ts":"2026-09-30T13:31:17.661Z","level":"info","event":"request_started","request_id":"b4f81a35294d4639","path":"/v1/messages","model":"octo/deepseek-v4.1-flash","provider":"octo","route":"translate","stream":true}
 ```
 
 - `startup` — once at boot; providers carry `key`, `format`, `discover` (no URLs or secrets). With `auto_mode`, `auto_mode` carries `classifier_model`, `builtin_rules` (the Claude Code version and the rule count per section, or `null`) and `instructions_file`.
-- `request_started` — once per request, when the model is resolved (or when the response starts for requests that are not model calls): `path`, and when known `model`, `route` (`passthrough` or `translate`), `stream`.
+- `request_started` — once per request, when the model is resolved (or when the response starts for requests that are not model calls): `path`, and when known `model` (as the client sent it), `provider` (the key it resolved to), `route` (`passthrough` or `translate`), `stream`.
 - `models_refreshed` — after each model-list refresh: `total`, `elapsed_ms`.
 - `translation_failed` — `error` level, when a request or response cannot be translated: `direction`, `error`. The traceback is added at `debug`.
 - `auto_mode_review_failed` — `warning` level, when the classifier gives no usable verdict: `reason` (`timeout`, `input_too_long`, `refused` or `error`), `classifier_model`, `tool_calls`, and when they apply: `upstream_status`, `missing_verdicts`, `reply_fault` (why a successful reply held no verdicts: `unreadable_reply`, `no_verdict_tool_call` or `invalid_verdict_arguments`) and the reply's `stop_reason`. No prompt or tool input is logged.
@@ -395,8 +412,8 @@ Precedence for each: flag > config > default. `log_headers` and `log_bodies` onl
 With `log_completed`, each request also logs `request_completed` — at `info` for 2xx/3xx, `warning` for 4xx, `error` for 5xx — when the response finishes, the client disconnects, or the app raises:
 
 ```json
-{"ts":"2026-09-30T13:31:38.385Z","level":"info","event":"request_completed","request_id":"b4f81a35294d4639","path":"/v1/messages","status":200,"duration_ms":20725,"model":"octo/deepseek-v4.1-flash","route":"translate","stream":true,"ttft_ms":2568,"input_tokens":115104,"output_tokens":1860,"stop_reason":"end_turn"}
-{"ts":"2026-09-30T13:32:01.118Z","level":"warning","event":"request_completed","request_id":"9c2e71d0a4f84b21","path":"/v1/messages","status":429,"duration_ms":312,"model":"octo/deepseek-v4-pro","route":"translate","stream":false,"error":"upstream_status","upstream_status":429}
+{"ts":"2026-09-30T13:31:38.385Z","level":"info","event":"request_completed","request_id":"b4f81a35294d4639","path":"/v1/messages","status":200,"duration_ms":20725,"model":"octo/deepseek-v4.1-flash","provider":"octo","route":"translate","stream":true,"ttft_ms":2568,"input_tokens":115104,"output_tokens":1860,"stop_reason":"end_turn"}
+{"ts":"2026-09-30T13:32:01.118Z","level":"warning","event":"request_completed","request_id":"9c2e71d0a4f84b21","path":"/v1/messages","status":429,"duration_ms":312,"model":"octo/deepseek-v4-pro","provider":"octo","route":"translate","stream":false,"error":"upstream_status","upstream_status":429}
 ```
 
 | Field | Meaning |
@@ -404,7 +421,7 @@ With `log_completed`, each request also logs `request_completed` — at `info` f
 | `status`, `duration_ms` | Status sent and total time |
 | `ttft_ms` | Streams only: time to the first bytes sent |
 | `input_tokens`, `output_tokens`, `stop_reason` | Translated responses only, from the upstream usage and stop reason; `input_tokens` counts every prompt token, cached ones included |
-| `error` | `invalid_request`, `auto_mode_unreviewed`, `upstream_connect`, `upstream_timeout`, `upstream_protocol`, `upstream_status`, `translation_error`, or the exception class name |
+| `error` | `model_not_found`, `invalid_request`, `auto_mode_unreviewed`, `upstream_connect`, `upstream_timeout`, `upstream_protocol`, `upstream_status`, `translation_error`, or the exception class name |
 | `upstream_status` | With `error`, the status the provider returned |
 | `client_disconnected` | `true` when the client left before the response finished |
 | `auto_mode_review` | When Rosetta reviewed for auto mode: `reviewed`, `unavailable` (a call got no verdict) or `no_tool_calls` |

@@ -41,7 +41,7 @@ from rosetta.ir.events import MessageDeltaEvent
 from rosetta.ir.response import StopInfo, Usage
 from rosetta.observability import RequestLog, log_translation_failed, request_log
 from rosetta.routes.health import record_provider_status
-from rosetta.routing import resolve_model
+from rosetta.routing import ModelNotFound, resolve_model
 from rosetta.stream_codecs import anthropic as ac_stream
 from rosetta.upstream import UpstreamClient, UpstreamError, UpstreamStatusError
 
@@ -75,6 +75,17 @@ async def handle(
     rec.model = model_id or None
     try:
         route = resolve_model(model_id, config)
+    except ModelNotFound as e:
+        rec.error = "model_not_found"
+        error_type = (
+            "not_found_error" if inbound_format == "anthropic" else "invalid_request_error"
+        )
+        return JSONResponse(
+            content=format_error(
+                inbound_format, 404, error_type, str(e), code="model_not_found", param="model"
+            ),
+            status_code=404,
+        )
     except ValueError as e:
         rec.error = "invalid_request"
         return JSONResponse(
@@ -89,6 +100,7 @@ async def handle(
     upstream_path = UPSTREAM_PATH[provider.format]
 
     rec.upstream_model = upstream_name
+    rec.provider = provider_key
     rec.stream = is_stream
     rec.route = "passthrough" if inbound_format == provider.format else "translate"
     rec.log_started()

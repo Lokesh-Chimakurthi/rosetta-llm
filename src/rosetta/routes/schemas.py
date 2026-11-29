@@ -79,7 +79,8 @@ class OpenAIErrorResponse(BaseModel):
 
 
 _STATUS_DESCRIPTIONS: dict[int, str] = {
-    400: "Model id is not `<provider>/<model>`, names an unknown provider, or the request could not be translated.",
+    400: "Model id is empty or has an empty model name, or the request could not be translated.",
+    404: "Model id resolves to no provider: send `<provider>/<model>`, add an `[aliases]` entry, or set `default_provider`.",
     401: "Proxy API keys are configured and neither `Authorization: Bearer` nor `x-api-key` matched.",
     429: "Relayed from the upstream provider; any upstream error status is relayed the same way.",
     502: "The upstream provider could not be reached, or its response could not be translated.",

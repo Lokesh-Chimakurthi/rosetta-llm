@@ -28,7 +28,7 @@ _PROVIDERS: dict[str, Any] = {
 }
 _LIFECYCLE_EVENTS = frozenset({"startup", "models_refreshed"})
 _BASE = {"ts", "level", "event", "request_id", "path"}
-_ROUTED = _BASE | {"model", "route", "stream"}
+_ROUTED = _BASE | {"model", "provider", "route", "stream"}
 _COMPLETION = {
     "id": "c",
     "object": "chat.completion",

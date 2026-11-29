@@ -66,9 +66,9 @@ def test_e2e_bare_model_routed_to_default_provider() -> None:
     assert fake.requests[-1].json()["model"] == "m1"
 
 
-def test_e2e_bare_model_without_default_is_400_with_remedy() -> None:
+def test_e2e_bare_model_without_default_is_404_with_remedy() -> None:
     r, fake = _chat(_make_config(), "m1")
-    assert r.status_code == 400
+    assert r.status_code == 404
     assert "default_provider" in r.json()["error"]["message"]
     assert fake.requests == []
 

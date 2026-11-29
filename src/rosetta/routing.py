@@ -19,6 +19,9 @@ class Route:
     upstream_name: str
     # The `[models]` entry for this id; None when the config has none.
     model: ModelConfig | None
+    # The id as the client sent it, and the `<provider>/<model>` it resolved to.
+    requested_id: str
+    canonical_id: str
 
     @property
     def forwards_cache_control(self) -> bool:
@@ -41,36 +44,58 @@ class Route:
                 assert_never(unreachable)
 
 
-def resolve_model(model_id: str, config: Config) -> Route:
-    """Resolve `<provider>/<model>` to its provider, upstream model name and model entry.
+class ModelNotFound(ValueError):
+    """No provider serves the requested model id; the message names the remedies."""
 
-    A `claude-code/` prefix is stripped first; a bare name routes to
-    `default_provider` when one is set. `upstream_name` remaps the model name.
+
+def _remedy(model_id: str) -> str:
+    return (
+        f"Model '{model_id}' does not resolve to a provider. Send '<provider>/<model>' with a "
+        "provider from the config, add an [aliases] entry for it, or set default_provider "
+        "to route bare model names"
+    )
+
+
+def resolve_model(model_id: str, config: Config) -> Route:
+    """Resolve the model id a client sent to its provider, upstream name and `[models]` entry.
+
+    Order: strip one leading `claude-code/`; an exact `[aliases]` key is replaced
+    by its target; `<provider>/<model>` splits at the first `/`; a bare id
+    without the `claude-code/` prefix goes to `default_provider`. Any model
+    name is accepted for a known provider: the upstream decides whether it exists.
 
     Raises:
-        ValueError: the id has no provider, names an unknown one, or is empty.
-            The message says how to fix it.
+        ModelNotFound: no provider matches (the caller answers 404).
+        ValueError: the id or its model name is empty (a malformed request).
     """
-    if model_id.startswith(CLAUDE_CODE_GW_PREFIX):
-        inner = model_id[len(CLAUDE_CODE_GW_PREFIX) :]
-        if "/" in inner:
-            return resolve_model(inner, config)
-        raise ValueError(f"Model id '{model_id}' has gateway prefix but no provider/model")
+    requested_id = model_id
+    gateway = model_id.startswith(CLAUDE_CODE_GW_PREFIX)
+    if gateway:
+        model_id = model_id.removeprefix(CLAUDE_CODE_GW_PREFIX)
+    model_id = config.aliases.get(model_id, model_id)
+    if not model_id:
+        raise ValueError(f"Model id '{requested_id}' must be in format '<provider>/<model>'")
     if "/" not in model_id:
-        # Some clients (e.g. OpenAI Codex CLI) strip the provider prefix, so the
-        # operator may name a default provider. An empty id is never routed.
-        if model_id and config.default_provider is not None:
-            return resolve_model(f"{config.default_provider}/{model_id}", config)
-        raise ValueError(
-            f"Model id '{model_id}' must be in format '<provider>/<model>' "
-            "(or set 'default_provider' in config to route bare model names)"
-        )
+        # The model picker only lists `claude-code/<provider>/<model>`, so a
+        # gateway id without a provider is never rerouted.
+        if gateway:
+            raise ModelNotFound(
+                f"Model id '{requested_id}' has gateway prefix but no provider/model. "
+                + _remedy(requested_id)
+            )
+        # Some clients (e.g. OpenAI Codex CLI) strip the provider prefix.
+        if config.default_provider is None:
+            raise ModelNotFound(
+                f"Model id '{requested_id}' must be in format '<provider>/<model>'. "
+                + _remedy(requested_id)
+            )
+        model_id = f"{config.default_provider}/{model_id}"
     provider_key, model_name = model_id.split("/", 1)
     if not model_name:
-        raise ValueError(f"Model id '{model_id}' must be in format '<provider>/<model>'")
+        raise ValueError(f"Model id '{requested_id}' must be in format '<provider>/<model>'")
     provider = config.providers.get(provider_key)
     if provider is None:
-        raise ValueError(f"Unknown provider '{provider_key}'")
-    model = config.models.get(f"{provider_key}/{model_name}")
+        raise ModelNotFound(f"Unknown provider '{provider_key}'. " + _remedy(requested_id))
+    model = config.models.get(model_id)
     upstream_name = (model.upstream_name if model else None) or model_name
-    return Route(provider, provider_key, upstream_name, model)
+    return Route(provider, provider_key, upstream_name, model, requested_id, model_id)

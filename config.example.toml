@@ -72,6 +72,11 @@ forward_cache_control = false            # overrides the provider's
 
 [models."local/qwen3"]
 
+# --- Aliases: model ids a client sends -> the "<provider>/<model>" they mean. ---
+
+[aliases]
+"claude-haiku-4-5" = "gateway/kimi-k2.5"
+
 # --- Auto mode: answer Claude Code's tool-call review for providers that cannot. ---
 # [auto_mode]
 # classifier_model = "gateway/kimi-k2.5"

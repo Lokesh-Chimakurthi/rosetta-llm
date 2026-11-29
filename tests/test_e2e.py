@@ -133,10 +133,44 @@ def test_anthropic_to_chat_translation(client: TestClient, fake: FakeUpstream) -
     assert body["stop_reason"] == "end_turn"
 
 
-def test_unknown_provider_400(client: TestClient) -> None:
-    r = client.post("/v1/chat/completions", json={"model": "ghost/missing", "messages": []})
-    assert r.status_code == 400
-    assert "error" in r.json()
+_OPENAI_NOT_FOUND = {"type": "invalid_request_error", "code": "model_not_found", "param": "model"}
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "error"),
+    [
+        (
+            "/v1/messages",
+            {"max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
+            {"type": "not_found_error"},
+        ),
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hi"}]},
+            _OPENAI_NOT_FOUND,
+        ),
+        ("/v1/responses", {"input": "hi"}, _OPENAI_NOT_FOUND),
+    ],
+)
+def test_unknown_model_is_404_in_the_inbound_envelope(
+    client: TestClient,
+    fake: FakeUpstream,
+    path: str,
+    body: dict[str, Any],
+    error: dict[str, Any],
+) -> None:
+    r = client.post(path, json={**body, "model": "ghost/missing"})
+    assert r.status_code == 404
+    payload = r.json()
+    message = payload["error"]["message"]
+    anthropic = path == "/v1/messages"
+    expected_error = {**error, "message": message}
+    assert payload == (
+        {"type": "error", "error": expected_error} if anthropic else {"error": expected_error}
+    )
+    for remedy in ("'<provider>/<model>'", "[aliases]", "default_provider"):
+        assert remedy in message
+    assert fake.requests == []
 
 
 def test_upstream_error_passthrough_format(client: TestClient, fake: FakeUpstream) -> None:

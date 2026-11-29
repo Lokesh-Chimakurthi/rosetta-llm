@@ -39,12 +39,13 @@ BODY_LOG_LIMIT = 64 * 1024
 type Route = Literal["passthrough", "translate"]
 type AutoModeReviewOutcome = Literal["no_tool_calls", "reviewed", "unavailable"]
 
-_STARTED_FIELDS = ("path", "model", "route", "stream")
+_STARTED_FIELDS = ("path", "model", "provider", "route", "stream")
 _COMPLETED_FIELDS = (
     "path",
     "status",
     "duration_ms",
     "model",
+    "provider",
     "route",
     "stream",
     "ttft_ms",
@@ -127,6 +128,7 @@ class RequestLog:
     status: int | None = None
     duration_ms: int | None = None
     model: str | None = None
+    provider: str | None = None
     route: Route | None = None
     stream: bool | None = None
     ttft_ms: int | None = None

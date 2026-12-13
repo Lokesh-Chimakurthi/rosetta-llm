@@ -167,6 +167,13 @@ def test_toml_loads_without_warnings(tmp_path: Path) -> None:
             {"providers": {"chat": {**_CHAT, "api_key": ""}}},
             "providers.chat.api_key: Value should have at least 1 item after validation, not 0",
         ),
+        (
+            {"providers": {"chat": {**_CHAT, "base_url": "api.openai.com/v1"}}},
+            (
+                "providers.chat.base_url: must be an http:// or https:// URL with a host, "
+                "e.g. https://api.openai.com/v1"
+            ),
+        ),
         ({"log-level": "info"}, "log-level: Extra inputs are not permitted"),
     ],
 )

@@ -13,6 +13,7 @@ import ssl
 import tomllib
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 import structlog
 from pydantic import (
@@ -54,6 +55,17 @@ def _relative_to_config(path: Path, info: ValidationInfo) -> Path:
     config_dir = (info.context or {}).get("config_dir")
     return config_dir / path if config_dir is not None and not path.is_absolute() else path
 
+
+def _http_url(value: str) -> str:
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(
+            "must be an http:// or https:// URL with a host, e.g. https://api.openai.com/v1"
+        )
+    return value
+
+
+HttpUrl = Annotated[str, AfterValidator(_http_url), Field(json_schema_extra={"format": "uri"})]
 
 # A file the config names; a relative path is relative to the config file.
 # strict=False: TOML has no path type, so a string is the only way to write one.
@@ -177,7 +189,7 @@ class TlsConfig(_Table):
 
 class ProviderConfig(_RequestParams):
     format: Format
-    base_url: str
+    base_url: HttpUrl
     api_key: Annotated[SecretStr, Field(min_length=1)] | None = None
     api_key_env: EnvVarName | None = None
     extra_headers: dict[str, str] = Field(default_factory=dict)

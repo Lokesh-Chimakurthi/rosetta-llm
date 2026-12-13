@@ -126,7 +126,7 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[proxy] trust_proxy_headers` | `false` | Honour `X-Forwarded-*` from `forwarded_allow_ips` |
 | `[proxy] forwarded_allow_ips` | `"127.0.0.1"` | Comma-separated IPs trusted for proxy headers |
 | `[providers.<key>] format` | required | `openai_chat`, `openai_responses` or `anthropic` |
-| `[providers.<key>] base_url` | required | Provider root; Rosetta appends `/chat/completions`, `/responses` or `/messages` |
+| `[providers.<key>] base_url` | required | Provider root, an `http://` or `https://` URL (checked at load); Rosetta appends `/chat/completions`, `/responses` or `/messages` |
 | `[providers.<key>] api_key` / `api_key_env` | none | The key, or the variable holding it; at most one. With neither, no credential header is sent (local servers) |
 | `[providers.<key>] extra_headers` | `{}` | Headers added to every upstream request |
 | `[providers.<key>] extra_headers_env` | `{}` | Header name → variable holding its value; a header cannot be in both tables |

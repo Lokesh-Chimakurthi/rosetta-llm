@@ -104,6 +104,42 @@ _CLAUDE_OVERFLOW = "prompt is too long: 210000 tokens > 200000 maximum"
             },
         ),
         (
+            # Amazon Bedrock's wording, as LiteLLM relays it.
+            "chat",
+            400,
+            _openai_error("Input is too long for requested model."),
+            "anthropic",
+            400,
+            {
+                "type": "invalid_request_error",
+                "message": "prompt is too long: Input is too long for requested model.",
+            },
+        ),
+        (
+            # Gemini's wording.
+            "chat",
+            400,
+            _openai_error(
+                "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)."
+            ),
+            "anthropic",
+            400,
+            {
+                "type": "invalid_request_error",
+                "message": "prompt is too long: The input token count (1200000) exceeds the "
+                "maximum number of tokens allowed (1048576).",
+            },
+        ),
+        (
+            # Already Anthropic's wording (an OpenAI-shaped gateway in front of Claude).
+            "chat",
+            400,
+            _openai_error("prompt is too long: 210000 tokens > 200000 maximum"),
+            "anthropic",
+            400,
+            {"type": "invalid_request_error", "message": _CLAUDE_OVERFLOW},
+        ),
+        (
             # Token wording on a 429 is a rate limit, not an overflow.
             "chat",
             429,
@@ -193,14 +229,43 @@ def test_non_json_upstream_error_shows_the_first_512_characters() -> None:
 
 
 def test_passthrough_error_is_returned_byte_for_byte() -> None:
-    upstream = _anthropic_error(
-        "rate_limit_error", "Number of request tokens has exceeded your per-minute rate limit"
-    )
+    # Spacing and key order no serializer would reproduce.
+    upstream = b'{"error": {"message": "Number of request tokens has exceeded your limit",\n  "type": "rate_limit_error"}, "type": "error"}'
     fake = FakeUpstream()
-    fake.add_json("anth", "POST", "/messages", 429, upstream)
+    fake.add_sse(
+        "anth", "/messages", upstream, status=429, headers={"content-type": "application/json"}
+    )
     r = _post(fake, "anth", "anthropic")
     assert r.status_code == 429
-    assert r.content == orjson.dumps(upstream)
+    assert r.content == upstream
+
+
+def test_untranslatable_request_is_a_400_naming_only_the_direction() -> None:
+    path, body = _INBOUND["anthropic"]
+    messages = []
+    for broken in ({"messages": "SECRETVALUE"}, {"max_tokens": "SECRETVALUE"}):
+        fake = FakeUpstream()
+        with build_client(_CONFIG, fake) as c:
+            r = c.post(path, json={**body, **broken, "model": "chat/m"})
+        assert r.status_code == 400
+        assert r.json()["error"]["type"] == "invalid_request_error"
+        messages.append(r.json()["error"]["message"])
+        assert fake.requests == []
+    assert messages[0] == messages[1]
+    assert "SECRETVALUE" not in messages[0]
+    assert "request" in messages[0]
+
+
+def test_malformed_retry_after_on_a_stream_still_streams_and_closes() -> None:
+    fake = FakeUpstream()
+    # "²" as UTF-8 bytes, the way a misbehaving upstream sends it.
+    fake.add_sse("chat", "/chat/completions", "text", headers={"retry-after": "²".encode()})
+    path, body = _INBOUND["openai_chat"]
+    with build_client(_CONFIG, fake) as c:
+        r = c.post(path, json={**body, "model": "chat/m", "stream": True})
+    assert r.status_code == 200
+    assert "retry-after" not in r.headers
+    assert fake.streams_opened == fake.streams_closed == 1
 
 
 @pytest.mark.parametrize(
@@ -310,6 +375,10 @@ _NOW = datetime(2026, 12, 13, 12, 0, 0, 700_000, tzinfo=UTC)
         ({"retry-after-ms": "1200"}, {"retry-after": "2"}),
         ({"retry-after": "3", "retry-after-ms": "9000"}, {"retry-after": "3"}),
         ({"retry-after": "soon"}, {}),
+        # RFC 9110 §5.6.7: asctime dates are GMT and must be accepted.
+        ({"retry-after": "Sun Dec 13 12:00:30 2026"}, {"retry-after": "30"}),
+        # RFC 9110 DIGIT is ASCII only; Python's isdigit() also accepts "²".
+        ({"retry-after": "²"}, {}),
     ],
     ids=[
         "allowlist",
@@ -320,6 +389,8 @@ _NOW = datetime(2026, 12, 13, 12, 0, 0, 700_000, tzinfo=UTC)
         "ms",
         "ms-ignored",
         "unreadable",
+        "asctime-date",
+        "non-ascii-digit",
     ],
 )
 def test_upstream_headers_a_client_receives(

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping
 from typing import Any
 
 import orjson
@@ -225,3 +225,53 @@ def test_request_body_is_documented_in_openapi(path: str, reference: str) -> Non
     assert set(schema["properties"]) == {"model", "stream"}
     assert schema["required"] == ["model"]
     assert schema["additionalProperties"] is True
+
+
+async def test_declared_content_length_over_the_limit_is_a_413_before_reading() -> None:
+    cfg = Config.model_validate(_CONFIG)
+    app = create_app(cfg, upstream=UpstreamClient(cfg, transport=FakeUpstream()))
+    reads = 0
+
+    async def receive() -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        return {"type": "http.request", "body": b'{"model": "abc/m1"}', "more_body": False}
+
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(_LIMIT + 1).encode()),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 7860),
+    }
+    await app(scope, receive, send)
+    assert sent[0]["status"] == 413
+    assert reads == 0
+
+
+def test_openapi_never_documents_fastapis_validation_error() -> None:
+    with build_client(_CONFIG, FakeUpstream()) as c:
+        spec = c.get("/openapi.json").json()
+    documented = {
+        (path, method): set(op["responses"])
+        for path, item in spec["paths"].items()
+        for method, op in item.items()
+    }
+    assert [key for key, statuses in documented.items() if "422" in statuses] == []
+    assert "HTTPValidationError" not in spec["components"]["schemas"]
+    assert "400" in documented[("/v1/models", "get")]

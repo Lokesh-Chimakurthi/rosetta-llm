@@ -208,13 +208,18 @@ async def _passthrough(
         except UpstreamStatusError as e:
             _record_status_failure(provider_key, status_dict)
             return _relay(e.response)
-        chunks = stream.iter_bytes()
-        if review is not None:
-            chunks = review.stamp_stream(chunks)
-        relayed = _relay_stream(
-            chunks, request, stack, inbound_format, provider_key, status_dict, translated=False
-        )
-        return _stream_response(relayed, stack, stream.headers)
+        try:
+            chunks = stream.iter_bytes()
+            if review is not None:
+                chunks = review.stamp_stream(chunks)
+            relayed = _relay_stream(
+                chunks, request, stack, inbound_format, provider_key, status_dict, translated=False
+            )
+            return _stream_response(relayed, stack, stream.headers)
+        except BaseException:
+            # No response owns the stream yet, so close it here.
+            await stack.aclose()
+            raise
     try:
         resp = await upstream.post(provider_key, upstream_path, body_bytes, client_headers)
     except UpstreamError as e:
@@ -393,16 +398,28 @@ async def _translate(
                 inbound_format,
                 headers=_client_view(e.response.headers),
             )
-        ir_events = _usage_tap(STREAM_PARSE[provider_format](stream.iter_bytes()), request_log())
-        if inbound_format == "anthropic":
-            ir_events = ac_stream.wrap_with_ping(ir_events)
-        out_bytes = STREAM_RENDER[inbound_format](ir_events)
-        if review is not None:
-            out_bytes = review.stamp_stream(out_bytes)
-        relayed = _relay_stream(
-            out_bytes, request, stack, inbound_format, provider_key, status_dict, translated=True
-        )
-        return _stream_response(relayed, stack, stream.headers)
+        try:
+            ir_events = _usage_tap(
+                STREAM_PARSE[provider_format](stream.iter_bytes()), request_log()
+            )
+            if inbound_format == "anthropic":
+                ir_events = ac_stream.wrap_with_ping(ir_events)
+            out_bytes = STREAM_RENDER[inbound_format](ir_events)
+            if review is not None:
+                out_bytes = review.stamp_stream(out_bytes)
+            relayed = _relay_stream(
+                out_bytes,
+                request,
+                stack,
+                inbound_format,
+                provider_key,
+                status_dict,
+                translated=True,
+            )
+            return _stream_response(relayed, stack, stream.headers)
+        except BaseException:
+            await stack.aclose()
+            raise
 
     try:
         resp = await upstream.post(

@@ -41,7 +41,8 @@ class RecordedRequest:
 @dataclass(frozen=True, slots=True)
 class _Canned:
     status: int
-    headers: Mapping[str, str]
+    # bytes values reach the client undecoded, as a non-ASCII header would.
+    headers: Mapping[str, str | bytes]
     body: bytes | str
     stream: bool = False
     chunk_size: int | None = None
@@ -135,7 +136,7 @@ class FakeUpstream(httpx2.AsyncBaseTransport):
         chunk_size: int | None = None,
         delay_s: float = 0.0,
         status: int = 200,
-        headers: Mapping[str, str] | None = None,
+        headers: Mapping[str, str | bytes] | None = None,
     ) -> None:
         """Serve an SSE body on POST `path`.
 
@@ -201,7 +202,10 @@ class FakeUpstream(httpx2.AsyncBaseTransport):
             on_close = self._closed
         return httpx2.Response(
             canned.status,
-            headers=dict(canned.headers),
+            headers=[
+                (k.encode(), v if isinstance(v, bytes) else v.encode())
+                for k, v in canned.headers.items()
+            ],
             stream=_BodyStream(payload, canned.chunk_size, canned.delay_s, on_close),
         )
 

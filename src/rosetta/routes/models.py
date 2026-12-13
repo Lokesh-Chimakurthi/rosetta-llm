@@ -326,7 +326,12 @@ def _snapshot(
         "model list. Claude Code clients get non-Anthropic ids prefixed with `claude-code/` so "
         "they appear in its model picker."
     ),
-    responses=error_responses("openai_chat", 401),
+    responses=error_responses(
+        "openai_chat",
+        400,
+        401,
+        descriptions={400: "`limit` is outside 1-1000."},
+    ),
 )
 async def get_models(
     request: Request,

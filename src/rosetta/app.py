@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from typing import Any, override
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -46,6 +47,22 @@ When the provider speaks the inbound format the body is forwarded verbatim with 
 
 **Authentication**: when proxy API keys are configured, send `Authorization: Bearer <key>` or `x-api-key: <key>`. `/health`, `/docs` and `/openapi.json` never need a key.
 """
+
+
+class _RosettaAPI(FastAPI):
+    @override
+    def openapi(self) -> dict[str, Any]:
+        """FastAPI's schema without its automatic 422: `validation_error_handler` answers 400."""
+        if self.openapi_schema is None:
+            schema = super().openapi()
+            for item in schema.get("paths", {}).values():
+                for operation in item.values():
+                    operation.get("responses", {}).pop("422", None)
+            schemas = schema.get("components", {}).get("schemas", {})
+            schemas.pop("HTTPValidationError", None)
+            schemas.pop("ValidationError", None)
+            self.openapi_schema = schema
+        return self.openapi_schema
 
 
 async def _models_refresh_loop(app: FastAPI, interval: float) -> None:
@@ -113,7 +130,7 @@ def create_app(config: Config, *, upstream: UpstreamClient | None = None) -> Fas
             is `claude_cli`.
     """
     ensure_safe_bind(config)
-    app = FastAPI(
+    app = _RosettaAPI(
         title="Rosetta",
         version=__version__,
         description=_DESCRIPTION,

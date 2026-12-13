@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -123,7 +124,13 @@ _STATUS_DESCRIPTIONS: dict[int, str] = {
 }
 
 
-def error_responses(fmt: Format, *statuses: int) -> dict[int | str, dict[str, Any]]:
-    """OpenAPI `responses` entries documenting `statuses` with `fmt`'s envelope."""
+def error_responses(
+    fmt: Format, *statuses: int, descriptions: Mapping[int, str] | None = None
+) -> dict[int | str, dict[str, Any]]:
+    """OpenAPI `responses` entries documenting `statuses` with `fmt`'s envelope.
+
+    `descriptions` replaces the shared wording for a route whose cause differs.
+    """
     model = AnthropicErrorResponse if fmt == "anthropic" else OpenAIErrorResponse
-    return {s: {"model": model, "description": _STATUS_DESCRIPTIONS[s]} for s in statuses}
+    text = {**_STATUS_DESCRIPTIONS, **(descriptions or {})}
+    return {s: {"model": model, "description": text[s]} for s in statuses}

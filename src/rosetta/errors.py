@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -69,13 +69,15 @@ _TYPES: Mapping[Format, Mapping[int, str]] = {
 }
 
 _UPSTREAM_TEXT_LIMIT = 512
-# Claude Code compacts only on this wording:
-# https://code.claude.com/docs/en/llm-gateway-protocol#automatic-retry-and-error-forwarding
+# Claude Code compacts on this wording (or `capability_rejected: prompt_too_long`):
+# https://code.claude.com/docs/en/claude-apps-gateway-config#upstream-error-messages
 _PROMPT_TOO_LONG = "prompt is too long: "
 _CONTEXT_LENGTH_CODE = "context_length_exceeded"
 _CONTEXT_LENGTH_WORDING = re.compile(
     r"maximum context length|context length exceeded|context window|prompt is too long"
-    r"|too many tokens",
+    r"|too many tokens"
+    # Amazon Bedrock; Gemini.
+    r"|input is too long|exceeds the maximum number of tokens",
     re.IGNORECASE,
 )
 _CONTEXT_LENGTH_PARAM: Mapping[Format, str] = {
@@ -205,7 +207,9 @@ def translate_upstream_error(
     status = resp.status
     if _is_context_length(status, message, code):
         if inbound_format == "anthropic":
-            status, message = 400, _PROMPT_TOO_LONG + message
+            if not message.lower().startswith(_PROMPT_TOO_LONG.rstrip(": ")):
+                message = _PROMPT_TOO_LONG + message
+            status = 400
         else:
             code, param = _CONTEXT_LENGTH_CODE, _CONTEXT_LENGTH_PARAM[inbound_format]
     body = error_body(
@@ -333,7 +337,7 @@ def upstream_headers(headers: Mapping[str, str], *, now: datetime) -> dict[str, 
 def _retry_after_seconds(headers: Mapping[str, str], now: datetime) -> int | None:
     """RFC 9110 §10.2.3: delay-seconds or an HTTP-date; None when unreadable."""
     value = headers.get("retry-after", "").strip()
-    if value.isdigit():
+    if is_ascii_digits(value):
         return int(value)
     if value:
         try:
@@ -341,7 +345,8 @@ def _retry_after_seconds(headers: Mapping[str, str], now: datetime) -> int | Non
         except (TypeError, ValueError):
             return None
         if when.tzinfo is None:
-            return None
+            # The asctime form carries no zone; every HTTP-date is GMT (RFC 9110 §5.6.7).
+            when = when.replace(tzinfo=UTC)
         return max(0, math.ceil((when - now).total_seconds()))
     millis = headers.get("retry-after-ms", "").strip()
     try:
@@ -351,3 +356,8 @@ def _retry_after_seconds(headers: Mapping[str, str], now: datetime) -> int | Non
     if not math.isfinite(ms) or ms < 0:
         return None
     return math.ceil(ms / 1000)
+
+
+def is_ascii_digits(value: str) -> bool:
+    """RFC 9110 `1*DIGIT`; `str.isdigit()` alone also accepts superscript and non-Latin digits."""
+    return value.isascii() and value.isdigit()

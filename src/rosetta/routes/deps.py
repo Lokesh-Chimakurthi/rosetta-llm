@@ -8,7 +8,7 @@ import orjson
 from fastapi import Depends, Request
 
 from rosetta.config import Config
-from rosetta.errors import RequestRejected
+from rosetta.errors import RequestRejected, is_ascii_digits
 from rosetta.upstream import UpstreamClient
 
 
@@ -41,7 +41,7 @@ async def read_payload(request: Request, config: ConfigDep) -> dict[str, Any]:
     """
     limit = config.proxy.max_request_bytes
     declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > limit:
+    if is_ascii_digits(declared) and int(declared) > limit:
         raise _too_large(limit)
     parts: list[bytes] = []
     size = 0

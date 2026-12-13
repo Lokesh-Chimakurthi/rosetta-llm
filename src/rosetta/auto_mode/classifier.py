@@ -30,7 +30,7 @@ from rosetta.codecs.registry import (
     RENDER_REQUEST,
     UPSTREAM_PATH,
 )
-from rosetta.config import AutoModeConfig, Config, Format
+from rosetta.config import AutoModeConfig, Config
 from rosetta.ir.request import (
     CanonicalRequest,
     Message,
@@ -91,16 +91,6 @@ class Session:
     messages: Sequence[Any]
 
 
-@dataclass(frozen=True, slots=True)
-class ClassifierRoute:
-    model_id: str
-    provider_key: str
-    provider_format: Format
-    upstream_model: str
-    # Supplies the provider's and model's request parameters.
-    resolved: Route
-
-
 # Static, so the tool definition never breaks the prompt-cache prefix: tools
 # precede the system prompt. Strict-mode shape (every property required, no
 # extra properties) for providers that constrain decoding to it.
@@ -151,27 +141,20 @@ class _Reply(BaseModel):
     verdicts: list[Any]
 
 
-def prepare(config: Config, auto_mode: AutoModeConfig) -> tuple[Instructions, ClassifierRoute]:
+def prepare(config: Config, auto_mode: AutoModeConfig) -> tuple[Instructions, Route]:
     """Load the instructions and resolve the classifier model; runs at startup.
 
     Raises:
         AutoModeSetupError: see `load_instructions`, or the model id does not resolve.
     """
     try:
-        resolved = resolve_model(auto_mode.classifier_model, config)
+        route = resolve_model(auto_mode.classifier_model, config)
     except ValueError as exc:
         raise AutoModeSetupError(f"auto_mode.classifier_model: {exc}") from exc
-    route = ClassifierRoute(
-        auto_mode.classifier_model,
-        resolved.provider_key,
-        resolved.provider.format,
-        resolved.upstream_name,
-        resolved,
-    )
     return load_instructions(auto_mode), route
 
 
-def describe(instructions: Instructions, route: ClassifierRoute) -> dict[str, Any]:
+def describe(instructions: Instructions, route: Route) -> dict[str, Any]:
     """What the classifier runs with, without secrets or prompt text; for logs and `check`."""
     builtin = instructions.builtin
     rules: dict[str, Any] | None = None
@@ -181,7 +164,7 @@ def describe(instructions: Instructions, route: ClassifierRoute) -> dict[str, An
             rules[section] = len(entries)
     operator_file = instructions.operator_file
     return {
-        "classifier_model": route.model_id,
+        "classifier_model": route.requested_id,
         "builtin_rules": rules,
         "instructions_file": None if operator_file is None else str(operator_file),
     }
@@ -194,7 +177,7 @@ class Classifier:
         self,
         *,
         instructions: Instructions,
-        route: ClassifierRoute,
+        route: Route,
         upstream: UpstreamClient,
         timeout_s: float,
         max_output_tokens: int,
@@ -211,16 +194,16 @@ class Classifier:
             return {}
         # The provider's request parameters apply here too: a field its gateway
         # requires is as required for the classifier's calls.
-        body, _ = self.route.resolved.request_body(
-            RENDER_REQUEST[self.route.provider_format](self._request(session, calls)),
-            RENDER_FALLBACKS[self.route.provider_format],
+        body, _ = self.route.request_body(
+            RENDER_REQUEST[self.route.provider.format](self._request(session, calls)),
+            RENDER_FALLBACKS[self.route.provider.format],
         )
         try:
             async with asyncio.timeout(self._timeout_s):
-                with sub_request_log(self.route.upstream_model):
+                with sub_request_log(self.route.upstream_name):
                     resp = await self._upstream.post(
                         self.route.provider_key,
-                        UPSTREAM_PATH[self.route.provider_format],
+                        UPSTREAM_PATH[self.route.provider.format],
                         orjson.dumps(body),
                         {},
                     )
@@ -243,7 +226,7 @@ class Classifier:
             f"<tool_calls>\n{_json(pending)}\n</tool_calls>"
         )
         return CanonicalRequest(
-            model=self.route.upstream_model,
+            model=self.route.upstream_name,
             system=self.instructions.system_prompt,
             messages=[Message(role="user", parts=[TextPart(text=text)])],
             tools=_TOOLS,
@@ -253,7 +236,7 @@ class Classifier:
 
     def _verdicts(self, resp: UpstreamResponse, calls: Sequence[ToolCall]) -> dict[str, Verdict]:
         try:
-            parsed = PARSE_RESPONSE[self.route.provider_format](resp.json())
+            parsed = PARSE_RESPONSE[self.route.provider.format](resp.json())
         except Exception:  # noqa: BLE001 - an unreadable classifier reply is a verdict-less call, logged
             return self._failed(calls, "error", fault="unreadable_reply")
         parts = [p for m in parsed.output_messages for p in m.parts]
@@ -304,7 +287,7 @@ class Classifier:
     ) -> None:
         event: dict[str, Any] = {
             "reason": reason,
-            "classifier_model": self.route.model_id,
+            "classifier_model": self.route.requested_id,
             "tool_calls": tool_calls,
         }
         if missing is not None:

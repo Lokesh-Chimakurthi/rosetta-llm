@@ -27,6 +27,7 @@
         "instructions_file": {
           "anyOf": [
             {
+              "format": "path",
               "type": "string"
             },
             {

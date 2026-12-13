@@ -16,6 +16,7 @@ from typing import Annotated, Any, Literal
 
 import structlog
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -46,6 +47,17 @@ ModelId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+/.+$")]
 EnvVarName = Annotated[str, StringConstraints(min_length=1)]
 # An RFC 9110 field name, optionally ending in `*` for a prefix match; `*` alone matches all.
 HeaderPattern = Annotated[str, StringConstraints(pattern=r"^([!#$%&'+.^_`|~0-9A-Za-z-]+\*?|\*)$")]
+
+
+def _relative_to_config(path: Path, info: ValidationInfo) -> Path:
+    path = path.expanduser()
+    config_dir = (info.context or {}).get("config_dir")
+    return config_dir / path if config_dir is not None and not path.is_absolute() else path
+
+
+# A file the config names; a relative path is relative to the config file.
+# strict=False: TOML has no path type, so a string is the only way to write one.
+ConfigPath = Annotated[Path, Field(strict=False), AfterValidator(_relative_to_config)]
 
 
 class ConfigError(Exception):
@@ -144,28 +156,22 @@ class TlsConfig(_Table):
     # false accepts any certificate, so anyone on the path can read the traffic.
     verify: bool = True
     # A PEM bundle that replaces the system trust store (as SSL_CERT_FILE does);
-    # include public roots in it if the provider needs them. A relative path is
-    # relative to the config file.
-    # strict=False: TOML has no path type, so a string is the only way to write one.
-    ca_bundle: Annotated[Path, Field(strict=False)] | None = None
+    # include public roots in it if the provider needs them.
+    ca_bundle: ConfigPath | None = None
 
     @model_validator(mode="after")
-    def _check_bundle(self, info: ValidationInfo) -> TlsConfig:
-        if self.ca_bundle is None:
+    def _check_bundle(self) -> TlsConfig:
+        path = self.ca_bundle
+        if path is None:
             return self
         if not self.verify:
             raise ValueError("ca_bundle has no effect with verify = false; remove one")
-        path = self.ca_bundle.expanduser()
-        config_dir = (info.context or {}).get("config_dir")
-        if config_dir is not None and not path.is_absolute():
-            path = config_dir / path
         if not path.is_file():
             raise ValueError(f"ca_bundle {path} is not a file")
         try:
             ssl.create_default_context(cafile=path)
         except (ssl.SSLError, OSError) as exc:
             raise ValueError(f"ca_bundle {path} is not a readable PEM bundle: {exc}") from exc
-        self.ca_bundle = path
         return self
 
 
@@ -276,7 +282,7 @@ class AutoModeConfig(_Table):
     max_output_tokens: int = Field(default=4096, ge=1)
     builtin_rules: Literal["claude_cli", "none"] = "claude_cli"
     claude_cli: str = Field(default="claude", min_length=1)
-    instructions_file: str | None = None
+    instructions_file: ConfigPath | None = None
 
 
 class Config(_Table):

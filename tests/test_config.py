@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from structlog.testing import capture_logs
 
+from rosetta.auto_mode.classifier import prepare
 from rosetta.config import (
     Config,
     ConfigError,
@@ -410,3 +411,18 @@ def test_relative_ca_bundle_is_relative_to_the_config_file(
         load_config(_write(config_dir, "config.toml", toml.dumps(data)))
     # Found next to the config (not in the working directory), then rejected as non-PEM.
     assert f"{config_dir / 'bundle.pem'} is not a readable PEM bundle" in str(info.value)
+
+
+def test_relative_instructions_file_is_relative_to_the_config_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "conf"
+    config_dir.mkdir()
+    (config_dir / "rules.md").write_text("Never deploy on Fridays.")
+    monkeypatch.chdir(tmp_path)
+    auto_mode = {"classifier_model": "p/judge", "builtin_rules": "none"}
+    data = {"providers": {"p": _CHAT}, "auto_mode": {**auto_mode, "instructions_file": "rules.md"}}
+    config = load_config(_write(config_dir, "config.toml", toml.dumps(data)))
+    assert config.auto_mode is not None
+    instructions, _ = prepare(config, config.auto_mode)
+    assert instructions.system_prompt.endswith("Never deploy on Fridays.")

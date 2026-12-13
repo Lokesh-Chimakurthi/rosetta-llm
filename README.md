@@ -326,7 +326,7 @@ instructions_file = "~/.rosetta-llm/auto-mode.md"
 | `max_output_tokens` | `4096` | Cap on the classifier's reply |
 | `builtin_rules` | `claude_cli` | `claude_cli` loads Claude Code's built-in rules at startup; `none` uses only the user's rules and your instructions |
 | `claude_cli` | `claude` | The Claude Code executable `builtin_rules` runs |
-| `instructions_file` | none | A Markdown file of your own instructions, added to the classifier's prompt |
+| `instructions_file` | none | A Markdown file of your own instructions, added to the classifier's prompt; a relative path is relative to the config file |
 
 Without `auto_mode`, a request Rosetta would have to review gets `400 invalid_request_error` naming `safeguards`, as [Anthropic's gateway guide](https://code.claude.com/docs/en/llm-gateway-protocol#feature-pass-through) specifies. Claude Code then stops asking for the review in that session and denies the calls, unless it was started with `CLAUDE_CODE_AUTO_MODE_SERVER=0` to use its own classifier.
 

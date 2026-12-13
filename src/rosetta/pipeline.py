@@ -16,7 +16,7 @@ Translation invariants:
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 import orjson
@@ -29,6 +29,7 @@ from rosetta.codecs.extras import extras_for
 from rosetta.codecs.registry import (
     PARSE_REQUEST,
     PARSE_RESPONSE,
+    RENDER_FALLBACKS,
     RENDER_REQUEST,
     RENDER_RESPONSE,
     STREAM_PARSE,
@@ -145,9 +146,11 @@ async def handle(
     )
 
 
-def _with_request_params(body: dict[str, Any], route: Route) -> dict[str, Any]:
+def _with_request_params(
+    body: dict[str, Any], route: Route, fallbacks: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     """`Route.request_body`, recording the dropped keys on the request log."""
-    final, dropped = route.request_body(body)
+    final, dropped = route.request_body(body, fallbacks or {})
     if dropped:
         rec = request_log()
         rec.dropped_params = [*(rec.dropped_params or []), *dropped]
@@ -307,7 +310,9 @@ async def _translate(
         if not route.forwards_cache_control and ir.has_cache_control():
             ir = ir.without_cache_control()
             dropped.add("cache_control")
-        upstream_body = _with_request_params(RENDER_REQUEST[provider_format](ir), route)
+        upstream_body = _with_request_params(
+            RENDER_REQUEST[provider_format](ir), route, RENDER_FALLBACKS[provider_format]
+        )
     except Exception as e:  # noqa: BLE001 - any codec failure on client input becomes a 400; logged
         log_translation_failed("request", e)
         return JSONResponse(

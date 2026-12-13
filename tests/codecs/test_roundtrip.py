@@ -317,15 +317,6 @@ def test_responses_string_input_is_one_user_message() -> None:
     assert chat["messages"] == [{"role": "user", "content": "hello"}]
 
 
-def test_render_anthropic_max_tokens_synthesized() -> None:
-    """Anthropic requires max_tokens; synthesize a default when absent."""
-    chat = {"model": "x", "messages": [{"role": "user", "content": "hi"}]}
-    ir = oc.parse_request(chat)
-    assert ir.max_output_tokens is None
-    rendered = ac.render_request(ir)
-    assert rendered["max_tokens"] >= 1
-
-
 def test_streaming_arguments_partial_json_buffered_correctly() -> None:
     """Tool argument fragments accumulate as a string, parseable as JSON when complete."""
     fragments = ['{"', "city", '":"', "Paris", '"}']

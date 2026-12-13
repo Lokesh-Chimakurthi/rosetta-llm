@@ -24,7 +24,12 @@ from rosetta.auto_mode.instructions import (
     load_instructions,
     render_rules,
 )
-from rosetta.codecs.registry import PARSE_RESPONSE, RENDER_REQUEST, UPSTREAM_PATH
+from rosetta.codecs.registry import (
+    PARSE_RESPONSE,
+    RENDER_FALLBACKS,
+    RENDER_REQUEST,
+    UPSTREAM_PATH,
+)
 from rosetta.config import AutoModeConfig, Config, Format
 from rosetta.ir.request import (
     CanonicalRequest,
@@ -207,7 +212,8 @@ class Classifier:
         # The provider's request parameters apply here too: a field its gateway
         # requires is as required for the classifier's calls.
         body, _ = self.route.resolved.request_body(
-            RENDER_REQUEST[self.route.provider_format](self._request(session, calls))
+            RENDER_REQUEST[self.route.provider_format](self._request(session, calls)),
+            RENDER_FALLBACKS[self.route.provider_format],
         )
         try:
             async with asyncio.timeout(self._timeout_s):

@@ -869,6 +869,29 @@ def test_translated_body_gets_configured_params(stream: bool) -> None:
     assert sent.get("stream", False) is stream
 
 
+@pytest.mark.parametrize(
+    ("client_max", "default_max", "sent_max"),
+    [(None, None, 4096), (None, 32000, 32000), (100, 32000, 100)],
+)
+def test_anthropic_max_tokens_is_the_clients_else_the_default_else_4096(
+    client_max: int | None, default_max: int | None, sent_max: int
+) -> None:
+    provider: dict[str, Any] = {"format": "anthropic", "base_url": "https://anth.test/v1"}
+    if default_max is not None:
+        provider["request_defaults"] = {"max_tokens": default_max}
+    fake = FakeUpstream()
+    fake.add_json("anth", "POST", "/messages", 200, _ANTHROPIC_MESSAGE)
+    body: dict[str, Any] = {
+        "model": "anth/claude",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    if client_max is not None:
+        body["max_tokens"] = client_max
+    with build_client({"providers": {"anth": provider}}, fake) as client:
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+    assert fake.requests[-1].json()["max_tokens"] == sent_max
+
+
 def test_count_tokens_ignores_configured_params() -> None:
     fake = FakeUpstream()
     with build_client(_PARAMS_CONFIG, fake) as client:

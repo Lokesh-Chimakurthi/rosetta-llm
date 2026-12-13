@@ -189,31 +189,25 @@ def _build_snapshot(
             # Static fallback when upstream fetch failed or provider uses static models.
             if provider.discover:
                 continue
-            entries = [
-                {
-                    "id": name,
-                    "display_name": name,
-                    "max_tokens": m.thinking_budget_default * 4,
-                    "max_input_tokens": 200000,
-                }
-                for name, m in configured.items()
-            ]
+            entries = [{"id": name, "display_name": name} for name in configured]
         for entry in entries:
             caps = entry.get("capabilities", {}) or {}
             raw_id = f"{key}/{entry['id']}"
             anthropic_id = raw_id
 
-            anthropic_models.append(
-                {
-                    "id": anthropic_id,
-                    "type": "model",
-                    "display_name": _pick(entry.get("display_name"), entry["id"]),
-                    "created_at": _pick(entry.get("created_at"), "2000-01-01T00:00:00Z"),
-                    "max_input_tokens": _pick(entry.get("max_input_tokens"), 200000),
-                    "max_tokens": _pick(entry.get("max_tokens"), 32000),
-                    "capabilities": _anthropic_capabilities(entry, configured.get(entry["id"])),
-                }
-            )
+            anthropic_model: dict[str, Any] = {
+                "id": anthropic_id,
+                "type": "model",
+                "display_name": _pick(entry.get("display_name"), entry["id"]),
+                "created_at": _pick(entry.get("created_at"), "2000-01-01T00:00:00Z"),
+                "capabilities": _anthropic_capabilities(entry, configured.get(entry["id"])),
+            }
+            # Optional in Anthropic's model object; sent only when the upstream
+            # stated them, since a client sizes its requests by them.
+            for limit in ("max_input_tokens", "max_tokens"):
+                if entry.get(limit) is not None:
+                    anthropic_model[limit] = entry[limit]
+            anthropic_models.append(anthropic_model)
 
             oai_model: dict[str, Any] = {"id": raw_id, "object": "model", "owned_by": key}
             if "display_name" in entry:

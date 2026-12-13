@@ -610,6 +610,34 @@ def test_model_entries_beside_wildcard_keep_discovery() -> None:
     assert ids == ["gw/claude-haiku", "gw/gemini"]
 
 
+def test_model_token_limits_are_sent_only_when_the_upstream_states_them() -> None:
+    fake = FakeUpstream()
+    discovered = {"data": [{"id": "sized", "max_input_tokens": 1000}, {"id": "unsized"}]}
+    fake.add_json("gw", "GET", "/models", 200, discovered)
+    config = _gateway_config()
+    config["providers"]["local"] = {"format": "openai_chat", "base_url": "http://local.test/v1"}
+    config["models"]["local/static"] = {}
+    headers = {"anthropic-version": "2023-06-01"}
+    with build_client(config, fake) as client:
+        anthropic = client.get("/v1/models", headers=headers).json()["data"]
+        openai = client.get("/v1/models").json()["data"]
+    limits = ("max_input_tokens", "max_tokens", "context_length")
+
+    def stated(models: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+        return {m["id"]: {k: m[k] for k in limits if k in m} for m in models}
+
+    assert stated(anthropic) == {
+        "gw/sized": {"max_input_tokens": 1000},
+        "gw/unsized": {},
+        "local/static": {},
+    }
+    assert stated(openai) == {
+        "gw/sized": {"context_length": 1000},
+        "gw/unsized": {},
+        "local/static": {},
+    }
+
+
 def test_anthropic_json_translation_reports_uncached_input_tokens(
     client: TestClient, fake: FakeUpstream
 ) -> None:

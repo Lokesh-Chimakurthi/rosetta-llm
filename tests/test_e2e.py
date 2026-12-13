@@ -166,7 +166,9 @@ def test_unknown_model_is_404_in_the_inbound_envelope(
     anthropic = path == "/v1/messages"
     expected_error = {**error, "message": message}
     assert payload == (
-        {"type": "error", "error": expected_error} if anthropic else {"error": expected_error}
+        {"type": "error", "error": expected_error, "request_id": r.headers["x-request-id"]}
+        if anthropic
+        else {"error": expected_error}
     )
     for remedy in ("'<provider>/<model>'", "[aliases]", "default_provider"):
         assert remedy in message

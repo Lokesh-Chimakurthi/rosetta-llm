@@ -1,13 +1,87 @@
-"""Endpoint-format-aware error envelope formatting."""
+"""Error envelopes, status-to-type tables and upstream error translation.
+
+The one home for what an error looks like to a client: every JSON response
+and every error body in `src/` is built here.
+"""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
 import orjson
+from fastapi.responses import Response
 
 from rosetta.config import Format
+from rosetta.observability import request_log
+from rosetta.upstream import UpstreamError, UpstreamResponse
+
+# https://platform.claude.com/docs/en/api/errors#http-errors
+_ANTHROPIC_TYPES: Mapping[int, str] = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    402: "billing_error",
+    403: "permission_error",
+    404: "not_found_error",
+    409: "conflict_error",
+    413: "request_too_large",
+    429: "rate_limit_error",
+    504: "timeout_error",
+    529: "overloaded_error",
+}
+_CHAT_TYPES: Mapping[int, str] = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    409: "conflict_error",
+    413: "invalid_request_error",
+    429: "rate_limit_error",
+}
+# https://www.openresponses.org/specification#error-types; `model_error` is
+# reserved for model-side stream failures.
+_RESPONSES_TYPES: Mapping[int, str] = {
+    400: "invalid_request",
+    401: "invalid_request",
+    403: "invalid_request",
+    404: "not_found",
+    409: "invalid_request",
+    413: "invalid_request",
+    429: "too_many_requests",
+}
+# (other 4xx, 5xx) per format.
+_FALLBACK_TYPES: Mapping[Format, tuple[str, str]] = {
+    "anthropic": ("invalid_request_error", "api_error"),
+    "openai_chat": ("invalid_request_error", "server_error"),
+    "openai_responses": ("invalid_request", "server_error"),
+}
+_TYPES: Mapping[Format, Mapping[int, str]] = {
+    "anthropic": _ANTHROPIC_TYPES,
+    "openai_chat": _CHAT_TYPES,
+    "openai_responses": _RESPONSES_TYPES,
+}
+
+_UPSTREAM_TEXT_LIMIT = 512
+# Claude Code compacts only on this wording:
+# https://code.claude.com/docs/en/llm-gateway-protocol#automatic-retry-and-error-forwarding
+_PROMPT_TOO_LONG = "prompt is too long: "
+_CONTEXT_LENGTH_CODE = "context_length_exceeded"
+_CONTEXT_LENGTH_WORDING = re.compile(
+    r"maximum context length|context length exceeded|context window|prompt is too long"
+    r"|too many tokens",
+    re.IGNORECASE,
+)
+_CONTEXT_LENGTH_PARAM: Mapping[Format, str] = {
+    "openai_chat": "messages",
+    "openai_responses": "input",
+}
+
+REQUEST_UNTRANSLATABLE = (
+    "the request could not be translated to the provider's API format; check the body "
+    "against this endpoint's API reference"
+)
+RESPONSE_UNTRANSLATABLE = "the provider's response could not be translated to this API's format"
 
 
 def inbound_format_for(path: str, headers: Mapping[str, str]) -> Format:
@@ -27,38 +101,134 @@ def inbound_format_for(path: str, headers: Mapping[str, str]) -> Format:
     return "openai_chat"
 
 
-def format_error(
-    inbound_format: str,
-    status_code: int,
-    error_type: str,
+def error_type_for(fmt: Format, status: int) -> str:
+    """The error `type` `fmt`'s API uses for `status`."""
+    known = _TYPES[fmt].get(status)
+    if known is not None:
+        return known
+    client, server = _FALLBACK_TYPES[fmt]
+    return server if status >= 500 else client
+
+
+def error_body(
+    fmt: Format,
+    status: int,
     message: str,
     *,
+    error_type: str | None = None,
     code: str | None = None,
     param: str | None = None,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Produce an error response body matching the inbound endpoint format.
+    """The error envelope of `fmt`'s API.
 
-    `code` and `param` exist only in the OpenAI envelope; Anthropic's drops them.
+    `code` and `param` exist only in the OpenAI envelope. The Anthropic one
+    carries `request_id`: `request_id` when given, else Rosetta's own.
     """
-    if inbound_format == "anthropic":
-        return {
-            "type": "error",
-            "error": {"type": error_type, "message": message},
-        }
-    return {
-        "error": {
-            "message": message,
-            "type": error_type,
-            "code": code,
-            "param": param,
-        }
-    }
+    kind = error_type or error_type_for(fmt, status)
+    if fmt == "anthropic":
+        body: dict[str, Any] = {"type": "error", "error": {"type": kind, "message": message}}
+        rid = request_id or request_log().request_id
+        if rid:
+            body["request_id"] = rid
+        return body
+    return {"error": {"message": message, "type": kind, "code": code, "param": param}}
 
 
-def format_stream_error(inbound_format: str, error_type: str, message: str) -> bytes:
-    """Produce an inline stream error event matching the inbound format."""
-    payload = format_error(inbound_format, 0, error_type, message)
-    body = orjson.dumps(payload)
-    if inbound_format == "anthropic":
+def json_response(
+    content: Any, status: int = 200, headers: Mapping[str, str] | None = None
+) -> Response:
+    """An `application/json` response serialized with orjson."""
+    return Response(
+        content=orjson.dumps(content),
+        status_code=status,
+        headers=dict(headers) if headers else None,
+        media_type="application/json",
+    )
+
+
+def error_response(
+    fmt: Format,
+    status: int,
+    message: str,
+    *,
+    error_type: str | None = None,
+    code: str | None = None,
+    param: str | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> Response:
+    """A JSON error response in `fmt`'s envelope; `error_type` defaults per `error_type_for`."""
+    return json_response(
+        error_body(fmt, status, message, error_type=error_type, code=code, param=param),
+        status,
+        headers,
+    )
+
+
+def transport_status(err: UpstreamError) -> int:
+    """504 for a timeout, 502 for a connect or protocol failure."""
+    return 504 if err.kind == "timeout" else 502
+
+
+def transport_error_response(fmt: Format, err: UpstreamError) -> Response:
+    return error_response(fmt, transport_status(err), str(err))
+
+
+def format_stream_error(fmt: Format, error_type: str, message: str) -> bytes:
+    """An inline stream error event in `fmt`'s format."""
+    body = orjson.dumps(error_body(fmt, 0, message, error_type=error_type))
+    if fmt == "anthropic":
         return b"event: error\ndata: " + body + b"\n\n"
     return b"data: " + body + b"\n\n"
+
+
+def translate_upstream_error(
+    resp: UpstreamResponse, provider_format: Format, inbound_format: Format
+) -> Response:
+    """Re-envelope an upstream error status for a client speaking another format.
+
+    Keeps the upstream status and wording. A context-length rejection is
+    reworded so each client recognizes it: Anthropic's `prompt is too long`
+    (status 400), OpenAI's `context_length_exceeded` code.
+    """
+    message, code, param = _error_fields(resp.body, provider_format)
+    status = resp.status
+    if _is_context_length(status, message, code):
+        if inbound_format == "anthropic":
+            status, message = 400, _PROMPT_TOO_LONG + message
+        else:
+            code, param = _CONTEXT_LENGTH_CODE, _CONTEXT_LENGTH_PARAM[inbound_format]
+    body = error_body(
+        inbound_format,
+        status,
+        message,
+        code=code,
+        param=param,
+        request_id=resp.headers.get("request-id"),
+    )
+    return json_response(body, status)
+
+
+def _error_fields(body: bytes, provider_format: Format) -> tuple[str, str | None, str | None]:
+    """`(message, code, param)` from any of the three envelopes, else the body text."""
+    try:
+        payload = orjson.loads(body)
+    except orjson.JSONDecodeError:
+        payload = None
+    err = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(err, dict) and isinstance(message := err.get("message"), str):
+        if provider_format == "anthropic":
+            return message, None, None
+        code, param = err.get("code"), err.get("param")
+        return (
+            message,
+            code if isinstance(code, str) else None,
+            param if isinstance(param, str) else None,
+        )
+    return body.decode(errors="replace")[:_UPSTREAM_TEXT_LIMIT], None, None
+
+
+def _is_context_length(status: int, message: str, code: str | None) -> bool:
+    if status not in (400, 413):
+        return False
+    return code == _CONTEXT_LENGTH_CODE or _CONTEXT_LENGTH_WORDING.search(message) is not None

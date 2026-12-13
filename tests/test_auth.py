@@ -117,6 +117,7 @@ def test_401_uses_the_inbound_format_envelope(
         assert body == {
             "type": "error",
             "error": {"type": "authentication_error", "message": "Invalid or missing API key"},
+            "request_id": r.headers["x-request-id"],
         }
     else:
         assert body["error"]["type"] == "authentication_error"

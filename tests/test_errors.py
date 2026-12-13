@@ -1,0 +1,275 @@
+"""Error statuses, envelopes and upstream error translation, through the HTTP surface."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx2
+import orjson
+import pytest
+
+from rosetta.config import Format
+from rosetta.errors import error_type_for
+from tests.support.upstream import FakeUpstream, build_client
+
+_CONFIG: dict[str, Any] = {
+    "providers": {
+        "chat": {"format": "openai_chat", "base_url": "https://chat.test/v1"},
+        "anth": {"format": "anthropic", "base_url": "https://anth.test/v1"},
+        "resp": {"format": "openai_responses", "base_url": "https://resp.test/v1"},
+    },
+    "models": {"chat/m": {}, "anth/m": {}, "resp/m": {}},
+}
+_UPSTREAM_PATH = {"chat": "/chat/completions", "anth": "/messages", "resp": "/responses"}
+_INBOUND: dict[Format, tuple[str, dict[str, Any]]] = {
+    "anthropic": (
+        "/v1/messages",
+        {"max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+    ),
+    "openai_chat": ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+    "openai_responses": ("/v1/responses", {"input": "hi"}),
+}
+
+
+def _openai_error(message: str, code: str | None = None, param: str | None = None) -> Any:
+    return {
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "code": code,
+            "param": param,
+        }
+    }
+
+
+def _anthropic_error(kind: str, message: str) -> Any:
+    return {"type": "error", "error": {"type": kind, "message": message}}
+
+
+def _post(fake: FakeUpstream, provider: str, inbound: Format) -> httpx2.Response:
+    path, body = _INBOUND[inbound]
+    with build_client(_CONFIG, fake) as c:
+        return c.post(path, json={**body, "model": f"{provider}/m"})
+
+
+_GPT_OVERFLOW = "This model's maximum context length is 8192 tokens. However, you requested 9000."
+_CLAUDE_OVERFLOW = "prompt is too long: 210000 tokens > 200000 maximum"
+
+
+@pytest.mark.parametrize(
+    ("provider", "status", "upstream_body", "inbound", "expected_status", "expected_error"),
+    [
+        (
+            "chat",
+            400,
+            _openai_error(_GPT_OVERFLOW, "context_length_exceeded", "messages"),
+            "anthropic",
+            400,
+            {"type": "invalid_request_error", "message": "prompt is too long: " + _GPT_OVERFLOW},
+        ),
+        (
+            # The code alone qualifies, and Anthropic clients only compact on a 400.
+            "chat",
+            413,
+            _openai_error("Request too large", "context_length_exceeded"),
+            "anthropic",
+            400,
+            {"type": "invalid_request_error", "message": "prompt is too long: Request too large"},
+        ),
+        (
+            "anth",
+            400,
+            _anthropic_error("invalid_request_error", _CLAUDE_OVERFLOW),
+            "openai_chat",
+            400,
+            {
+                "type": "invalid_request_error",
+                "message": _CLAUDE_OVERFLOW,
+                "code": "context_length_exceeded",
+                "param": "messages",
+            },
+        ),
+        (
+            "anth",
+            400,
+            _anthropic_error("invalid_request_error", _CLAUDE_OVERFLOW),
+            "openai_responses",
+            400,
+            {
+                "type": "invalid_request",
+                "message": _CLAUDE_OVERFLOW,
+                "code": "context_length_exceeded",
+                "param": "input",
+            },
+        ),
+        (
+            # Token wording on a 429 is a rate limit, not an overflow.
+            "chat",
+            429,
+            _openai_error("Too many tokens per minute", "rate_limit_exceeded"),
+            "anthropic",
+            429,
+            {"type": "rate_limit_error", "message": "Too many tokens per minute"},
+        ),
+        (
+            "chat",
+            400,
+            _openai_error("Invalid value for 'temperature'", "invalid_value", "temperature"),
+            "openai_responses",
+            400,
+            {
+                "type": "invalid_request",
+                "message": "Invalid value for 'temperature'",
+                "code": "invalid_value",
+                "param": "temperature",
+            },
+        ),
+        (
+            "anth",
+            529,
+            _anthropic_error("overloaded_error", "Overloaded"),
+            "openai_chat",
+            529,
+            {"type": "server_error", "message": "Overloaded", "code": None, "param": None},
+        ),
+        (
+            "resp",
+            404,
+            _openai_error("The model 'm' does not exist", "model_not_found", "model"),
+            "anthropic",
+            404,
+            {"type": "not_found_error", "message": "The model 'm' does not exist"},
+        ),
+    ],
+)
+def test_translated_upstream_error_keeps_status_and_wording(
+    provider: str,
+    status: int,
+    upstream_body: Any,
+    inbound: Format,
+    expected_status: int,
+    expected_error: dict[str, Any],
+) -> None:
+    fake = FakeUpstream()
+    fake.add_json(provider, "POST", _UPSTREAM_PATH[provider], status, upstream_body)
+    r = _post(fake, provider, inbound)
+    assert r.status_code == expected_status
+    if inbound == "anthropic":
+        assert r.json() == {
+            "type": "error",
+            "error": expected_error,
+            "request_id": r.headers["x-request-id"],
+        }
+    else:
+        assert r.json() == {"error": expected_error}
+
+
+def test_anthropic_envelope_carries_the_upstream_request_id() -> None:
+    fake = FakeUpstream()
+    fake.add_json(
+        "chat", "POST", "/chat/completions", 500, _openai_error("boom"), {"request-id": "req_up"}
+    )
+    r = _post(fake, "chat", "anthropic")
+    assert r.status_code == 500
+    assert r.json() == {
+        "type": "error",
+        "error": {"type": "api_error", "message": "boom"},
+        "request_id": "req_up",
+    }
+
+
+def test_non_json_upstream_error_shows_the_first_512_characters() -> None:
+    fake = FakeUpstream()
+    fake.add_sse("resp", "/responses", b"<" + b"x" * 600, status=502)
+    r = _post(fake, "resp", "openai_chat")
+    assert r.status_code == 502
+    assert r.json()["error"] == {
+        "type": "server_error",
+        "message": "<" + "x" * 511,
+        "code": None,
+        "param": None,
+    }
+
+
+def test_passthrough_error_is_returned_byte_for_byte() -> None:
+    upstream = _anthropic_error(
+        "rate_limit_error", "Number of request tokens has exceeded your per-minute rate limit"
+    )
+    fake = FakeUpstream()
+    fake.add_json("anth", "POST", "/messages", 429, upstream)
+    r = _post(fake, "anth", "anthropic")
+    assert r.status_code == 429
+    assert r.content == orjson.dumps(upstream)
+
+
+@pytest.mark.parametrize(
+    ("exc", "provider", "inbound", "status", "error"),
+    [
+        (
+            httpx2.ReadTimeout("read timed out at https://secret-host.test"),
+            "chat",
+            "anthropic",
+            504,
+            {"type": "timeout_error", "message": "upstream provider 'chat' timed out"},
+        ),
+        (
+            httpx2.ReadTimeout("read timed out at https://secret-host.test"),
+            "chat",
+            "openai_chat",
+            504,
+            {
+                "type": "server_error",
+                "message": "upstream provider 'chat' timed out",
+                "code": None,
+                "param": None,
+            },
+        ),
+        (
+            httpx2.ConnectError("connect to https://secret-host.test failed"),
+            "anth",
+            "anthropic",
+            502,
+            {"type": "api_error", "message": "upstream provider 'anth' connection failed"},
+        ),
+    ],
+)
+def test_transport_failure_status_and_message(
+    exc: Exception, provider: str, inbound: Format, status: int, error: dict[str, Any]
+) -> None:
+    fake = FakeUpstream()
+    fake.add_error(provider, "POST", _UPSTREAM_PATH[provider], exc)
+    r = _post(fake, provider, inbound)
+    assert r.status_code == status
+    assert r.json()["error"] == error
+
+
+def test_untranslatable_upstream_response_is_a_502_naming_only_the_direction() -> None:
+    messages = []
+    for broken in ({"choices": "not-a-list"}, {"choices": [{"message": 7}]}):
+        fake = FakeUpstream()
+        fake.add_json("chat", "POST", "/chat/completions", 200, broken)
+        r = _post(fake, "chat", "anthropic")
+        assert r.status_code == 502
+        assert r.json()["error"]["type"] == "api_error"
+        messages.append(r.json()["error"]["message"])
+    # Two different failures, one message: no exception text reaches the client.
+    assert messages[0] == messages[1]
+    assert "response" in messages[0]
+
+
+@pytest.mark.parametrize(
+    ("fmt", "status", "expected"),
+    [
+        ("anthropic", 413, "request_too_large"),
+        ("anthropic", 418, "invalid_request_error"),
+        ("anthropic", 503, "api_error"),
+        ("anthropic", 529, "overloaded_error"),
+        ("openai_chat", 413, "invalid_request_error"),
+        ("openai_chat", 503, "server_error"),
+        ("openai_responses", 404, "not_found"),
+        ("openai_responses", 429, "too_many_requests"),
+        ("openai_responses", 418, "invalid_request"),
+    ],
+)
+def test_error_type_for_status(fmt: Format, status: int, expected: str) -> None:
+    assert error_type_for(fmt, status) == expected

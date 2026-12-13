@@ -12,6 +12,7 @@ import uuid
 from typing import Any, Literal
 
 from rosetta.codecs.extras import extras_for
+from rosetta.ir.errors import UntranslatableRequest
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.request import (
     CanonicalRequest,
@@ -212,7 +213,7 @@ def _parse_input_item(item: dict[str, Any]) -> Message | None:
 def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
     for key in _SERVER_STATE_KEYS:
         if payload.get(key) is not None:
-            raise ValueError(
+            raise UntranslatableRequest(
                 f"'{key}' refers to conversation state stored by an OpenAI Responses server, "
                 "which this model's provider cannot read; send the full conversation in "
                 "'input' instead, or use a model whose provider format is openai_responses"

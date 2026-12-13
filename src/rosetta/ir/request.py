@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from rosetta.config import Format
+from rosetta.ir.errors import UntranslatableRequest
 
 
 class _IRBase(BaseModel):
@@ -30,13 +31,15 @@ class CacheControl(BaseModel):
         """Parse a wire `cache_control` value; absent or null means no breakpoint.
 
         Raises:
-            TypeError: the value is not a JSON object.
+            UntranslatableRequest: the value is not a JSON object.
             pydantic.ValidationError: the object has no string `type`.
         """
         if value is None:
             return None
         if not isinstance(value, dict):
-            raise TypeError('cache_control must be an object such as {"type": "ephemeral"}')
+            raise UntranslatableRequest(
+                'cache_control must be an object such as {"type": "ephemeral"}'
+            )
         return cls.model_validate(value)
 
     def to_wire(self) -> dict[str, Any]:

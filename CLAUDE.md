@@ -99,6 +99,7 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 - `ensure_safe_bind` (auth.py) is the one home of the exposure rule: non-loopback host + no `api_keys` + not `allow_unauthenticated` → `InsecureBindError` from `create_app`; the CLI exits 2.
 - Keys are fixed at app creation and compared with `hmac.compare_digest`; Bearer or `x-api-key` may match. Public paths: `/health`, `/docs`, `/docs/oauth2-redirect`, `/openapi.json`.
 - `errors.inbound_format_for(path, headers)` is the single home for which error envelope a request gets.
+- `errors.py` owns every error body and JSON response in `src/` (`error_body`, `json_response`, `error_response`, `translate_upstream_error`); status → `type` comes from `error_type_for`'s per-format tables. Client-facing codec rejections raise `ir.errors.UntranslatableRequest`, whose message is shown as is; any other codec exception gets a generic message.
 
 ### API docs
 - FastAPI's default `/docs` (Swagger UI assets from its CDN) and `/openapi.json`; ReDoc is off. Every route declares `summary`, `description` and its error statuses via `routes.schemas.error_responses(fmt, ...)`, which picks the envelope model for the route's format.

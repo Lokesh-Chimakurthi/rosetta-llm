@@ -16,7 +16,6 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Query, Request, Response
-from fastapi.responses import JSONResponse
 
 from rosetta.config import Config, ModelConfig, ProviderConfig
 from rosetta.observability import get_logger
@@ -24,6 +23,7 @@ from rosetta.routes.deps import ConfigDep
 from rosetta.routes.schemas import (
     AnthropicModelPageResponse,
     OpenAIModelListResponse,
+    RefreshResponse,
     error_responses,
 )
 from rosetta.upstream import UpstreamClient, UpstreamStatusError
@@ -371,12 +371,12 @@ async def get_models(
     ),
     responses=error_responses("openai_chat", 401),
 )
-async def refresh(config: ConfigDep, request: Request) -> JSONResponse:
+async def refresh(config: ConfigDep, request: Request) -> RefreshResponse:
     upstream = cast(UpstreamClient, request.app.state.upstream)
     async with request.app.state.model_refresh_lock:
         await refresh_models(config, upstream, request.app.state.model_snapshot)
     *_, cc = _snapshot(request.app.state.model_snapshot)
-    return JSONResponse(content={"refreshed": True, "models": len(cc)})
+    return RefreshResponse(refreshed=True, models=len(cc))
 
 
 def _anthropic_page(

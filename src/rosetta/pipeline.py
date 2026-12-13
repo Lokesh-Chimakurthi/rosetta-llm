@@ -21,7 +21,7 @@ from typing import Any
 
 import orjson
 from fastapi import Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from rosetta.auto_mode.classifier import Classifier
 from rosetta.auto_mode.review import Review, requested_session, without_review_request
@@ -36,7 +36,18 @@ from rosetta.codecs.registry import (
     UPSTREAM_PATH,
 )
 from rosetta.config import Config, Format, ProviderConfig
-from rosetta.errors import format_error, format_stream_error
+from rosetta.errors import (
+    REQUEST_UNTRANSLATABLE,
+    RESPONSE_UNTRANSLATABLE,
+    error_response,
+    error_type_for,
+    format_stream_error,
+    json_response,
+    translate_upstream_error,
+    transport_error_response,
+    transport_status,
+)
+from rosetta.ir.errors import UntranslatableRequest
 from rosetta.ir.events import MessageDeltaEvent
 from rosetta.ir.response import StopInfo, Usage
 from rosetta.observability import RequestLog, log_translation_failed, request_log
@@ -68,21 +79,19 @@ async def handle(
         route = resolve_model(model_id, config)
     except ModelNotFound as e:
         rec.error = "model_not_found"
-        error_type = (
-            "not_found_error" if inbound_format == "anthropic" else "invalid_request_error"
-        )
-        return JSONResponse(
-            content=format_error(
-                inbound_format, 404, error_type, str(e), code="model_not_found", param="model"
-            ),
-            status_code=404,
+        # OpenAI's own unknown-model reply, and the Open Responses spec's example.
+        error_type = None if inbound_format == "anthropic" else "invalid_request_error"
+        return error_response(
+            inbound_format,
+            404,
+            str(e),
+            error_type=error_type,
+            code="model_not_found",
+            param="model",
         )
     except ValueError as e:
         rec.error = "invalid_request"
-        return JSONResponse(
-            content=format_error(inbound_format, 400, "invalid_request_error", str(e)),
-            status_code=400,
-        )
+        return error_response(inbound_format, 400, str(e))
     provider, provider_key, upstream_name = route.provider, route.provider_key, route.upstream_name
 
     # Copy and rewrite the model field without mutating the caller's dict.
@@ -106,12 +115,7 @@ async def handle(
             classifier: Classifier | None = request.app.state.classifier
             if classifier is None:
                 rec.error = "auto_mode_unreviewed"
-                return JSONResponse(
-                    content=format_error(
-                        inbound_format, 400, "invalid_request_error", _unreviewed_message(model_id)
-                    ),
-                    status_code=400,
-                )
+                return error_response(inbound_format, 400, _unreviewed_message(model_id))
             review = Review(classifier, session)
             upstream_body, client_headers = without_review_request(upstream_body, client_headers)
 
@@ -204,10 +208,7 @@ async def _passthrough(
     except UpstreamError as e:
         request_log().error = f"upstream_{e.kind}"
         record_provider_status(status_dict, provider_key, ok=False)
-        return JSONResponse(
-            content=format_error(inbound_format, 502, "upstream_error", str(e)),
-            status_code=502,
-        )
+        return transport_error_response(inbound_format, e)
     if not resp.ok:
         request_log().error = "upstream_status"
     elif review is not None:
@@ -216,9 +217,7 @@ async def _passthrough(
         except ValueError:
             message = None
         if isinstance(message, dict):
-            return JSONResponse(
-                content=await review.stamp_message(message), status_code=resp.status
-            )
+            return json_response(await review.stamp_message(message), resp.status)
     return Response(
         content=resp.body,
         status_code=resp.status,
@@ -228,6 +227,13 @@ async def _passthrough(
 
 def _stream_error_type(err: UpstreamError | UpstreamStatusError) -> str:
     return "upstream_status" if isinstance(err, UpstreamStatusError) else f"upstream_{err.kind}"
+
+
+def _stream_error_kind(fmt: Format, err: UpstreamError | UpstreamStatusError) -> str:
+    """The client-facing error type of an in-stream upstream failure."""
+    if isinstance(err, UpstreamStatusError):
+        return error_type_for(fmt, err.response.status)
+    return error_type_for(fmt, transport_status(err))
 
 
 def _record_usage(rec: RequestLog, usage: Usage, stop: StopInfo | None) -> None:
@@ -283,7 +289,9 @@ async def _passthrough_stream_with_recovery(
     except (UpstreamError, UpstreamStatusError) as e:
         rec.error = _stream_error_type(e)
         record_provider_status(status_dict, provider_key, ok=False)
-        yield format_stream_error(inbound_format, "upstream_error", _stream_error_message(e))
+        yield format_stream_error(
+            inbound_format, _stream_error_kind(inbound_format, e), _stream_error_message(e)
+        )
 
 
 async def _translate(
@@ -308,12 +316,12 @@ async def _translate(
             ir = ir.without_cache_control()
             dropped.add("cache_control")
         upstream_body = _with_request_params(RENDER_REQUEST[provider_format](ir), route)
+    except UntranslatableRequest as e:
+        log_translation_failed("request", e)
+        return error_response(inbound_format, 400, str(e))
     except Exception as e:  # noqa: BLE001 - any codec failure on client input becomes a 400; logged
         log_translation_failed("request", e)
-        return JSONResponse(
-            content=format_error(inbound_format, 400, "translation_error", str(e)),
-            status_code=400,
-        )
+        return error_response(inbound_format, 400, REQUEST_UNTRANSLATABLE)
     if dropped:
         request_log().dropped_fields = sorted(dropped)
 
@@ -342,27 +350,12 @@ async def _translate(
     except UpstreamError as e:
         request_log().error = f"upstream_{e.kind}"
         record_provider_status(status_dict, provider_key, ok=False)
-        return JSONResponse(
-            content=format_error(inbound_format, 502, "upstream_error", str(e)),
-            status_code=502,
-        )
+        return transport_error_response(inbound_format, e)
 
     if not resp.ok:
         request_log().error = "upstream_status"
         record_provider_status(status_dict, provider_key, ok=False)
-        try:
-            upstream_err = resp.json()
-        except ValueError:
-            upstream_err = {"raw": resp.body.decode(errors="replace")}
-        return JSONResponse(
-            content=format_error(
-                inbound_format,
-                resp.status,
-                "upstream_error",
-                _extract_error_message(upstream_err),
-            ),
-            status_code=resp.status,
-        )
+        return translate_upstream_error(resp, provider_format, inbound_format)
 
     record_provider_status(status_dict, provider_key, ok=True)
     try:
@@ -371,14 +364,11 @@ async def _translate(
         out = RENDER_RESPONSE[inbound_format](ir_resp)
     except Exception as e:  # noqa: BLE001 - any codec failure on upstream output becomes a 502; logged
         log_translation_failed("response", e)
-        return JSONResponse(
-            content=format_error(inbound_format, 502, "translation_error", str(e)),
-            status_code=502,
-        )
+        return error_response(inbound_format, 502, RESPONSE_UNTRANSLATABLE)
     _record_usage(request_log(), ir_resp.usage, ir_resp.stop)
     if review is not None:
         out = await review.stamp_message(out)
-    return JSONResponse(content=out)
+    return json_response(out)
 
 
 async def _translate_stream(
@@ -414,19 +404,11 @@ async def _translate_stream(
     except (UpstreamError, UpstreamStatusError) as e:
         rec.error = _stream_error_type(e)
         record_provider_status(status_dict, provider_key, ok=False)
-        yield format_stream_error(inbound_format, "upstream_error", _stream_error_message(e))
+        yield format_stream_error(
+            inbound_format, _stream_error_kind(inbound_format, e), _stream_error_message(e)
+        )
     except Exception as e:  # noqa: BLE001 - becomes an in-stream error event; logged
         log_translation_failed("stream", e)
-        yield format_stream_error(inbound_format, "translation_error", str(e))
-
-
-def _extract_error_message(payload: Any) -> str:
-    if isinstance(payload, dict):
-        err = payload.get("error")
-        if isinstance(err, dict) and "message" in err:
-            return str(err["message"])
-        if isinstance(err, str):
-            return err
-        if "message" in payload:
-            return str(payload["message"])
-    return str(payload)
+        yield format_stream_error(
+            inbound_format, error_type_for(inbound_format, 502), RESPONSE_UNTRANSLATABLE
+        )

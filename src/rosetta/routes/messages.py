@@ -22,7 +22,7 @@ router = APIRouter(prefix="/v1", tags=["messages"], dependencies=[Depends(get_co
         "(only `model` is rewritten) and translated for others. With `stream: true` the reply "
         "is Server-Sent Events. Errors use the Anthropic envelope."
     ),
-    responses=error_responses("anthropic", 400, 401, 404, 429, 502),
+    responses=error_responses("anthropic", 400, 401, 404, 429, 502, 504),
 )
 async def create_message(body: ProxyRequest, request: Request) -> Response:
     return await handle("anthropic", body.model_dump(), request)

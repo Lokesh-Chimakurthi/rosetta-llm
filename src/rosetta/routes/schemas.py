@@ -37,6 +37,11 @@ class ProvidersResponse(BaseModel):
     providers: list[ProviderStatusItem]
 
 
+class RefreshResponse(BaseModel):
+    refreshed: bool
+    models: int
+
+
 class CountTokensResponse(BaseModel):
     input_tokens: int
 
@@ -63,6 +68,7 @@ class AnthropicErrorResponse(BaseModel):
 
     type: Literal["error"] = "error"
     error: AnthropicErrorDetail
+    request_id: str | None = None
 
 
 class OpenAIErrorDetail(BaseModel):
@@ -79,11 +85,12 @@ class OpenAIErrorResponse(BaseModel):
 
 
 _STATUS_DESCRIPTIONS: dict[int, str] = {
-    400: "Model id is empty or has an empty model name, or the request could not be translated.",
+    400: "Model id is empty or has an empty model name, or the request could not be translated. A translated upstream context-length rejection is a 400 whose message starts `prompt is too long` (Anthropic) or whose `code` is `context_length_exceeded` (OpenAI).",
     404: "Model id resolves to no provider: send `<provider>/<model>`, add an `[aliases]` entry, or set `default_provider`.",
     401: "Proxy API keys are configured and neither `Authorization: Bearer` nor `x-api-key` matched.",
-    429: "Relayed from the upstream provider; any upstream error status is relayed the same way.",
-    502: "The upstream provider could not be reached, or its response could not be translated.",
+    429: "Relayed from the upstream provider with its status and message; any upstream error status is relayed the same way.",
+    502: "The upstream provider could not be reached or broke the connection, or its response could not be translated.",
+    504: "The upstream provider timed out.",
 }
 
 

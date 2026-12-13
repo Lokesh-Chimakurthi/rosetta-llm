@@ -233,6 +233,16 @@ Examples:
 - `openrouter/moonshotai/kimi-k2` — routes to "openrouter" with model "moonshotai/kimi-k2"
 - `claude-code/openai/gpt-5.4` — the picker's form of `openai/gpt-5.4`
 
+## Errors
+
+Every error uses the envelope of the API the endpoint speaks: `{"type": "error", "error": {"type", "message"}, "request_id"}` on `/v1/messages*`, `{"error": {"message", "type", "code", "param"}}` on the OpenAI endpoints. The Anthropic `request_id` is the upstream's `request-id` when it sent one, else Rosetta's `x-request-id`.
+
+- **Same format as the provider**: the upstream's error status and body are returned byte for byte.
+- **Translated**: the upstream status and its own `error.message` are kept (the first 512 characters of the body when it is not a JSON error envelope); `code` and `param` are copied onto the OpenAI envelope. The `type` follows the status, per [Anthropic's](https://platform.claude.com/docs/en/api/errors#http-errors), OpenAI's and [Open Responses'](https://www.openresponses.org/specification#error-types) tables: for example a 429 is `rate_limit_error`, `rate_limit_error` and `too_many_requests`, a 5xx `api_error` (529 `overloaded_error`), `server_error` and `server_error`.
+- **Context window exceeded**: an upstream 400 or 413 with `code: "context_length_exceeded"`, or whose message mentions the maximum context length, context window, `prompt is too long` or too many tokens, reaches Anthropic clients as a 400 whose message starts `prompt is too long: ` (the wording Claude Code compacts on) and OpenAI clients with `code: "context_length_exceeded"` and `param` `messages` (Chat) or `input` (Responses).
+- **Provider unreachable**: 502 when the connection fails or breaks, 504 when it times out; the message names the provider key, never its URL.
+- **Untranslatable**: a request Rosetta cannot express in the provider's format is a 400, and an upstream reply it cannot translate back is a 502. The message names the direction, or the field and its remedy (for example `previous_response_id`); it never carries exception text.
+
 ## Claude Code Integration
 
 Rosetta is a fully compatible [Claude Code LLM gateway](https://code.claude.com/docs/en/llm-gateway). Point Claude Code at Rosetta and all configured providers appear in the `/model` picker — including non-Anthropic models.

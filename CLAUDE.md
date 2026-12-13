@@ -118,6 +118,7 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 - Static models: listed in config, emitted immediately.
 - `discover = true`: queries upstream `/models` first, falls back to `/v1/models`, on a fixed refresh interval. `[models]` entries of a discovering provider configure discovered models (routing reads them) without adding to the list.
 - `display_name` from upstream is preserved when present.
+- Anthropic model objects validate against the SDK's `ModelInfo`: `lifecycle` (upstream's, else `active`), `deprecated_at`/`retires_at` and token limits only when upstream states them, the full capabilities shape.
 - Per-provider `asyncio.Lock` prevents concurrent fan-out on cache miss.
 - **Claude Code**: detected via `x-claude-code-session-id` header. Returns models with `claude-code/` prefix for non-Anthropic models so they appear in the picker.
 

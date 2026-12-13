@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from anthropic.types import ModelInfo
 from fastapi.testclient import TestClient
 
 from tests.support.contracts import parse_sse, validate_anthropic_stream
@@ -635,6 +636,30 @@ def test_model_token_limits_are_sent_only_when_the_upstream_states_them() -> Non
         "gw/sized": {"context_length": 1000},
         "gw/unsized": {},
         "local/static": {},
+    }
+
+
+def test_anthropic_model_page_carries_lifecycle_and_passes_the_sdk_schema() -> None:
+    fake = FakeUpstream()
+    old = {
+        "id": "old",
+        "lifecycle": "deprecated",
+        "deprecated_at": "2026-06-01T00:00:00Z",
+        "retires_at": "2027-06-01T00:00:00Z",
+    }
+    fake.add_json("gw", "GET", "/models", 200, {"data": [old, {"id": "new"}]})
+    config = _gateway_config()
+    config["providers"]["local"] = {"format": "openai_chat", "base_url": "http://local.test/v1"}
+    config["models"]["local/static"] = {}
+    with build_client(config, fake) as client:
+        page = client.get("/v1/models", headers={"anthropic-version": "2023-06-01"}).json()
+    for model in page["data"]:
+        ModelInfo.model_validate(model)
+    dates = ("deprecated_at", "retires_at")
+    assert {m["id"]: (m["lifecycle"], *(m.get(d) for d in dates)) for m in page["data"]} == {
+        "gw/old": ("deprecated", "2026-06-01T00:00:00Z", "2027-06-01T00:00:00Z"),
+        "gw/new": ("active", None, None),
+        "local/static": ("active", None, None),
     }
 
 

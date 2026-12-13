@@ -280,6 +280,7 @@ class ProxyConfig(_Table):
         self._resolved = frozenset(literal | {_require_env(name) for name in self.api_keys_env})
         return self
 
+    @property
     def resolved_api_keys(self) -> frozenset[str]:
         """Keys a client may send: `api_keys` plus the values of `api_keys_env`."""
         return self._resolved

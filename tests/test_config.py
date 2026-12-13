@@ -68,7 +68,6 @@ supports = { vision = false }
 forward_cache_control = true
 
 [models."anth/claude"]
-thinking_budget_default = 2048
 
 [auto_mode]
 classifier_model = "gw/light"
@@ -125,16 +124,18 @@ def test_legacy_json_loads_to_the_same_config_as_its_toml_equivalent(tmp_path: P
     assert from_toml.providers["anth"].discover is False
     assert from_toml.models["gw/light"].upstream_name == "vendor/light"
     assert from_toml.models["gw/light"].supports.vision is False
-    assert from_toml.models["anth/claude"].thinking_budget_default == 2048
     assert from_toml.providers["gw"].headers == {"X-Token": "tok"}
     assert from_toml.proxy.resolved_api_keys() == {"sk-proxy", "sk-env-proxy"}
     assert [(e["log_level"], e["event"]) for e in logs] == [
         ("warning", "config_deprecated"),
         ("warning", "config_field_ignored"),
+        ("warning", "config_field_ignored"),
     ]
     assert logs[0]["remedy"].endswith("#migrating-from-json")
-    assert logs[1]["providers"] == ["gw"]
-    assert logs[1]["field"] == "models_ttl_seconds"
+    assert [(e["field"], e["where"]) for e in logs[1:]] == [
+        ("models_ttl_seconds", ["gw"]),
+        ("thinking_budget_default", ["anth/claude"]),
+    ]
 
 
 def test_toml_loads_without_warnings(tmp_path: Path) -> None:

@@ -133,7 +133,6 @@ class ModelConfig(_RequestParams):
 
     upstream_name: Annotated[str, StringConstraints(min_length=1)] | None = None
     supports: Capabilities = Field(default_factory=Capabilities)
-    thinking_budget_default: int = Field(default=12288, ge=1)
     # `openai_chat` only; None inherits the provider's `forward_cache_control`.
     forward_cache_control: bool | None = None
 
@@ -475,33 +474,38 @@ def _load_legacy_json(path: Path) -> object:
     log.warning(
         "config_deprecated", path=str(path), remedy=f"convert it to TOML: {_MIGRATION_DOCS}"
     )
-    converted, ttl_providers = _convert_legacy(data)
-    if ttl_providers:
-        log.warning(
-            "config_field_ignored",
-            field="models_ttl_seconds",
-            providers=ttl_providers,
-            reason="discovered models refresh on a fixed interval",
-        )
+    converted, ignored = _convert_legacy(data)
+    for field, where in ignored.items():
+        if where:
+            log.warning(
+                "config_field_ignored", field=field, where=where, reason=_IGNORED_V1[field]
+            )
     return converted
 
 
-def _convert_legacy(data: object) -> tuple[object, list[str]]:
-    """The v1 JSON layout as v2 data, and the providers whose TTL is dropped.
+# v1 fields that never changed behaviour; the converter drops them.
+_IGNORED_V1 = {
+    "models_ttl_seconds": "discovered models refresh on a fixed interval",
+    "thinking_budget_default": "nothing read it",
+}
+
+
+def _convert_legacy(data: object) -> tuple[object, dict[str, list[str]]]:
+    """The v1 JSON layout as v2 data, and where each `_IGNORED_V1` field was dropped.
 
     v1 listed models per provider (`"models": ["*", {"id": ...}]`); v2 keeps
     them in one top-level table keyed `"<provider>/<model>"`.
     """
+    ignored: dict[str, list[str]] = {field: [] for field in _IGNORED_V1}
     if not isinstance(data, dict):
-        return data, []
+        return data, ignored
     converted: dict[str, Any] = dict(data)
     if "models" in converted:
         raise ConfigError("models: a top-level [models] table is TOML-only; convert the file")
     providers = converted.get("providers")
     if not isinstance(providers, dict):
-        return converted, []
+        return converted, ignored
     models: dict[str, Any] = {}
-    ttl_providers: list[str] = []
     new_providers: dict[str, Any] = {}
     for key, provider in providers.items():
         if not isinstance(provider, dict):
@@ -509,7 +513,7 @@ def _convert_legacy(data: object) -> tuple[object, list[str]]:
             continue
         provider = dict(provider)
         if provider.pop("models_ttl_seconds", None) is not None:
-            ttl_providers.append(key)
+            ignored["models_ttl_seconds"].append(key)
         entries = provider.pop("models", [])
         if not isinstance(entries, list):
             raise ConfigError(f'providers.{key}.models: must be a list of models or "*"')
@@ -523,9 +527,11 @@ def _convert_legacy(data: object) -> tuple[object, list[str]]:
             model_id = f"{key}/{entry.pop('id')}"
             if model_id in models:
                 raise ConfigError(f"providers.{key}.models[{index}]: duplicate model {model_id!r}")
+            if entry.pop("thinking_budget_default", None) is not None:
+                ignored["thinking_budget_default"].append(model_id)
             models[model_id] = entry
         new_providers[key] = provider
     converted["providers"] = new_providers
     if models:
         converted["models"] = models
-    return converted, ttl_providers
+    return converted, ignored

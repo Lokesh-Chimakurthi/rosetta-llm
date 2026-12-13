@@ -152,7 +152,6 @@ auto_mode_review = "upstream"        # anthropic only: upstream | rosetta
 [models."<key>/<model>"]             # optional; keyed by the id clients send
 upstream_name = "..."
 supports = { tools = true, vision = true, thinking = true, structured_output = true }
-thinking_budget_default = 12288
 forward_cache_control = false        # openai_chat only
 
 [aliases]
@@ -164,7 +163,7 @@ classifier_model = "<key>/<model>"   # timeout_seconds, max_output_tokens, built
 
 - Every table is `extra="forbid"`, `strict` (no type coercion; `ca_bundle` alone accepts a string path) and `hide_input_in_errors`; `load_config` raises `ConfigError` naming each failing key by dotted path.
 - Secrets resolve at load (`ProviderConfig.credential`, `.headers`, `ProxyConfig.resolved_api_keys()`); they live in private attributes, so `repr(config)` never shows them. Every named env var must be set and non-empty.
-- Legacy JSON (`.json`/`.jsonc`) is converted by `_convert_legacy` into the same `Config`, warning `config_deprecated` (and `config_field_ignored` for `models_ttl_seconds`). Removed in the next minor release.
+- Legacy JSON (`.json`/`.jsonc`) is converted by `_convert_legacy` into the same `Config`, warning `config_deprecated` (and `config_field_ignored` for `models_ttl_seconds` and `thinking_budget_default`, which nothing read). Removed in the next minor release.
 
 Model id format: `<provider_key>/<model_name>` (e.g., `anthropic/claude-opus-4-7`).
 

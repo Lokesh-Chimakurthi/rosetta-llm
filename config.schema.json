@@ -151,12 +151,6 @@
         "supports": {
           "$ref": "#/$defs/Capabilities"
         },
-        "thinking_budget_default": {
-          "default": 12288,
-          "minimum": 1,
-          "title": "Thinking Budget Default",
-          "type": "integer"
-        },
         "upstream_name": {
           "anyOf": [
             {

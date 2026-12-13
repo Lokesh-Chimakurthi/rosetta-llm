@@ -140,7 +140,6 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[providers.<key>] auto_mode_review` | `"upstream"` | `anthropic` only; see [Auto mode classifier](#auto-mode-classifier) |
 | `[models."<p>/<m>"] upstream_name` | the model name | Name sent upstream |
 | `[models."<p>/<m>"] supports` | all `true` | `tools`, `vision`, `thinking`, `structured_output`, reported on `/v1/models` |
-| `[models."<p>/<m>"] thinking_budget_default` | `12288` | Reasoning budget when the target takes a budget, not an effort |
 | `[models."<p>/<m>"] forward_cache_control` | the provider's | `openai_chat` only |
 | `[auto_mode]` | off | See [Auto mode classifier](#auto-mode-classifier) |
 
@@ -176,7 +175,8 @@ A `config.json` still loads in this release, with a `config_deprecated` warning 
 | `"models": ["*"]` on a provider | `discover = true` on the provider |
 | `"models": [{"id": "gpt-5", "upstream_name": "x"}]` on provider `openai` | `[models."openai/gpt-5"]` with `upstream_name = "x"` |
 | `"models": ["*", {"id": "gpt-5", ...}]` | `discover = true` plus `[models."openai/gpt-5"]` |
-| `"models_ttl_seconds": 300` | remove it: nothing read it (a `config_field_ignored` warning names the providers) |
+| `"models_ttl_seconds": 300` | remove it: nothing read it (a `config_field_ignored` warning lists `where` it was set) |
+| `"thinking_budget_default": 12288` in a model entry | remove it: nothing read it (a `config_field_ignored` warning lists `where` it was set) |
 | `"proxy": {"api_keys": ["sk-..."]}` | `[proxy]` with `api_keys = ["sk-..."]`, or `api_keys_env = ["ROSETTA_API_KEY"]` to keep the key out of the file |
 
 Two JSON configs that loaded before now fail, because the JSON goes through the same strict validation: a key Rosetta does not know (it used to be ignored; remove it or fix its spelling), and a provider with both `api_key` and `api_key_env` (`api_key` used to win; keep one). Errors in a JSON file name the TOML path the setting converts to, so a model listed under `providers.openai.models` is reported as `models."openai/<id>"`.

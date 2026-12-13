@@ -97,8 +97,11 @@ async def handle(
     rec.route = "passthrough" if inbound_format == provider.format else "translate"
     rec.log_started()
 
-    # upstream.py picks what each provider receives (`forward_headers`).
-    client_headers = dict(request.headers)
+    # upstream.py picks what each provider receives (`forward_headers`). Repeated
+    # field lines combine into one value, in order (RFC 9110 §5.3).
+    client_headers = {
+        name: ", ".join(request.headers.getlist(name)) for name in dict.fromkeys(request.headers)
+    }
 
     review: Review | None = None
     if inbound_format == "anthropic" and _rosetta_reviews(provider, inbound_format):

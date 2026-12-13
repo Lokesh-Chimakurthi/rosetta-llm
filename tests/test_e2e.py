@@ -728,7 +728,9 @@ _INBOUND = {
 _WATCHED = (*_INBOUND, "anthropic-version", "x-api-key")
 
 
-def _sent_headers(path: str, model: str, headers: dict[str, str]) -> dict[str, str]:
+def _sent_headers(
+    path: str, model: str, headers: dict[str, str] | list[tuple[str, str]]
+) -> dict[str, str]:
     provider = model.split("/", 1)[0]
     fake = FakeUpstream()
     upstream_path, reply = (
@@ -780,6 +782,13 @@ def test_streaming_requests_forward_the_same_headers() -> None:
         "x-api-key": "sk-anth",
     }
     assert sent["accept-encoding"] == "identity"
+
+
+def test_repeated_header_lines_are_forwarded_as_one_combined_value() -> None:
+    # RFC 9110 §5.3: field lines of one name combine, in order, joined by ", ".
+    lines = [("anthropic-beta", "beta-1"), ("anthropic-beta", "beta-2,beta-3")]
+    sent = _sent_headers("/v1/messages", "anth/claude", lines)
+    assert sent["anthropic-beta"] == "beta-1, beta-2,beta-3"
 
 
 def test_forwarded_anthropic_version_replaces_the_default() -> None:

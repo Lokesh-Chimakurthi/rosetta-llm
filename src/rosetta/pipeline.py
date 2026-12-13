@@ -9,19 +9,23 @@ Translation invariants:
   - Streaming uses per-format state machines that emit IR events; outbound
     state machine consumes IR events and emits target SSE.
   - Ping injection is added only when outbound format == anthropic.
-  - Cancellation: a client disconnect aborts the streaming generator,
-    which exits the `UpstreamClient.stream` context and closes the
-    connection.
+  - Streams open the upstream before the response starts, so an upstream
+    error status is the client's status, never an event after HTTP 200.
+  - Cancellation: a client disconnect ends the streaming generator; its
+    `finally` and the response's background task both close the stream.
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
+from contextlib import AsyncExitStack
+from datetime import UTC, datetime
 from typing import Any
 
 import orjson
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
+from starlette.background import BackgroundTask
 
 from rosetta.auto_mode.classifier import Classifier
 from rosetta.auto_mode.review import Review, requested_session, without_review_request
@@ -46,6 +50,7 @@ from rosetta.errors import (
     translate_upstream_error,
     transport_error_response,
     transport_status,
+    upstream_headers,
 )
 from rosetta.ir.errors import UntranslatableRequest
 from rosetta.ir.events import MessageDeltaEvent
@@ -54,7 +59,13 @@ from rosetta.observability import RequestLog, log_translation_failed, request_lo
 from rosetta.routes.health import record_provider_status
 from rosetta.routing import ModelNotFound, Route, resolve_model
 from rosetta.stream_codecs import anthropic as ac_stream
-from rosetta.upstream import UpstreamClient, UpstreamError, UpstreamStatusError
+from rosetta.upstream import (
+    UpstreamClient,
+    UpstreamError,
+    UpstreamResponse,
+    UpstreamStatusError,
+    UpstreamStream,
+)
 
 _STREAM_HEADERS = {
     "Cache-Control": "no-cache",
@@ -188,28 +199,27 @@ async def _passthrough(
 ) -> Response:
     body_bytes = orjson.dumps(body)
     if is_stream:
-        return StreamingResponse(
-            _passthrough_stream_with_recovery(
-                upstream,
-                provider_key,
-                upstream_path,
-                body_bytes,
-                client_headers,
-                request,
-                inbound_format,
-                status_dict,
-                review,
-            ),
-            media_type="text/event-stream",
-            headers=_STREAM_HEADERS,
+        try:
+            stack, stream = await _open_stream(
+                upstream, provider_key, upstream_path, body_bytes, client_headers
+            )
+        except UpstreamError as e:
+            return _transport_failure(inbound_format, provider_key, status_dict, e)
+        except UpstreamStatusError as e:
+            _record_status_failure(provider_key, status_dict)
+            return _relay(e.response)
+        chunks = stream.iter_bytes()
+        if review is not None:
+            chunks = review.stamp_stream(chunks)
+        relayed = _relay_stream(
+            chunks, request, stack, inbound_format, provider_key, status_dict, translated=False
         )
+        return _stream_response(relayed, stack, stream.headers)
     try:
         resp = await upstream.post(provider_key, upstream_path, body_bytes, client_headers)
-        record_provider_status(status_dict, provider_key, ok=resp.ok)
     except UpstreamError as e:
-        request_log().error = f"upstream_{e.kind}"
-        record_provider_status(status_dict, provider_key, ok=False)
-        return transport_error_response(inbound_format, e)
+        return _transport_failure(inbound_format, provider_key, status_dict, e)
+    record_provider_status(status_dict, provider_key, ok=resp.ok)
     if not resp.ok:
         request_log().error = "upstream_status"
     elif review is not None:
@@ -218,23 +228,69 @@ async def _passthrough(
         except ValueError:
             message = None
         if isinstance(message, dict):
-            return json_response(await review.stamp_message(message), resp.status)
+            return json_response(
+                await review.stamp_message(message), resp.status, _client_view(resp.headers)
+            )
+    return _relay(resp)
+
+
+def _client_view(headers: Mapping[str, str]) -> dict[str, str]:
+    return upstream_headers(headers, now=datetime.now(UTC))
+
+
+def _relay(resp: UpstreamResponse) -> Response:
+    """The upstream response byte for byte, with the upstream headers clients see."""
     return Response(
         content=resp.body,
         status_code=resp.status,
         media_type=resp.headers.get("content-type", "application/json"),
+        headers=_client_view(resp.headers),
     )
 
 
-def _stream_error_type(err: UpstreamError | UpstreamStatusError) -> str:
-    return "upstream_status" if isinstance(err, UpstreamStatusError) else f"upstream_{err.kind}"
+def _transport_failure(
+    fmt: Format, provider_key: str, status_dict: dict[str, Any], err: UpstreamError
+) -> Response:
+    request_log().error = f"upstream_{err.kind}"
+    record_provider_status(status_dict, provider_key, ok=False)
+    return transport_error_response(fmt, err)
 
 
-def _stream_error_kind(fmt: Format, err: UpstreamError | UpstreamStatusError) -> str:
-    """The client-facing error type of an in-stream upstream failure."""
-    if isinstance(err, UpstreamStatusError):
-        return error_type_for(fmt, err.response.status)
-    return error_type_for(fmt, transport_status(err))
+def _record_status_failure(provider_key: str, status_dict: dict[str, Any]) -> None:
+    request_log().error = "upstream_status"
+    record_provider_status(status_dict, provider_key, ok=False)
+
+
+async def _open_stream(
+    upstream: UpstreamClient,
+    provider_key: str,
+    path: str,
+    body: bytes,
+    client_headers: dict[str, str],
+) -> tuple[AsyncExitStack, UpstreamStream]:
+    """Open the upstream stream before the client response starts.
+
+    Raises `UpstreamError` / `UpstreamStatusError` as `UpstreamClient.stream`
+    does, with nothing left open. Closing the returned stack closes the stream.
+    """
+    stack = AsyncExitStack()
+    stream = await stack.enter_async_context(
+        upstream.stream(provider_key, path, body, client_headers)
+    )
+    return stack, stream
+
+
+def _stream_response(
+    body: AsyncIterator[bytes], stack: AsyncExitStack, upstream: Mapping[str, str]
+) -> StreamingResponse:
+    # Two idempotent owners of teardown: the body's `finally` and, for a body
+    # Starlette never iterates or abandons on disconnect, this background task.
+    return StreamingResponse(
+        body,
+        media_type="text/event-stream",
+        headers={**_STREAM_HEADERS, **_client_view(upstream)},
+        background=BackgroundTask(stack.aclose),
+    )
 
 
 def _record_usage(rec: RequestLog, usage: Usage, stop: StopInfo | None) -> None:
@@ -257,42 +313,38 @@ async def _usage_tap(events: AsyncIterator[Any], rec: RequestLog) -> AsyncIterat
         yield event
 
 
-def _stream_error_message(err: UpstreamError | UpstreamStatusError) -> str:
-    if isinstance(err, UpstreamStatusError):
-        body = err.response.body.decode(errors="replace")[:512]
-        return f"Upstream returned {err.response.status}: {body}"
-    return str(err)
-
-
-async def _passthrough_stream_with_recovery(
-    upstream: UpstreamClient,
-    provider_key: str,
-    upstream_path: str,
-    body: bytes,
-    client_headers: dict[str, str],
+async def _relay_stream(
+    chunks: AsyncIterator[bytes],
     request: Request,
+    stack: AsyncExitStack,
     inbound_format: Format,
+    provider_key: str,
     status_dict: dict[str, Any],
-    review: Review | None,
+    *,
+    translated: bool,
 ) -> AsyncIterator[bytes]:
+    """Yield `chunks` until done or the client leaves; failures become an error event."""
     rec = request_log()
     try:
-        async with upstream.stream(provider_key, upstream_path, body, client_headers) as stream:
-            chunks = stream.iter_bytes()
-            if review is not None:
-                chunks = review.stamp_stream(chunks)
-            async for chunk in chunks:
-                if await request.is_disconnected():
-                    rec.client_disconnected = True
-                    break
-                yield chunk
+        async for chunk in chunks:
+            if await request.is_disconnected():
+                rec.client_disconnected = True
+                break
+            yield chunk
         record_provider_status(status_dict, provider_key, ok=True)
-    except (UpstreamError, UpstreamStatusError) as e:
-        rec.error = _stream_error_type(e)
+    except UpstreamError as e:
+        rec.error = f"upstream_{e.kind}"
         record_provider_status(status_dict, provider_key, ok=False)
-        yield format_stream_error(
-            inbound_format, _stream_error_kind(inbound_format, e), _stream_error_message(e)
-        )
+        kind = error_type_for(inbound_format, transport_status(e))
+        yield format_stream_error(inbound_format, kind, str(e))
+    except Exception as e:
+        if not translated:
+            raise
+        log_translation_failed("stream", e)
+        kind = error_type_for(inbound_format, 502)
+        yield format_stream_error(inbound_format, kind, RESPONSE_UNTRANSLATABLE)
+    finally:
+        await stack.aclose()
 
 
 async def _translate(
@@ -327,36 +379,42 @@ async def _translate(
         request_log().dropped_fields = sorted(dropped)
 
     if is_stream:
-        return StreamingResponse(
-            _translate_stream(
-                inbound_format,
+        try:
+            stack, stream = await _open_stream(
+                upstream, provider_key, upstream_path, orjson.dumps(upstream_body), client_headers
+            )
+        except UpstreamError as e:
+            return _transport_failure(inbound_format, provider_key, status_dict, e)
+        except UpstreamStatusError as e:
+            _record_status_failure(provider_key, status_dict)
+            return translate_upstream_error(
+                e.response,
                 provider_format,
-                upstream_body,
-                provider_key,
-                upstream_path,
-                request,
-                upstream,
-                client_headers,
-                status_dict,
-                review,
-            ),
-            media_type="text/event-stream",
-            headers=_STREAM_HEADERS,
+                inbound_format,
+                headers=_client_view(e.response.headers),
+            )
+        ir_events = _usage_tap(STREAM_PARSE[provider_format](stream.iter_bytes()), request_log())
+        if inbound_format == "anthropic":
+            ir_events = ac_stream.wrap_with_ping(ir_events)
+        out_bytes = STREAM_RENDER[inbound_format](ir_events)
+        if review is not None:
+            out_bytes = review.stamp_stream(out_bytes)
+        relayed = _relay_stream(
+            out_bytes, request, stack, inbound_format, provider_key, status_dict, translated=True
         )
+        return _stream_response(relayed, stack, stream.headers)
 
     try:
         resp = await upstream.post(
             provider_key, upstream_path, orjson.dumps(upstream_body), client_headers
         )
     except UpstreamError as e:
-        request_log().error = f"upstream_{e.kind}"
-        record_provider_status(status_dict, provider_key, ok=False)
-        return transport_error_response(inbound_format, e)
+        return _transport_failure(inbound_format, provider_key, status_dict, e)
 
+    view = _client_view(resp.headers)
     if not resp.ok:
-        request_log().error = "upstream_status"
-        record_provider_status(status_dict, provider_key, ok=False)
-        return translate_upstream_error(resp, provider_format, inbound_format)
+        _record_status_failure(provider_key, status_dict)
+        return translate_upstream_error(resp, provider_format, inbound_format, headers=view)
 
     record_provider_status(status_dict, provider_key, ok=True)
     try:
@@ -365,51 +423,8 @@ async def _translate(
         out = RENDER_RESPONSE[inbound_format](ir_resp)
     except Exception as e:  # noqa: BLE001 - any codec failure on upstream output becomes a 502; logged
         log_translation_failed("response", e)
-        return error_response(inbound_format, 502, RESPONSE_UNTRANSLATABLE)
+        return error_response(inbound_format, 502, RESPONSE_UNTRANSLATABLE, headers=view)
     _record_usage(request_log(), ir_resp.usage, ir_resp.stop)
     if review is not None:
         out = await review.stamp_message(out)
-    return json_response(out)
-
-
-async def _translate_stream(
-    inbound_format: Format,
-    provider_format: Format,
-    payload: dict[str, Any],
-    provider_key: str,
-    upstream_path: str,
-    request: Request,
-    upstream: UpstreamClient,
-    client_headers: dict[str, str],
-    status_dict: dict[str, Any],
-    review: Review | None,
-) -> AsyncIterator[bytes]:
-    rec = request_log()
-    try:
-        async with upstream.stream(
-            provider_key, upstream_path, orjson.dumps(payload), client_headers
-        ) as stream:
-            ir_events = _usage_tap(STREAM_PARSE[provider_format](stream.iter_bytes()), rec)
-            if inbound_format == "anthropic":
-                ir_events = ac_stream.wrap_with_ping(ir_events)
-            out_bytes = STREAM_RENDER[inbound_format](ir_events)
-            if review is not None:
-                out_bytes = review.stamp_stream(out_bytes)
-
-            async for chunk in out_bytes:
-                if await request.is_disconnected():
-                    rec.client_disconnected = True
-                    break
-                yield chunk
-        record_provider_status(status_dict, provider_key, ok=True)
-    except (UpstreamError, UpstreamStatusError) as e:
-        rec.error = _stream_error_type(e)
-        record_provider_status(status_dict, provider_key, ok=False)
-        yield format_stream_error(
-            inbound_format, _stream_error_kind(inbound_format, e), _stream_error_message(e)
-        )
-    except Exception as e:  # noqa: BLE001 - becomes an in-stream error event; logged
-        log_translation_failed("stream", e)
-        yield format_stream_error(
-            inbound_format, error_type_for(inbound_format, 502), RESPONSE_UNTRANSLATABLE
-        )
+    return json_response(out, headers=view)

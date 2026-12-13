@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, MutableMapping
 from typing import Any
 
 import httpx2
+import orjson
 import pytest
 from structlog.testing import capture_logs
 
 from rosetta import __version__
+from rosetta.app import create_app
 from rosetta.config import Config
 from rosetta.upstream import UpstreamClient, UpstreamError, UpstreamStatusError
 from tests.support.upstream import FakeUpstream, build_client
@@ -91,10 +93,16 @@ def test_transport_failure_reaches_client_as_502_without_host(fake: FakeUpstream
     assert "secret-host" not in r.text
 
 
-def test_translated_stream_upstream_error_status_becomes_error_event(
+def test_translated_stream_upstream_error_status_is_the_client_status(
     fake: FakeUpstream,
 ) -> None:
-    fake.add_sse("abc", "/chat/completions", b'{"error":{"message":"slow down"}}', status=429)
+    fake.add_sse(
+        "abc",
+        "/chat/completions",
+        b'{"error":{"message":"slow down"}}',
+        status=429,
+        headers={"retry-after": "7", "x-should-retry": "true"},
+    )
     with (
         build_client(_CONFIG, fake) as c,
         c.stream(
@@ -108,11 +116,17 @@ def test_translated_stream_upstream_error_status_becomes_error_event(
             },
         ) as r,
     ):
-        body = b"".join(r.iter_bytes())
-    assert r.status_code == 200
-    assert b"event: error" in body
-    assert b"Upstream returned 429" in body
-    assert b"slow down" in body
+        r.read()
+    assert r.status_code == 429
+    assert r.headers["content-type"] == "application/json"
+    assert r.headers["retry-after"] == "7"
+    assert r.headers["x-should-retry"] == "true"
+    assert r.json() == {
+        "type": "error",
+        "error": {"type": "rate_limit_error", "message": "slow down"},
+        "request_id": r.headers["x-request-id"],
+    }
+    assert fake.streams_closed == fake.streams_opened == 1
 
 
 @pytest.mark.parametrize(
@@ -332,3 +346,58 @@ async def test_hop_by_hop_fields_are_never_forwarded_even_with_a_wildcard(
     }
     # httpx2 sets its own Connection; the client's never passes through.
     assert sent.get("connection") != "keep-alive, X-Hop"
+
+
+# Responses, not Messages, for the translated case: the Anthropic ping wrapper
+# reads the upstream ahead, which would close it however the relay ends.
+@pytest.mark.parametrize(
+    ("path", "request_body"),
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/responses", {"input": "hi"}),
+    ],
+    ids=["passthrough", "translated"],
+)
+async def test_client_disconnect_mid_stream_closes_the_upstream_stream(
+    path: str, request_body: dict[str, Any]
+) -> None:
+    """Passthrough and translated: a client gone mid-stream never leaves the upstream open."""
+    cfg = Config.model_validate(_CONFIG)
+    fake = FakeUpstream()
+    fake.bind(cfg)
+    fake.add_sse("abc", "/chat/completions", "text", chunk_size=16)
+    upstream = UpstreamClient(cfg, transport=fake)
+    await upstream.start()
+    app = create_app(cfg, upstream=upstream)
+    body = orjson.dumps({**request_body, "model": "abc/m1", "stream": True})
+    pending = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive() -> dict[str, Any]:
+        # After the body, the client is gone.
+        return pending.pop(0) if pending else {"type": "http.disconnect"}
+
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 7860),
+    }
+    try:
+        await app(scope, receive, send)
+    finally:
+        await upstream.close()
+    assert sent[0]["status"] == 200
+    assert fake.streams_opened == fake.streams_closed == 1

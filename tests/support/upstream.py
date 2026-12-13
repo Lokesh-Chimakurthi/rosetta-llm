@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, override
+from typing import Any, ClassVar, override
 
 import httpx2
 import orjson
@@ -91,7 +91,12 @@ class FakeUpstream(httpx2.AsyncBaseTransport):
         streams_closed: SSE responses the client closed (each counted once).
     """
 
+    # Every instance of the running test; `tests/conftest.py` checks each one
+    # closed every stream it opened.
+    created: ClassVar[list[FakeUpstream]] = []
+
     def __init__(self) -> None:
+        FakeUpstream.created.append(self)
         self.requests: list[RecordedRequest] = []
         self.streams_opened = 0
         self.streams_closed = 0

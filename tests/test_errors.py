@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx2
@@ -9,7 +10,7 @@ import orjson
 import pytest
 
 from rosetta.config import Format
-from rosetta.errors import error_type_for
+from rosetta.errors import error_type_for, upstream_headers
 from tests.support.upstream import FakeUpstream, build_client
 
 _CONFIG: dict[str, Any] = {
@@ -273,3 +274,109 @@ def test_untranslatable_upstream_response_is_a_502_naming_only_the_direction() -
 )
 def test_error_type_for_status(fmt: Format, status: int, expected: str) -> None:
     assert error_type_for(fmt, status) == expected
+
+
+_NOW = datetime(2026, 12, 13, 12, 0, 0, 700_000, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("upstream", "expected"),
+    [
+        (
+            {
+                "request-id": "req_1",
+                "x-should-retry": "false",
+                "anthropic-ratelimit-unified-status": "allowed",
+                "anthropic-priority-input-tokens-limit": "100",
+                "x-ratelimit-remaining-requests": "41",
+                "content-type": "application/json",
+                "content-length": "12",
+                "set-cookie": "s=1",
+                "server": "envoy",
+            },
+            {
+                "request-id": "req_1",
+                "x-should-retry": "false",
+                "anthropic-ratelimit-unified-status": "allowed",
+                "anthropic-priority-input-tokens-limit": "100",
+                "x-ratelimit-remaining-requests": "41",
+            },
+        ),
+        ({"x-request-id": "up-9"}, {"x-upstream-request-id": "up-9"}),
+        ({"retry-after": "7"}, {"retry-after": "7"}),
+        # 29.3 s away: ceil, not round or floor.
+        ({"retry-after": "Sun, 13 Dec 2026 12:00:30 GMT"}, {"retry-after": "30"}),
+        ({"retry-after": "Sun, 13 Dec 2026 11:59:00 GMT"}, {"retry-after": "0"}),
+        ({"retry-after-ms": "1200"}, {"retry-after": "2"}),
+        ({"retry-after": "3", "retry-after-ms": "9000"}, {"retry-after": "3"}),
+        ({"retry-after": "soon"}, {}),
+    ],
+    ids=[
+        "allowlist",
+        "upstream-request-id",
+        "seconds",
+        "date",
+        "past-date",
+        "ms",
+        "ms-ignored",
+        "unreadable",
+    ],
+)
+def test_upstream_headers_a_client_receives(
+    upstream: dict[str, str], expected: dict[str, str]
+) -> None:
+    assert upstream_headers(upstream, now=_NOW) == expected
+
+
+_LIMIT_HEADERS = {
+    "x-ratelimit-remaining-requests": "41",
+    "anthropic-ratelimit-unified-status": "allowed",
+    "x-request-id": "up-123",
+}
+_RETRY_HEADERS = {"retry-after": "7", "x-should-retry": "true"}
+_RATE_LIMITED = _openai_error("slow down", "rate_limit_exceeded")
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+@pytest.mark.parametrize(
+    "inbound", ["openai_chat", "anthropic"], ids=["passthrough", "translated"]
+)
+@pytest.mark.parametrize("ok", [True, False], ids=["success", "error"])
+def test_upstream_headers_reach_every_client_response(
+    stream: bool, inbound: Format, ok: bool
+) -> None:
+    fake = FakeUpstream()
+    headers = _LIMIT_HEADERS if ok else {**_LIMIT_HEADERS, **_RETRY_HEADERS}
+    status = 200 if ok else 429
+    if stream:
+        body: Any = "text" if ok else orjson.dumps(_RATE_LIMITED)
+        fake.add_sse("chat", "/chat/completions", body, status=status, headers=headers)
+    else:
+        body = _CHAT_OK if ok else _RATE_LIMITED
+        fake.add_json("chat", "POST", "/chat/completions", status, body, headers)
+    path, request_body = _INBOUND[inbound]
+    with build_client(_CONFIG, fake) as c:
+        r = c.post(path, json={**request_body, "model": "chat/m", "stream": stream})
+    assert r.status_code == status
+    expected = {
+        "x-ratelimit-remaining-requests": "41",
+        "anthropic-ratelimit-unified-status": "allowed",
+        "x-upstream-request-id": "up-123",
+    }
+    if not ok:
+        expected |= _RETRY_HEADERS
+    assert {k: r.headers.get(k) for k in expected} == expected
+    assert r.headers["x-request-id"] != "up-123"
+    if not ok and inbound == "openai_chat":
+        assert r.content == orjson.dumps(_RATE_LIMITED)
+
+
+_CHAT_OK: dict[str, Any] = {
+    "id": "chatcmpl-up",
+    "object": "chat.completion",
+    "model": "m",
+    "choices": [
+        {"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}
+    ],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}

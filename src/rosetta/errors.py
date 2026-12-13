@@ -6,8 +6,11 @@ and every error body in `src/` is built here.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import orjson
@@ -186,7 +189,11 @@ def format_stream_error(fmt: Format, error_type: str, message: str) -> bytes:
 
 
 def translate_upstream_error(
-    resp: UpstreamResponse, provider_format: Format, inbound_format: Format
+    resp: UpstreamResponse,
+    provider_format: Format,
+    inbound_format: Format,
+    *,
+    headers: Mapping[str, str] | None = None,
 ) -> Response:
     """Re-envelope an upstream error status for a client speaking another format.
 
@@ -209,7 +216,7 @@ def translate_upstream_error(
         param=param,
         request_id=resp.headers.get("request-id"),
     )
-    return json_response(body, status)
+    return json_response(body, status, headers)
 
 
 def _error_fields(body: bytes, provider_format: Format) -> tuple[str, str | None, str | None]:
@@ -291,3 +298,56 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> Response:
     return error_response(
         _request_format(request), 500, "internal error in Rosetta; the server log has the details"
     )
+
+
+# https://code.claude.com/docs/en/llm-gateway-protocol#response-headers
+_COPIED_HEADERS = frozenset({"request-id", "x-should-retry"})
+_COPIED_PREFIXES = ("anthropic-ratelimit-", "anthropic-priority-", "x-ratelimit-")
+
+
+def upstream_headers(headers: Mapping[str, str], *, now: datetime) -> dict[str, str]:
+    """The upstream response headers a client receives.
+
+    Rate-limit and retry headers are copied; the upstream `x-request-id` is
+    renamed `x-upstream-request-id` because Rosetta sends its own.
+    `retry-after` becomes integer seconds (Claude Code reads only that form):
+    an HTTP-date counts from `now`, and `retry-after-ms` stands in when
+    `retry-after` is absent.
+
+    Args:
+        headers: Upstream headers with lower-case names.
+    """
+    out = {
+        name: value
+        for name, value in headers.items()
+        if name in _COPIED_HEADERS or name.startswith(_COPIED_PREFIXES)
+    }
+    if upstream_id := headers.get("x-request-id"):
+        out["x-upstream-request-id"] = upstream_id
+    retry_after = _retry_after_seconds(headers, now)
+    if retry_after is not None:
+        out["retry-after"] = str(retry_after)
+    return out
+
+
+def _retry_after_seconds(headers: Mapping[str, str], now: datetime) -> int | None:
+    """RFC 9110 §10.2.3: delay-seconds or an HTTP-date; None when unreadable."""
+    value = headers.get("retry-after", "").strip()
+    if value.isdigit():
+        return int(value)
+    if value:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when.tzinfo is None:
+            return None
+        return max(0, math.ceil((when - now).total_seconds()))
+    millis = headers.get("retry-after-ms", "").strip()
+    try:
+        ms = float(millis)
+    except ValueError:
+        return None
+    if not math.isfinite(ms) or ms < 0:
+        return None
+    return math.ceil(ms / 1000)

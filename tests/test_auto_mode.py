@@ -728,8 +728,8 @@ def test_classifier_calls_carry_the_providers_request_params(fake: FakeUpstream)
         **_PROVIDERS,
         "cls": {
             **_PROVIDERS["cls"],
+            "request_defaults": {"seed": 7},
             "request_overrides": {"user": "rosetta-classifier"},
-            "drop_params": ["tool_choice"],
         },
     }
     with _client(fake, {**_CONFIG, "providers": providers}) as c:
@@ -737,6 +737,28 @@ def test_classifier_calls_carry_the_providers_request_params(fake: FakeUpstream)
 
     assert r.status_code == 200
     [sent] = [req.json() for req in fake.requests if req.provider_key == "cls"]
-    assert sent["user"] == "rosetta-classifier"
-    assert "tool_choice" not in sent
-    assert sent["tools"][0]["function"]["name"] == "submit_verdicts"
+    assert (sent["seed"], sent["user"]) == (7, "rosetta-classifier")
+    assert sent["tool_choice"]["function"]["name"] == "submit_verdicts"
+
+
+@pytest.mark.parametrize(
+    ("provider_params", "models"),
+    [
+        ({"drop_params": ["tool_choice"]}, {}),
+        ({"request_overrides": {"max_tokens": 64}}, {}),
+        ({}, {"cls/judge": {"request_overrides": {"tools": []}}}),
+    ],
+    ids=["provider_drop", "provider_override", "model_override"],
+)
+def test_params_that_rewrite_the_verdict_call_stop_startup(
+    provider_params: dict[str, Any], models: dict[str, Any]
+) -> None:
+    providers = {**_PROVIDERS, "cls": {**_PROVIDERS["cls"], **provider_params}}
+    config = Config.model_validate({**_CONFIG, "providers": providers, "models": models})
+    with pytest.raises(AutoModeSetupError, match="forced verdict tool call"):
+        create_app(config)
+
+
+def test_owned_fields_on_another_model_of_the_classifier_provider_are_allowed() -> None:
+    models = {"cls/other": {"drop_params": ["tool_choice"]}}
+    create_app(Config.model_validate({**_CONFIG, "models": models}))

@@ -162,7 +162,7 @@ request_overrides = { temperature = 0.6 } # replaces the client's value
 ```
 
 - Precedence (top level only, right side wins): provider `request_defaults`, model `request_defaults`, the request, provider `request_overrides`, model `request_overrides`. Then every `drop_params` key of either is removed and recorded as `dropped_params`.
-- Applied to inference requests (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`; passthrough and translated, streaming or not) and to the auto mode classifier's calls, not to `count_tokens` or model discovery. A `drop_params` entry such as `tool_choice` therefore reaches the classifier too, which needs a forced tool call to answer.
+- Applied to inference requests (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`; passthrough and translated, streaming or not) and to the auto mode classifier's calls, not to `count_tokens` or model discovery. The classifier needs `tools`, `tool_choice` and its output-token limit for its forced verdict call, so startup fails when `request_overrides` or `drop_params` of its provider or `[models]` entry change one of them.
 - On a translated request, "the request" is the translated body. A field the target format requires but the client did not send comes from `request_defaults`, else from Rosetta: an `anthropic` provider receives the client's `max_tokens`, else a `request_defaults` value, else 4096.
 - `model` and `stream` cannot be set; `model`, `stream`, `messages` and `input` cannot be dropped.
 

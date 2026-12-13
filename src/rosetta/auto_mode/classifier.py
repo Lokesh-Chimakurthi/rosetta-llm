@@ -30,7 +30,7 @@ from rosetta.codecs.registry import (
     RENDER_REQUEST,
     UPSTREAM_PATH,
 )
-from rosetta.config import AutoModeConfig, Config
+from rosetta.config import AutoModeConfig, Config, Format, ModelConfig, ProviderConfig
 from rosetta.ir.request import (
     CanonicalRequest,
     Message,
@@ -141,6 +141,15 @@ class _Reply(BaseModel):
     verdicts: list[Any]
 
 
+# The fields that make the forced, strict verdict call; a request parameter
+# that replaced or dropped one would turn every verdict into `unavailable`.
+_OWNED_FIELDS: dict[Format, frozenset[str]] = {
+    "anthropic": frozenset({"tools", "tool_choice", "max_tokens"}),
+    "openai_chat": frozenset({"tools", "tool_choice", "max_tokens", "max_completion_tokens"}),
+    "openai_responses": frozenset({"tools", "tool_choice", "max_output_tokens"}),
+}
+
+
 def prepare(config: Config, auto_mode: AutoModeConfig) -> tuple[Instructions, Route]:
     """Load the instructions and resolve the classifier model; runs at startup.
 
@@ -151,7 +160,26 @@ def prepare(config: Config, auto_mode: AutoModeConfig) -> tuple[Instructions, Ro
         route = resolve_model(auto_mode.classifier_model, config)
     except ValueError as exc:
         raise AutoModeSetupError(f"auto_mode.classifier_model: {exc}") from exc
+    _check_owned_fields(route)
     return load_instructions(auto_mode), route
+
+
+def _check_owned_fields(route: Route) -> None:
+    owned = _OWNED_FIELDS[route.provider.format]
+    tables: list[tuple[str, ProviderConfig | ModelConfig]] = [
+        (f"providers.{route.provider_key}", route.provider)
+    ]
+    if route.model is not None:
+        tables.append((f'models."{route.canonical_id}"', route.model))
+    for where, params in tables:
+        touched = sorted(owned & (params.request_overrides.keys() | set(params.drop_params)))
+        if touched:
+            raise AutoModeSetupError(
+                f"{where}: request_overrides or drop_params change {touched}, which "
+                f"auto_mode.classifier_model '{route.requested_id}' needs for its forced "
+                "verdict tool call; set them on other [models] entries, or classify with "
+                "another model"
+            )
 
 
 def describe(instructions: Instructions, route: Route) -> dict[str, Any]:

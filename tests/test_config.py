@@ -9,7 +9,10 @@ from typing import Any
 import pytest
 from structlog.testing import capture_logs
 
+from rosetta.auto_mode.classifier import prepare
 from rosetta.config import (
+    SCHEMA_FILE,
+    SCHEMA_URL,
     Config,
     ConfigError,
     json_schema,
@@ -67,7 +70,6 @@ supports = { vision = false }
 forward_cache_control = true
 
 [models."anth/claude"]
-thinking_budget_default = 2048
 
 [auto_mode]
 classifier_model = "gw/light"
@@ -124,16 +126,18 @@ def test_legacy_json_loads_to_the_same_config_as_its_toml_equivalent(tmp_path: P
     assert from_toml.providers["anth"].discover is False
     assert from_toml.models["gw/light"].upstream_name == "vendor/light"
     assert from_toml.models["gw/light"].supports.vision is False
-    assert from_toml.models["anth/claude"].thinking_budget_default == 2048
     assert from_toml.providers["gw"].headers == {"X-Token": "tok"}
-    assert from_toml.proxy.resolved_api_keys() == {"sk-proxy", "sk-env-proxy"}
+    assert from_toml.proxy.resolved_api_keys == {"sk-proxy", "sk-env-proxy"}
     assert [(e["log_level"], e["event"]) for e in logs] == [
         ("warning", "config_deprecated"),
         ("warning", "config_field_ignored"),
+        ("warning", "config_field_ignored"),
     ]
     assert logs[0]["remedy"].endswith("#migrating-from-json")
-    assert logs[1]["providers"] == ["gw"]
-    assert logs[1]["field"] == "models_ttl_seconds"
+    assert [(e["field"], e["where"]) for e in logs[1:]] == [
+        ("models_ttl_seconds", ["gw"]),
+        ("thinking_budget_default", ["anth/claude"]),
+    ]
 
 
 def test_toml_loads_without_warnings(tmp_path: Path) -> None:
@@ -165,6 +169,13 @@ def test_toml_loads_without_warnings(tmp_path: Path) -> None:
         (
             {"providers": {"chat": {**_CHAT, "api_key": ""}}},
             "providers.chat.api_key: Value should have at least 1 item after validation, not 0",
+        ),
+        (
+            {"providers": {"chat": {**_CHAT, "base_url": "api.openai.com/v1"}}},
+            (
+                "providers.chat.base_url: must be an http:// or https:// URL with a host, "
+                "e.g. https://api.openai.com/v1"
+            ),
         ),
         ({"log-level": "info"}, "log-level: Extra inputs are not permitted"),
     ],
@@ -207,6 +218,25 @@ def test_invalid_key_or_value_is_rejected_by_its_dotted_path(
                 "models": {"r/m": {"forward_cache_control": False}},
             },
             "models.'r/m': forward_cache_control applies only to 'openai_chat' providers",
+        ),
+        (
+            {"providers": {"p": {**_CHAT, "forward_headers": ["x-team-*", "Cookie"]}}},
+            "providers.p: forward_headers: ['Cookie'] are never forwarded",
+        ),
+        (
+            {
+                "providers": {
+                    "p": {**_CHAT, "request_overrides": {"seed": 1}, "drop_params": ["seed"]}
+                }
+            },
+            "providers.p: drop_params removes 'seed', which request_overrides sets",
+        ),
+        (
+            {
+                "providers": {"p": _CHAT},
+                "models": {"p/m": {"request_defaults": {"user": "u"}, "drop_params": ["user"]}},
+            },
+            "models.\"p/m\": drop_params removes 'user', which request_defaults sets",
         ),
         (
             {"providers": {"a": {**_CHAT, "format": "anthropic", "forward_cache_control": True}}},
@@ -256,7 +286,12 @@ def test_secrets_never_appear_in_repr_or_errors(
 ) -> None:
     monkeypatch.setenv("HDR", "secret-from-env")
     monkeypatch.setenv("PROXY_KEY", "secret-proxy-env")
-    provider = {**_CHAT, "api_key": "secret-literal", "extra_headers_env": {"X-T": "HDR"}}
+    provider = {
+        **_CHAT,
+        "api_key": "secret-literal",
+        "extra_headers": {"X-Goog-Api-Key": "secret-header"},
+        "extra_headers_env": {"X-T": "HDR"},
+    }
     proxy = {"api_keys": ["secret-proxy"], "api_keys_env": ["PROXY_KEY"]}
     config = _load(tmp_path, {"proxy": proxy, "providers": {"p": provider}})
     # A failing value must not be echoed; the chained ValidationError reaches
@@ -265,7 +300,8 @@ def test_secrets_never_appear_in_repr_or_errors(
         _load(tmp_path, {"providers": {"p": {**provider, "api_key": ["secret-literal"]}}})
     message = f"{info.value}\n{info.value.__cause__}"
 
-    for secret in ("secret-literal", "secret-from-env", "secret-proxy", "secret-proxy-env"):
+    secrets = ("secret-literal", "secret-header", "secret-from-env", "secret-proxy")
+    for secret in (*secrets, "secret-proxy-env"):
         assert secret not in repr(config)
         assert secret not in message
     assert config.providers["p"].credential == "secret-literal"
@@ -323,11 +359,11 @@ def test_config_path_precedence(
 
 
 def test_committed_schema_matches_the_config_model() -> None:
-    committed = (_ROOT / "config.schema.json").read_text()
+    committed = (_ROOT / SCHEMA_FILE).read_text()
     assert committed == json_schema(), (
-        "config.schema.json is stale; regenerate with: uv run python -c "
+        f"{SCHEMA_FILE} is stale; regenerate with: uv run python -c "
         "\"from rosetta.config import json_schema; print(json_schema(), end='')\" "
-        "> config.schema.json"
+        f"> {SCHEMA_FILE}"
     )
 
 
@@ -336,10 +372,7 @@ def test_example_config_loads(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(name, "sk-test")
     monkeypatch.setenv("GATEWAY_TOKEN", "tok")
     example = _ROOT / "config.example.toml"
-    assert example.read_text().startswith(
-        "#:schema https://raw.githubusercontent.com/Lokesh-Chimakurthi/rosetta-llm/main/"
-        "config.schema.json\n"
-    )
+    assert example.read_text().startswith(f"#:schema {SCHEMA_URL}\n")
     config = load_config(example)
     assert set(config.providers) == {"openai", "anthropic", "gateway", "local"}
     assert config.providers["local"].credential is None
@@ -410,3 +443,18 @@ def test_relative_ca_bundle_is_relative_to_the_config_file(
         load_config(_write(config_dir, "config.toml", toml.dumps(data)))
     # Found next to the config (not in the working directory), then rejected as non-PEM.
     assert f"{config_dir / 'bundle.pem'} is not a readable PEM bundle" in str(info.value)
+
+
+def test_relative_instructions_file_is_relative_to_the_config_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "conf"
+    config_dir.mkdir()
+    (config_dir / "rules.md").write_text("Never deploy on Fridays.")
+    monkeypatch.chdir(tmp_path)
+    auto_mode = {"classifier_model": "p/judge", "builtin_rules": "none"}
+    data = {"providers": {"p": _CHAT}, "auto_mode": {**auto_mode, "instructions_file": "rules.md"}}
+    config = load_config(_write(config_dir, "config.toml", toml.dumps(data)))
+    assert config.auto_mode is not None
+    instructions, _ = prepare(config, config.auto_mode)
+    assert instructions.system_prompt.endswith("Never deploy on Fridays.")

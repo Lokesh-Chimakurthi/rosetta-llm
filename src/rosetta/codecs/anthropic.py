@@ -33,6 +33,10 @@ from rosetta.ir.request import (
 from rosetta.ir.response import CanonicalResponse, StopInfo, Usage
 from rosetta.stop_reasons import ANTHROPIC_STOP as _STOP_REASON_MAP
 
+# Anthropic requires max_tokens. `Route.request_body` adds this below the
+# configured defaults, so a `request_defaults` value replaces it.
+RENDER_FALLBACKS: Mapping[str, Any] = {"max_tokens": 4096}
+
 _REQUEST_TOP_LEVEL_KEYS = frozenset(
     {
         "model",
@@ -347,11 +351,9 @@ def _enforce_tool_result_ordering(parts: list[dict[str, Any]]) -> list[dict[str,
 
 
 def render_request(ir: CanonicalRequest) -> dict[str, Any]:
-    body: dict[str, Any] = {
-        "model": ir.model,
-        "messages": [],
-        "max_tokens": ir.max_output_tokens or 4096,
-    }
+    body: dict[str, Any] = {"model": ir.model, "messages": []}
+    if ir.max_output_tokens:
+        body["max_tokens"] = ir.max_output_tokens
 
     if ir.system is not None:
         if isinstance(ir.system, list):

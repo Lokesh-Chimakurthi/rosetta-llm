@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from anthropic.types import ModelInfo
 from fastapi.testclient import TestClient
 
 from tests.support.contracts import parse_sse, validate_anthropic_stream
@@ -610,6 +611,58 @@ def test_model_entries_beside_wildcard_keep_discovery() -> None:
     assert ids == ["gw/claude-haiku", "gw/gemini"]
 
 
+def test_model_token_limits_are_sent_only_when_the_upstream_states_them() -> None:
+    fake = FakeUpstream()
+    discovered = {"data": [{"id": "sized", "max_input_tokens": 1000}, {"id": "unsized"}]}
+    fake.add_json("gw", "GET", "/models", 200, discovered)
+    config = _gateway_config()
+    config["providers"]["local"] = {"format": "openai_chat", "base_url": "http://local.test/v1"}
+    config["models"]["local/static"] = {}
+    headers = {"anthropic-version": "2023-06-01"}
+    with build_client(config, fake) as client:
+        anthropic = client.get("/v1/models", headers=headers).json()["data"]
+        openai = client.get("/v1/models").json()["data"]
+    limits = ("max_input_tokens", "max_tokens", "context_length")
+
+    def stated(models: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+        return {m["id"]: {k: m[k] for k in limits if k in m} for m in models}
+
+    assert stated(anthropic) == {
+        "gw/sized": {"max_input_tokens": 1000},
+        "gw/unsized": {},
+        "local/static": {},
+    }
+    assert stated(openai) == {
+        "gw/sized": {"context_length": 1000},
+        "gw/unsized": {},
+        "local/static": {},
+    }
+
+
+def test_anthropic_model_page_carries_lifecycle_and_passes_the_sdk_schema() -> None:
+    fake = FakeUpstream()
+    old = {
+        "id": "old",
+        "lifecycle": "deprecated",
+        "deprecated_at": "2026-06-01T00:00:00Z",
+        "retires_at": "2027-06-01T00:00:00Z",
+    }
+    fake.add_json("gw", "GET", "/models", 200, {"data": [old, {"id": "new"}]})
+    config = _gateway_config()
+    config["providers"]["local"] = {"format": "openai_chat", "base_url": "http://local.test/v1"}
+    config["models"]["local/static"] = {}
+    with build_client(config, fake) as client:
+        page = client.get("/v1/models", headers={"anthropic-version": "2023-06-01"}).json()
+    for model in page["data"]:
+        ModelInfo.model_validate(model)
+    dates = ("deprecated_at", "retires_at")
+    assert {m["id"]: (m["lifecycle"], *(m.get(d) for d in dates)) for m in page["data"]} == {
+        "gw/old": ("deprecated", "2026-06-01T00:00:00Z", "2027-06-01T00:00:00Z"),
+        "gw/new": ("active", None, None),
+        "local/static": ("active", None, None),
+    }
+
+
 def test_anthropic_json_translation_reports_uncached_input_tokens(
     client: TestClient, fake: FakeUpstream
 ) -> None:
@@ -672,7 +725,7 @@ _HEADER_CONFIG: dict[str, Any] = {
             "format": "openai_chat",
             "base_url": "https://custom.test/v1",
             "api_key": "sk-custom",
-            "forward_headers": ["X-Custom", "x-team-*", "authorization", "cookie"],
+            "forward_headers": ["X-Custom", "x-team-*"],
             "extra_headers": {"X-Team-Id": "configured"},
         },
     }
@@ -700,7 +753,9 @@ _INBOUND = {
 _WATCHED = (*_INBOUND, "anthropic-version", "x-api-key")
 
 
-def _sent_headers(path: str, model: str, headers: dict[str, str]) -> dict[str, str]:
+def _sent_headers(
+    path: str, model: str, headers: dict[str, str] | list[tuple[str, str]]
+) -> dict[str, str]:
     provider = model.split("/", 1)[0]
     fake = FakeUpstream()
     upstream_path, reply = (
@@ -752,6 +807,13 @@ def test_streaming_requests_forward_the_same_headers() -> None:
         "x-api-key": "sk-anth",
     }
     assert sent["accept-encoding"] == "identity"
+
+
+def test_repeated_header_lines_are_forwarded_as_one_combined_value() -> None:
+    # RFC 9110 §5.3: field lines of one name combine, in order, joined by ", ".
+    lines = [("anthropic-beta", "beta-1"), ("anthropic-beta", "beta-2,beta-3")]
+    sent = _sent_headers("/v1/messages", "anth/claude", lines)
+    assert sent["anthropic-beta"] == "beta-1, beta-2,beta-3"
 
 
 def test_forwarded_anthropic_version_replaces_the_default() -> None:
@@ -867,6 +929,29 @@ def test_translated_body_gets_configured_params(stream: bool) -> None:
     }
     assert "top_p" not in sent
     assert sent.get("stream", False) is stream
+
+
+@pytest.mark.parametrize(
+    ("client_max", "default_max", "sent_max"),
+    [(None, None, 4096), (None, 32000, 32000), (100, 32000, 100)],
+)
+def test_anthropic_max_tokens_is_the_clients_else_the_default_else_4096(
+    client_max: int | None, default_max: int | None, sent_max: int
+) -> None:
+    provider: dict[str, Any] = {"format": "anthropic", "base_url": "https://anth.test/v1"}
+    if default_max is not None:
+        provider["request_defaults"] = {"max_tokens": default_max}
+    fake = FakeUpstream()
+    fake.add_json("anth", "POST", "/messages", 200, _ANTHROPIC_MESSAGE)
+    body: dict[str, Any] = {
+        "model": "anth/claude",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    if client_max is not None:
+        body["max_tokens"] = client_max
+    with build_client({"providers": {"anth": provider}}, fake) as client:
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+    assert fake.requests[-1].json()["max_tokens"] == sent_max
 
 
 def test_count_tokens_ignores_configured_params() -> None:

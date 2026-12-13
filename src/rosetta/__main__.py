@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 from typing import NoReturn, get_args
 
 import uvicorn
@@ -133,19 +134,19 @@ def _fail(message: str) -> NoReturn:
     raise SystemExit(2)
 
 
-def _load(args: argparse.Namespace) -> Config:
-    """Load the config and apply CLI overrides; exits 2 with the reason on failure."""
-    args.config = resolve_config_path(args.config)
+def _load(args: argparse.Namespace) -> tuple[Config, Path]:
+    """The config with CLI overrides applied, and the file it came from; exits 2 on failure."""
+    path = resolve_config_path(args.config)
     # Until the config sets the level: a legacy JSON file warns while loading.
     setup_logging(args.log_level or "info")
     try:
-        config = load_config(args.config)
+        config = load_config(path)
     except FileNotFoundError:
-        _fail(f"config file not found: {args.config} (pass --config or set ROSETTA_CONFIG)")
+        _fail(f"config file not found: {path} (pass --config or set ROSETTA_CONFIG)")
     except OSError as exc:
-        _fail(f"cannot read config file {args.config}: {exc.strerror}")
+        _fail(f"cannot read config file {path}: {exc.strerror}")
     except ConfigError as exc:
-        _fail(f"config file {args.config} is invalid:\n{exc}")
+        _fail(f"config file {path} is invalid:\n{exc}")
     if args.host is not None:
         config.host = args.host
     if args.port is not None:
@@ -164,11 +165,11 @@ def _load(args: argparse.Namespace) -> Config:
         config.proxy.trust_proxy_headers = args.proxy_headers
     if args.forwarded_allow_ips is not None:
         config.proxy.forwarded_allow_ips = args.forwarded_allow_ips
-    return config
+    return config, path
 
 
 def _serve(args: argparse.Namespace) -> None:
-    config = _load(args)
+    config, _ = _load(args)
     setup_logging(config.log_level)
     try:
         app = create_app(config)
@@ -192,7 +193,7 @@ def _serve(args: argparse.Namespace) -> None:
 
 def _auth_summary(config: Config) -> str:
     proxy = config.proxy
-    if keys := proxy.resolved_api_keys():
+    if keys := proxy.resolved_api_keys:
         count = len(keys)
         return f"{count} API key{'s' if count != 1 else ''} (Bearer or x-api-key)"
     if proxy.allow_unauthenticated:
@@ -214,7 +215,7 @@ def _log_extras(config: Config) -> str:
 
 
 def _check(args: argparse.Namespace) -> None:
-    config = _load(args)
+    config, path = _load(args)
     try:
         ensure_safe_bind(config)
     except InsecureBindError as exc:
@@ -222,7 +223,7 @@ def _check(args: argparse.Namespace) -> None:
     proxy = config.proxy
     headers = f"trusted from {proxy.forwarded_allow_ips}" if proxy.trust_proxy_headers else "off"
     lines = [
-        f"config:        {args.config}",
+        f"config:        {path}",
         f"bind:          {config.host}:{config.port}",
         f"auth:          {_auth_summary(config)}",
         f"proxy headers: {headers}",

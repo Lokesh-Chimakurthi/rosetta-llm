@@ -27,6 +27,7 @@
         "instructions_file": {
           "anyOf": [
             {
+              "format": "path",
               "type": "string"
             },
             {
@@ -150,12 +151,6 @@
         "supports": {
           "$ref": "#/$defs/Capabilities"
         },
-        "thinking_budget_default": {
-          "default": 12288,
-          "minimum": 1,
-          "title": "Thinking Budget Default",
-          "type": "integer"
-        },
         "upstream_name": {
           "anyOf": [
             {
@@ -214,6 +209,7 @@
           "type": "string"
         },
         "base_url": {
+          "format": "uri",
           "title": "Base Url",
           "type": "string"
         },
@@ -231,7 +227,9 @@
         },
         "extra_headers": {
           "additionalProperties": {
-            "type": "string"
+            "format": "password",
+            "type": "string",
+            "writeOnly": true
           },
           "title": "Extra Headers",
           "type": "object"

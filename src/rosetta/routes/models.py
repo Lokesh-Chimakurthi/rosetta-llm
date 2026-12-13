@@ -67,6 +67,9 @@ def _synthesize_caps(m: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_LIFECYCLES = frozenset({"active", "deprecated", "retired"})
+
+
 async def _fetch_page(
     upstream: UpstreamClient,
     provider_key: str,
@@ -108,6 +111,11 @@ async def _fetch_page(
             entry["created_at"] = str(created_at)
         if isinstance(created_epoch, (int, float)):
             entry["created"] = int(created_epoch)
+        if m.get("lifecycle") in _LIFECYCLES:
+            entry["lifecycle"] = m["lifecycle"]
+        for when in ("deprecated_at", "retires_at"):
+            if isinstance(m.get(when), str):
+                entry[when] = m[when]
         caps = m.get("capabilities")
         if isinstance(caps, dict):
             entry["capabilities"] = caps
@@ -164,12 +172,22 @@ def _anthropic_capabilities(entry: dict[str, Any], mc: ModelConfig | None) -> di
         },
         "image_input": {"supported": _supported("vision")},
         "pdf_input": {"supported": _supported("vision")},
+        # Rosetta translates no server tools.
+        "server_tools": {
+            "supported": False,
+            "code_execution": {"supported": False},
+            "web_search": {"supported": False},
+        },
         "structured_outputs": {"supported": _supported("structured_output")},
         "thinking": {
             "supported": _supported("thinking"),
             "types": {
                 "enabled": {"supported": _supported("thinking")},
                 "adaptive": {"supported": _supported("thinking")},
+                # Accepted by every model (the SDK: true even without thinking);
+                # the codecs do not carry `between_tools`.
+                "disabled": {"supported": True},
+                "between_tools": {"supported": False},
             },
         },
     }
@@ -189,31 +207,28 @@ def _build_snapshot(
             # Static fallback when upstream fetch failed or provider uses static models.
             if provider.discover:
                 continue
-            entries = [
-                {
-                    "id": name,
-                    "display_name": name,
-                    "max_tokens": m.thinking_budget_default * 4,
-                    "max_input_tokens": 200000,
-                }
-                for name, m in configured.items()
-            ]
+            entries = [{"id": name, "display_name": name} for name in configured]
         for entry in entries:
             caps = entry.get("capabilities", {}) or {}
             raw_id = f"{key}/{entry['id']}"
             anthropic_id = raw_id
 
-            anthropic_models.append(
-                {
-                    "id": anthropic_id,
-                    "type": "model",
-                    "display_name": _pick(entry.get("display_name"), entry["id"]),
-                    "created_at": _pick(entry.get("created_at"), "2000-01-01T00:00:00Z"),
-                    "max_input_tokens": _pick(entry.get("max_input_tokens"), 200000),
-                    "max_tokens": _pick(entry.get("max_tokens"), 32000),
-                    "capabilities": _anthropic_capabilities(entry, configured.get(entry["id"])),
-                }
-            )
+            anthropic_model: dict[str, Any] = {
+                "id": anthropic_id,
+                "type": "model",
+                "display_name": _pick(entry.get("display_name"), entry["id"]),
+                "created_at": _pick(entry.get("created_at"), "2000-01-01T00:00:00Z"),
+                # Required in Anthropic's model object. A model its upstream does
+                # not describe is listed because Rosetta routes it: `active`.
+                "lifecycle": entry.get("lifecycle", "active"),
+                "capabilities": _anthropic_capabilities(entry, configured.get(entry["id"])),
+            }
+            # Optional: sent only when the upstream stated them, since a client
+            # sizes its requests by the limits and plans by the dates.
+            for field in ("max_input_tokens", "max_tokens", "deprecated_at", "retires_at"):
+                if entry.get(field) is not None:
+                    anthropic_model[field] = entry[field]
+            anthropic_models.append(anthropic_model)
 
             oai_model: dict[str, Any] = {"id": raw_id, "object": "model", "owned_by": key}
             if "display_name" in entry:

@@ -1,4 +1,4 @@
-#:schema https://raw.githubusercontent.com/Lokesh-Chimakurthi/rosetta-llm/main/config.schema.json
+#:schema https://raw.githubusercontent.com/Lokesh-Chimakurthi/rosetta-llm/main/config.v2.schema.json
 # Rosetta configuration. Copy to ~/.rosetta-llm/config.toml.
 # Every table rejects unknown keys; see README "Configuration" for each field.
 
@@ -73,7 +73,6 @@ supports = { tools = true, vision = true, thinking = true, structured_output = t
 [models."gateway/kimi-k2.5"]
 upstream_name = "moonshotai/kimi-k2.5"   # the name sent upstream
 supports = { vision = false }
-thinking_budget_default = 12288
 forward_cache_control = false            # overrides the provider's
 request_overrides = { temperature = 0.6 }
 

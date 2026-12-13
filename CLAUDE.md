@@ -123,7 +123,7 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 
 ## Config
 
-TOML (`tomllib`, no dependency); `config.example.toml` is the reference and `config.schema.json` is generated from `Config` (`tests/test_config.py` fails when it is stale). Path precedence lives in `config.resolve_config_path`: `--config` > `ROSETTA_CONFIG` > `~/.rosetta-llm/config.toml` > `~/.rosetta-llm/config.json` (deprecated).
+TOML (`tomllib`, no dependency); `config.example.toml` is the reference and `config.v2.schema.json` (`config.SCHEMA_FILE`, named by the layout's major version) is generated from `Config` (`tests/test_config.py` fails when it is stale). Path precedence lives in `config.resolve_config_path`: `--config` > `ROSETTA_CONFIG` > `~/.rosetta-llm/config.toml` > `~/.rosetta-llm/config.json` (deprecated).
 
 ```toml
 host = "127.0.0.1"

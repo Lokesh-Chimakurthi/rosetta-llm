@@ -35,9 +35,10 @@ LogLevel = Literal["debug", "info", "warning", "error"]
 # Who answers Claude Code's auto mode review for an `anthropic` provider.
 AutoModeReview = Literal["upstream", "rosetta"]
 
-SCHEMA_URL = (
-    "https://raw.githubusercontent.com/Lokesh-Chimakurthi/rosetta-llm/main/config.schema.json"
-)
+# Named by the layout's major version: a breaking layout change gets a new
+# file, so the URL already in users' configs keeps describing their layout.
+SCHEMA_FILE = "config.v2.schema.json"
+SCHEMA_URL = f"https://raw.githubusercontent.com/Lokesh-Chimakurthi/rosetta-llm/main/{SCHEMA_FILE}"
 _MIGRATION_DOCS = "https://github.com/Lokesh-Chimakurthi/rosetta-llm#migrating-from-json"
 _CONFIG_DIR = Path(".rosetta-llm")
 # `claude-code/` is the model-picker prefix routing strips before it splits ids.
@@ -476,7 +477,7 @@ def load_config(path: Path) -> Config:
 
 
 def json_schema() -> str:
-    """The JSON Schema of the TOML layout, as committed in `config.schema.json`."""
+    """The JSON Schema of the TOML layout, as committed in `SCHEMA_FILE`."""
     return json.dumps(Config.model_json_schema(), indent=2, sort_keys=True) + "\n"
 
 

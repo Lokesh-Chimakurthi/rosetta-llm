@@ -105,7 +105,7 @@ python -m rosetta
 
 ## Configuration
 
-Rosetta reads one [TOML 1.0](https://toml.io/en/v1.0.0) file. Which file — precedence: `--config` > `ROSETTA_CONFIG` > `~/.rosetta-llm/config.toml` > `~/.rosetta-llm/config.json` (deprecated). [`config.example.toml`](config.example.toml) shows every table. Its first line, `#:schema <url>`, binds [`config.schema.json`](config.schema.json) in editors that support the [directive](https://taplo.tamasfe.dev/configuration/directives.html) (Taplo, Even Better TOML), for completion and validation as you type.
+Rosetta reads one [TOML 1.0](https://toml.io/en/v1.0.0) file. Which file — precedence: `--config` > `ROSETTA_CONFIG` > `~/.rosetta-llm/config.toml` > `~/.rosetta-llm/config.json` (deprecated). [`config.example.toml`](config.example.toml) shows every table. Its first line, `#:schema <url>`, binds [`config.v2.schema.json`](config.v2.schema.json) in editors that support the [directive](https://taplo.tamasfe.dev/configuration/directives.html) (Taplo, Even Better TOML), for completion and validation as you type.
 
 Every table rejects unknown keys and values of the wrong type (`"yes"` is not a boolean, `"600"` is not a number), and an invalid file stops startup (exit status 2) with each failing key's dotted path, for example `providers.openai.timeout.conect: Extra inputs are not permitted`. `rosetta-llm check` validates a file without serving.
 

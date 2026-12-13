@@ -1,4 +1,4 @@
-#:schema https://raw.githubusercontent.com/Lokesh-Chimakurthi/rosetta-llm/main/config.schema.json
+#:schema https://raw.githubusercontent.com/Lokesh-Chimakurthi/rosetta-llm/main/config.v2.schema.json
 # Rosetta configuration. Copy to ~/.rosetta-llm/config.toml.
 # Every table rejects unknown keys; see README "Configuration" for each field.
 

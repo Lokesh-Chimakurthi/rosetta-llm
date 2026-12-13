@@ -11,6 +11,8 @@ from structlog.testing import capture_logs
 
 from rosetta.auto_mode.classifier import prepare
 from rosetta.config import (
+    SCHEMA_FILE,
+    SCHEMA_URL,
     Config,
     ConfigError,
     json_schema,
@@ -357,11 +359,11 @@ def test_config_path_precedence(
 
 
 def test_committed_schema_matches_the_config_model() -> None:
-    committed = (_ROOT / "config.schema.json").read_text()
+    committed = (_ROOT / SCHEMA_FILE).read_text()
     assert committed == json_schema(), (
-        "config.schema.json is stale; regenerate with: uv run python -c "
+        f"{SCHEMA_FILE} is stale; regenerate with: uv run python -c "
         "\"from rosetta.config import json_schema; print(json_schema(), end='')\" "
-        "> config.schema.json"
+        f"> {SCHEMA_FILE}"
     )
 
 
@@ -370,10 +372,7 @@ def test_example_config_loads(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(name, "sk-test")
     monkeypatch.setenv("GATEWAY_TOKEN", "tok")
     example = _ROOT / "config.example.toml"
-    assert example.read_text().startswith(
-        "#:schema https://raw.githubusercontent.com/Lokesh-Chimakurthi/rosetta-llm/main/"
-        "config.schema.json\n"
-    )
+    assert example.read_text().startswith(f"#:schema {SCHEMA_URL}\n")
     config = load_config(example)
     assert set(config.providers) == {"openai", "anthropic", "gateway", "local"}
     assert config.providers["local"].credential is None

@@ -227,7 +227,9 @@
         },
         "extra_headers": {
           "additionalProperties": {
-            "type": "string"
+            "format": "password",
+            "type": "string",
+            "writeOnly": true
           },
           "title": "Extra Headers",
           "type": "object"

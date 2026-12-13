@@ -191,7 +191,8 @@ class ProviderConfig(_RequestParams):
     base_url: HttpUrl
     api_key: Annotated[SecretStr, Field(min_length=1)] | None = None
     api_key_env: EnvVarName | None = None
-    extra_headers: dict[str, str] = Field(default_factory=dict)
+    # Values are secret-typed: a gateway key often rides a header of its own name.
+    extra_headers: dict[str, SecretStr] = Field(default_factory=dict)
     # Header name -> environment variable holding its (secret) value.
     extra_headers_env: dict[str, EnvVarName] = Field(default_factory=dict)
     # Inbound request headers sent on; None means `["anthropic-*"]` for
@@ -260,7 +261,8 @@ class ProviderConfig(_RequestParams):
     @property
     def headers(self) -> dict[str, str]:
         """`extra_headers` plus the resolved `extra_headers_env` values."""
-        return {**self.extra_headers, **self._env_headers}
+        literal = {name: value.get_secret_value() for name, value in self.extra_headers.items()}
+        return {**literal, **self._env_headers}
 
 
 class ProxyConfig(_Table):

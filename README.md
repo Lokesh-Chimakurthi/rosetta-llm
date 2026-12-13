@@ -117,7 +117,7 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `port` | `7860` | Bind port |
 | `log_level` | `"info"` | `debug`, `info`, `warning` or `error` (see [Logging](#logging)) |
 | `log_completed` | `false` | Also log `request_completed` for every request |
-| `log_headers`, `log_bodies` | `false` | At debug: add headers (credentials redacted) or bodies (first 64 KiB) |
+| `log_headers`, `log_bodies` | `false` | At debug: add headers (credentials and every header value the config sets redacted) or bodies (first 64 KiB) |
 | `default_provider` | none | Provider for bare model names with no `<provider>/` prefix (see [Model ID Format](#model-id-format)) |
 | `[aliases]` | `{}` | Model id a client sends → the `<provider>/<model>` it means; a target cannot itself be an alias |
 | `[proxy] api_keys` | `[]` | Keys clients may send (Bearer or `x-api-key`) |
@@ -422,7 +422,7 @@ One JSON object per line on stdout, each with `ts`, `level` and `event`. Lines l
 |---------|-----------|------|---------|
 | Level: `debug`, `info`, `warning`, `error` | `log_level` | `--log-level` | `info` |
 | Log `request_completed` too | `log_completed` | `--log-completed` / `--no-log-completed` | off |
-| Add headers to debug events (credentials redacted) | `log_headers` | `--log-headers` / `--no-log-headers` | off |
+| Add headers to debug events (credentials and configured header values redacted) | `log_headers` | `--log-headers` / `--no-log-headers` | off |
 | Add bodies to debug events (capped at 64 KiB) | `log_bodies` | `--log-bodies` / `--no-log-bodies` | off |
 
 Precedence for each: flag > config > default. `log_headers` and `log_bodies` only take effect at `debug`.

@@ -265,7 +265,12 @@ def test_secrets_never_appear_in_repr_or_errors(
 ) -> None:
     monkeypatch.setenv("HDR", "secret-from-env")
     monkeypatch.setenv("PROXY_KEY", "secret-proxy-env")
-    provider = {**_CHAT, "api_key": "secret-literal", "extra_headers_env": {"X-T": "HDR"}}
+    provider = {
+        **_CHAT,
+        "api_key": "secret-literal",
+        "extra_headers": {"X-Goog-Api-Key": "secret-header"},
+        "extra_headers_env": {"X-T": "HDR"},
+    }
     proxy = {"api_keys": ["secret-proxy"], "api_keys_env": ["PROXY_KEY"]}
     config = _load(tmp_path, {"proxy": proxy, "providers": {"p": provider}})
     # A failing value must not be echoed; the chained ValidationError reaches
@@ -274,7 +279,8 @@ def test_secrets_never_appear_in_repr_or_errors(
         _load(tmp_path, {"providers": {"p": {**provider, "api_key": ["secret-literal"]}}})
     message = f"{info.value}\n{info.value.__cause__}"
 
-    for secret in ("secret-literal", "secret-from-env", "secret-proxy", "secret-proxy-env"):
+    secrets = ("secret-literal", "secret-header", "secret-from-env", "secret-proxy")
+    for secret in (*secrets, "secret-proxy-env"):
         assert secret not in repr(config)
         assert secret not in message
     assert config.providers["p"].credential == "secret-literal"

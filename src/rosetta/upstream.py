@@ -212,8 +212,9 @@ class _Forwarding:
 class _Provider:
     client: httpx2.AsyncClient
     forwarding: _Forwarding
-    # `extra_headers_env` names, whose values are secrets.
-    secret_headers: frozenset[str]
+    # Lower-cased names of every header the config sets (credential,
+    # `extra_headers`, `extra_headers_env`); log lines show their values as `***`.
+    configured_headers: frozenset[str]
 
 
 def _forwarding(patterns: tuple[str, ...], configured: Mapping[str, str]) -> _Forwarding:
@@ -296,7 +297,7 @@ class UpstreamClient:
             self._providers[key] = _Provider(
                 client,
                 _forwarding(prov.forward_header_patterns, configured),
-                frozenset(name.lower() for name in prov.extra_headers_env),
+                frozenset(configured),
             )
         unverified = [key for key, prov in self._config.providers.items() if not prov.tls.verify]
         if unverified:
@@ -358,7 +359,7 @@ class UpstreamClient:
 
     async def _send_and_read(self, provider_key: str, request: httpx2.Request) -> UpstreamResponse:
         provider = self._provider(provider_key)
-        debug = _log_request(provider_key, request, provider.secret_headers, stream=False)
+        debug = _log_request(provider_key, request, provider.configured_headers, stream=False)
         started = time.perf_counter()
         try:
             resp = await provider.client.send(request, stream=True)
@@ -405,7 +406,7 @@ class UpstreamClient:
                 "accept-encoding": "identity",
             },
         )
-        debug = _log_request(provider_key, request, provider.secret_headers, stream=True)
+        debug = _log_request(provider_key, request, provider.configured_headers, stream=True)
         started = time.perf_counter()
         try:
             response = await provider.client.send(request, stream=True)

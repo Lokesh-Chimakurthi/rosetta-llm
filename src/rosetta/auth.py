@@ -44,7 +44,7 @@ def ensure_safe_bind(config: Config) -> None:
         InsecureBindError: naming every remedy.
     """
     proxy = config.proxy
-    if _is_loopback(config.host) or proxy.resolved_api_keys() or proxy.allow_unauthenticated:
+    if _is_loopback(config.host) or proxy.resolved_api_keys or proxy.allow_unauthenticated:
         return
     raise InsecureBindError(
         f"Refusing to serve on {config.host!r} without authentication: anyone who can reach "

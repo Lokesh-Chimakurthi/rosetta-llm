@@ -13,9 +13,11 @@ import ssl
 import tomllib
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 import structlog
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -33,9 +35,10 @@ LogLevel = Literal["debug", "info", "warning", "error"]
 # Who answers Claude Code's auto mode review for an `anthropic` provider.
 AutoModeReview = Literal["upstream", "rosetta"]
 
-SCHEMA_URL = (
-    "https://raw.githubusercontent.com/Lokesh-Chimakurthi/rosetta-llm/main/config.schema.json"
-)
+# Named by the layout's major version: a breaking layout change gets a new
+# file, so the URL already in users' configs keeps describing their layout.
+SCHEMA_FILE = "config.v2.schema.json"
+SCHEMA_URL = f"https://raw.githubusercontent.com/Lokesh-Chimakurthi/rosetta-llm/main/{SCHEMA_FILE}"
 _MIGRATION_DOCS = "https://github.com/Lokesh-Chimakurthi/rosetta-llm#migrating-from-json"
 _CONFIG_DIR = Path(".rosetta-llm")
 # `claude-code/` is the model-picker prefix routing strips before it splits ids.
@@ -46,6 +49,54 @@ ModelId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+/.+$")]
 EnvVarName = Annotated[str, StringConstraints(min_length=1)]
 # An RFC 9110 field name, optionally ending in `*` for a prefix match; `*` alone matches all.
 HeaderPattern = Annotated[str, StringConstraints(pattern=r"^([!#$%&'+.^_`|~0-9A-Za-z-]+\*?|\*)$")]
+
+
+def _relative_to_config(path: Path, info: ValidationInfo) -> Path:
+    path = path.expanduser()
+    config_dir = (info.context or {}).get("config_dir")
+    return config_dir / path if config_dir is not None and not path.is_absolute() else path
+
+
+def _http_url(value: str) -> str:
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(
+            "must be an http:// or https:// URL with a host, e.g. https://api.openai.com/v1"
+        )
+    return value
+
+
+HttpUrl = Annotated[str, AfterValidator(_http_url), Field(json_schema_extra={"format": "uri"})]
+
+# A file the config names; a relative path is relative to the config file.
+# strict=False: TOML has no path type, so a string is the only way to write one.
+ConfigPath = Annotated[Path, Field(strict=False), AfterValidator(_relative_to_config)]
+
+
+# Never forwarded, whatever `forward_headers` says (upstream.py applies it):
+# credentials, cookies, fields the client computes for its own request, and
+# RFC 9110 §7.6.1 hop-by-hop fields.
+NEVER_FORWARDED = frozenset(
+    {
+        "authorization",
+        "x-api-key",
+        "proxy-authorization",
+        "cookie",
+        "host",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+        "accept-encoding",
+        # 100-continue is negotiated per connection; the client never asks for it.
+        "expect",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+    }
+)
 
 
 class ConfigError(Exception):
@@ -99,6 +150,11 @@ class _RequestParams(_Table):
             f"drop_params cannot drop {key!r}"
             for key in sorted(_UNDROPPABLE_PARAMS & set(self.drop_params))
         ]
+        problems += [
+            f"drop_params removes {key!r}, which {table} sets; remove one"
+            for table in ("request_defaults", "request_overrides")
+            for key in sorted(set(self.drop_params) & getattr(self, table).keys())
+        ]
         if problems:
             raise ValueError("; ".join(problems))
         return self
@@ -109,7 +165,6 @@ class ModelConfig(_RequestParams):
 
     upstream_name: Annotated[str, StringConstraints(min_length=1)] | None = None
     supports: Capabilities = Field(default_factory=Capabilities)
-    thinking_budget_default: int = Field(default=12288, ge=1)
     # `openai_chat` only; None inherits the provider's `forward_cache_control`.
     forward_cache_control: bool | None = None
 
@@ -144,37 +199,32 @@ class TlsConfig(_Table):
     # false accepts any certificate, so anyone on the path can read the traffic.
     verify: bool = True
     # A PEM bundle that replaces the system trust store (as SSL_CERT_FILE does);
-    # include public roots in it if the provider needs them. A relative path is
-    # relative to the config file.
-    # strict=False: TOML has no path type, so a string is the only way to write one.
-    ca_bundle: Annotated[Path, Field(strict=False)] | None = None
+    # include public roots in it if the provider needs them.
+    ca_bundle: ConfigPath | None = None
 
     @model_validator(mode="after")
-    def _check_bundle(self, info: ValidationInfo) -> TlsConfig:
-        if self.ca_bundle is None:
+    def _check_bundle(self) -> TlsConfig:
+        path = self.ca_bundle
+        if path is None:
             return self
         if not self.verify:
             raise ValueError("ca_bundle has no effect with verify = false; remove one")
-        path = self.ca_bundle.expanduser()
-        config_dir = (info.context or {}).get("config_dir")
-        if config_dir is not None and not path.is_absolute():
-            path = config_dir / path
         if not path.is_file():
             raise ValueError(f"ca_bundle {path} is not a file")
         try:
             ssl.create_default_context(cafile=path)
         except (ssl.SSLError, OSError) as exc:
             raise ValueError(f"ca_bundle {path} is not a readable PEM bundle: {exc}") from exc
-        self.ca_bundle = path
         return self
 
 
 class ProviderConfig(_RequestParams):
     format: Format
-    base_url: str
+    base_url: HttpUrl
     api_key: Annotated[SecretStr, Field(min_length=1)] | None = None
     api_key_env: EnvVarName | None = None
-    extra_headers: dict[str, str] = Field(default_factory=dict)
+    # Values are secret-typed: a gateway key often rides a header of its own name.
+    extra_headers: dict[str, SecretStr] = Field(default_factory=dict)
     # Header name -> environment variable holding its (secret) value.
     extra_headers_env: dict[str, EnvVarName] = Field(default_factory=dict)
     # Inbound request headers sent on; None means `["anthropic-*"]` for
@@ -213,6 +263,20 @@ class ProviderConfig(_RequestParams):
         return self
 
     @model_validator(mode="after")
+    def _check_forward_headers(self) -> ProviderConfig:
+        never = sorted(
+            pattern
+            for pattern in self.forward_headers or ()
+            if not pattern.endswith("*") and pattern.lower() in NEVER_FORWARDED
+        )
+        if never:
+            raise ValueError(
+                f"forward_headers: {never} are never forwarded (credentials, cookies, fields "
+                "the client computes, hop-by-hop fields); remove them"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _resolve_secrets(self) -> ProviderConfig:
         if self.api_key is not None and self.api_key_env is not None:
             raise ValueError("set api_key or api_key_env, not both")
@@ -243,7 +307,8 @@ class ProviderConfig(_RequestParams):
     @property
     def headers(self) -> dict[str, str]:
         """`extra_headers` plus the resolved `extra_headers_env` values."""
-        return {**self.extra_headers, **self._env_headers}
+        literal = {name: value.get_secret_value() for name, value in self.extra_headers.items()}
+        return {**literal, **self._env_headers}
 
 
 class ProxyConfig(_Table):
@@ -265,6 +330,7 @@ class ProxyConfig(_Table):
         self._resolved = frozenset(literal | {_require_env(name) for name in self.api_keys_env})
         return self
 
+    @property
     def resolved_api_keys(self) -> frozenset[str]:
         """Keys a client may send: `api_keys` plus the values of `api_keys_env`."""
         return self._resolved
@@ -278,7 +344,7 @@ class AutoModeConfig(_Table):
     max_output_tokens: int = Field(default=4096, ge=1)
     builtin_rules: Literal["claude_cli", "none"] = "claude_cli"
     claude_cli: str = Field(default="claude", min_length=1)
-    instructions_file: str | None = None
+    instructions_file: ConfigPath | None = None
 
 
 class Config(_Table):
@@ -414,7 +480,7 @@ def load_config(path: Path) -> Config:
 
 
 def json_schema() -> str:
-    """The JSON Schema of the TOML layout, as committed in `config.schema.json`."""
+    """The JSON Schema of the TOML layout, as committed in `SCHEMA_FILE`."""
     return json.dumps(Config.model_json_schema(), indent=2, sort_keys=True) + "\n"
 
 
@@ -459,33 +525,38 @@ def _load_legacy_json(path: Path) -> object:
     log.warning(
         "config_deprecated", path=str(path), remedy=f"convert it to TOML: {_MIGRATION_DOCS}"
     )
-    converted, ttl_providers = _convert_legacy(data)
-    if ttl_providers:
-        log.warning(
-            "config_field_ignored",
-            field="models_ttl_seconds",
-            providers=ttl_providers,
-            reason="discovered models refresh on a fixed interval",
-        )
+    converted, ignored = _convert_legacy(data)
+    for field, where in ignored.items():
+        if where:
+            log.warning(
+                "config_field_ignored", field=field, where=where, reason=_IGNORED_V1[field]
+            )
     return converted
 
 
-def _convert_legacy(data: object) -> tuple[object, list[str]]:
-    """The v1 JSON layout as v2 data, and the providers whose TTL is dropped.
+# v1 fields that never changed behaviour; the converter drops them.
+_IGNORED_V1 = {
+    "models_ttl_seconds": "discovered models refresh on a fixed interval",
+    "thinking_budget_default": "nothing read it",
+}
+
+
+def _convert_legacy(data: object) -> tuple[object, dict[str, list[str]]]:
+    """The v1 JSON layout as v2 data, and where each `_IGNORED_V1` field was dropped.
 
     v1 listed models per provider (`"models": ["*", {"id": ...}]`); v2 keeps
     them in one top-level table keyed `"<provider>/<model>"`.
     """
+    ignored: dict[str, list[str]] = {field: [] for field in _IGNORED_V1}
     if not isinstance(data, dict):
-        return data, []
+        return data, ignored
     converted: dict[str, Any] = dict(data)
     if "models" in converted:
         raise ConfigError("models: a top-level [models] table is TOML-only; convert the file")
     providers = converted.get("providers")
     if not isinstance(providers, dict):
-        return converted, []
+        return converted, ignored
     models: dict[str, Any] = {}
-    ttl_providers: list[str] = []
     new_providers: dict[str, Any] = {}
     for key, provider in providers.items():
         if not isinstance(provider, dict):
@@ -493,7 +564,7 @@ def _convert_legacy(data: object) -> tuple[object, list[str]]:
             continue
         provider = dict(provider)
         if provider.pop("models_ttl_seconds", None) is not None:
-            ttl_providers.append(key)
+            ignored["models_ttl_seconds"].append(key)
         entries = provider.pop("models", [])
         if not isinstance(entries, list):
             raise ConfigError(f'providers.{key}.models: must be a list of models or "*"')
@@ -507,9 +578,11 @@ def _convert_legacy(data: object) -> tuple[object, list[str]]:
             model_id = f"{key}/{entry.pop('id')}"
             if model_id in models:
                 raise ConfigError(f"providers.{key}.models[{index}]: duplicate model {model_id!r}")
+            if entry.pop("thinking_budget_default", None) is not None:
+                ignored["thinking_budget_default"].append(model_id)
             models[model_id] = entry
         new_providers[key] = provider
     converted["providers"] = new_providers
     if models:
         converted["models"] = models
-    return converted, ttl_providers
+    return converted, ignored

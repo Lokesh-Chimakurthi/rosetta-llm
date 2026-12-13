@@ -33,6 +33,7 @@ from rosetta.codecs.extras import extras_for
 from rosetta.codecs.registry import (
     PARSE_REQUEST,
     PARSE_RESPONSE,
+    RENDER_FALLBACKS,
     RENDER_REQUEST,
     RENDER_RESPONSE,
     STREAM_PARSE,
@@ -117,8 +118,11 @@ async def handle(
     rec.route = "passthrough" if inbound_format == provider.format else "translate"
     rec.log_started()
 
-    # upstream.py picks what each provider receives (`forward_headers`).
-    client_headers = dict(request.headers)
+    # upstream.py picks what each provider receives (`forward_headers`). Repeated
+    # field lines combine into one value, in order (RFC 9110 §5.3).
+    client_headers = {
+        name: ", ".join(request.headers.getlist(name)) for name in dict.fromkeys(request.headers)
+    }
 
     review: Review | None = None
     if inbound_format == "anthropic" and _rosetta_reviews(provider, inbound_format):
@@ -161,9 +165,11 @@ async def handle(
     )
 
 
-def _with_request_params(body: dict[str, Any], route: Route) -> dict[str, Any]:
+def _with_request_params(
+    body: dict[str, Any], route: Route, fallbacks: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     """`Route.request_body`, recording the dropped keys on the request log."""
-    final, dropped = route.request_body(body)
+    final, dropped = route.request_body(body, fallbacks or {})
     if dropped:
         rec = request_log()
         rec.dropped_params = [*(rec.dropped_params or []), *dropped]
@@ -373,7 +379,9 @@ async def _translate(
         if not route.forwards_cache_control and ir.has_cache_control():
             ir = ir.without_cache_control()
             dropped.add("cache_control")
-        upstream_body = _with_request_params(RENDER_REQUEST[provider_format](ir), route)
+        upstream_body = _with_request_params(
+            RENDER_REQUEST[provider_format](ir), route, RENDER_FALLBACKS[provider_format]
+        )
     except UntranslatableRequest as e:
         log_translation_failed("request", e)
         return error_response(inbound_format, 400, str(e))

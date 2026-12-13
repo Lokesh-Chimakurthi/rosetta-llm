@@ -361,14 +361,22 @@ def test_debug_completion_names_params_removed_by_drop_params(
     assert mine[-1]["dropped_params"] == ["top_p"]
 
 
-def test_debug_log_headers_redacts_values_from_extra_headers_env(
+def test_debug_log_headers_redacts_every_configured_header_value(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GW_TOKEN", "tok-env-secret")
-    provider = {**_PROVIDERS["chat"], "extra_headers_env": {"X-Gw-Token": "GW_TOKEN"}}
+    provider = {
+        **_PROVIDERS["chat"],
+        "extra_headers_env": {"X-Gw-Token": "GW_TOKEN"},
+        "extra_headers": {"X-Goog-Api-Key": "goog-literal-secret"},
+    }
     _, mine, _ = _run(
         "debug", capsys, _fake("ok"), _CHAT, log_headers=True, providers={"chat": provider}
     )
     upstream_request = next(line for line in mine if line["event"] == "upstream_request")
-    assert upstream_request["headers"]["x-gw-token"] == "***"
-    assert "tok-env-secret" not in json.dumps(mine)
+    headers = upstream_request["headers"]
+    assert (headers["x-gw-token"], headers["x-goog-api-key"]) == ("***", "***")
+    assert headers["content-type"] == "application/json"
+    raw = json.dumps(mine)
+    assert "tok-env-secret" not in raw
+    assert "goog-literal-secret" not in raw

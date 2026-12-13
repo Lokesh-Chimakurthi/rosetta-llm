@@ -105,7 +105,7 @@ python -m rosetta
 
 ## Configuration
 
-Rosetta reads one [TOML 1.0](https://toml.io/en/v1.0.0) file. Which file — precedence: `--config` > `ROSETTA_CONFIG` > `~/.rosetta-llm/config.toml` > `~/.rosetta-llm/config.json` (deprecated). [`config.example.toml`](config.example.toml) shows every table. Its first line, `#:schema <url>`, binds [`config.schema.json`](config.schema.json) in editors that support the [directive](https://taplo.tamasfe.dev/configuration/directives.html) (Taplo, Even Better TOML), for completion and validation as you type.
+Rosetta reads one [TOML 1.0](https://toml.io/en/v1.0.0) file. Which file — precedence: `--config` > `ROSETTA_CONFIG` > `~/.rosetta-llm/config.toml` > `~/.rosetta-llm/config.json` (deprecated). [`config.example.toml`](config.example.toml) shows every table. Its first line, `#:schema <url>`, binds [`config.v2.schema.json`](config.v2.schema.json) in editors that support the [directive](https://taplo.tamasfe.dev/configuration/directives.html) (Taplo, Even Better TOML), for completion and validation as you type.
 
 Every table rejects unknown keys and values of the wrong type (`"yes"` is not a boolean, `"600"` is not a number), and an invalid file stops startup (exit status 2) with each failing key's dotted path, for example `providers.openai.timeout.conect: Extra inputs are not permitted`. `rosetta-llm check` validates a file without serving.
 
@@ -117,7 +117,7 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `port` | `7860` | Bind port |
 | `log_level` | `"info"` | `debug`, `info`, `warning` or `error` (see [Logging](#logging)) |
 | `log_completed` | `false` | Also log `request_completed` for every request |
-| `log_headers`, `log_bodies` | `false` | At debug: add headers (credentials redacted) or bodies (first 64 KiB) |
+| `log_headers`, `log_bodies` | `false` | At debug: add headers (credentials and every header value the config sets redacted) or bodies (first 64 KiB) |
 | `default_provider` | none | Provider for bare model names with no `<provider>/` prefix (see [Model ID Format](#model-id-format)) |
 | `[aliases]` | `{}` | Model id a client sends → the `<provider>/<model>` it means; a target cannot itself be an alias |
 | `[proxy] api_keys` | `[]` | Keys clients may send (Bearer or `x-api-key`) |
@@ -127,7 +127,7 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[proxy] forwarded_allow_ips` | `"127.0.0.1"` | Comma-separated IPs trusted for proxy headers |
 | `[proxy] max_request_bytes` | `33554432` (32 MiB, Anthropic's Messages limit) | Larger request bodies are refused with a 413 before parsing |
 | `[providers.<key>] format` | required | `openai_chat`, `openai_responses` or `anthropic` |
-| `[providers.<key>] base_url` | required | Provider root; Rosetta appends `/chat/completions`, `/responses` or `/messages` |
+| `[providers.<key>] base_url` | required | Provider root, an `http://` or `https://` URL (checked at load); Rosetta appends `/chat/completions`, `/responses` or `/messages` |
 | `[providers.<key>] api_key` / `api_key_env` | none | The key, or the variable holding it; at most one. With neither, no credential header is sent (local servers) |
 | `[providers.<key>] extra_headers` | `{}` | Headers added to every upstream request |
 | `[providers.<key>] extra_headers_env` | `{}` | Header name → variable holding its value; a header cannot be in both tables |
@@ -141,7 +141,6 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[providers.<key>] auto_mode_review` | `"upstream"` | `anthropic` only; see [Auto mode classifier](#auto-mode-classifier) |
 | `[models."<p>/<m>"] upstream_name` | the model name | Name sent upstream |
 | `[models."<p>/<m>"] supports` | all `true` | `tools`, `vision`, `thinking`, `structured_output`, reported on `/v1/models` |
-| `[models."<p>/<m>"] thinking_budget_default` | `12288` | Reasoning budget when the target takes a budget, not an effort |
 | `[models."<p>/<m>"] forward_cache_control` | the provider's | `openai_chat` only |
 | `[auto_mode]` | off | See [Auto mode classifier](#auto-mode-classifier) |
 
@@ -163,9 +162,9 @@ request_overrides = { temperature = 0.6 } # replaces the client's value
 ```
 
 - Precedence (top level only, right side wins): provider `request_defaults`, model `request_defaults`, the request, provider `request_overrides`, model `request_overrides`. Then every `drop_params` key of either is removed and recorded as `dropped_params`.
-- Applied to inference requests (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`; passthrough and translated, streaming or not) and to the auto mode classifier's calls, not to `count_tokens` or model discovery. A `drop_params` entry such as `tool_choice` therefore reaches the classifier too, which needs a forced tool call to answer.
-- On a translated request, "the request" is the translated body, which includes fields translation always sets: an `anthropic` provider always receives `max_tokens` (the client's, or 4096). A default for such a field never applies; set it with `request_overrides`.
-- `model` and `stream` cannot be set; `model`, `stream`, `messages` and `input` cannot be dropped.
+- Applied to inference requests (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`; passthrough and translated, streaming or not) and to the auto mode classifier's calls, not to `count_tokens` or model discovery. The classifier needs `tools`, `tool_choice` and its output-token limit for its forced verdict call, so startup fails when `request_overrides` or `drop_params` of its provider or `[models]` entry change one of them.
+- On a translated request, "the request" is the translated body. A field the target format requires but the client did not send comes from `request_defaults`, else from Rosetta: an `anthropic` provider receives the client's `max_tokens`, else a `request_defaults` value, else 4096.
+- `model` and `stream` cannot be set; `model`, `stream`, `messages` and `input` cannot be dropped; a table cannot both set and drop the same key (load errors).
 
 ### Migrating from JSON
 
@@ -177,7 +176,8 @@ A `config.json` still loads in this release, with a `config_deprecated` warning 
 | `"models": ["*"]` on a provider | `discover = true` on the provider |
 | `"models": [{"id": "gpt-5", "upstream_name": "x"}]` on provider `openai` | `[models."openai/gpt-5"]` with `upstream_name = "x"` |
 | `"models": ["*", {"id": "gpt-5", ...}]` | `discover = true` plus `[models."openai/gpt-5"]` |
-| `"models_ttl_seconds": 300` | remove it: nothing read it (a `config_field_ignored` warning names the providers) |
+| `"models_ttl_seconds": 300` | remove it: nothing read it (a `config_field_ignored` warning lists `where` it was set) |
+| `"thinking_budget_default": 12288` in a model entry | remove it: nothing read it (a `config_field_ignored` warning lists `where` it was set) |
 | `"proxy": {"api_keys": ["sk-..."]}` | `[proxy]` with `api_keys = ["sk-..."]`, or `api_keys_env = ["ROSETTA_API_KEY"]` to keep the key out of the file |
 
 Two JSON configs that loaded before now fail, because the JSON goes through the same strict validation: a key Rosetta does not know (it used to be ignored; remove it or fix its spelling), and a provider with both `api_key` and `api_key_env` (`api_key` used to win; keep one). Errors in a JSON file name the TOML path the setting converts to, so a model listed under `providers.openai.models` is reported as `models."openai/<id>"`.
@@ -289,7 +289,8 @@ Each provider's `forward_headers` lists the inbound request headers it receives.
 forward_headers = ["x-request-source", "x-team-*"]
 ```
 
-- Never forwarded, whatever the list says: `authorization`, `x-api-key`, `proxy-authorization`, `cookie`, `host`, `content-length`, `content-encoding`, `transfer-encoding`, `accept-encoding`, `expect`, and the hop-by-hop fields of [RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1): `connection`, `keep-alive`, `proxy-connection`, `te`, `trailer`, `upgrade`, and every field the inbound `Connection` header names.
+- A header the client sends on several lines reaches the provider as one value, the lines joined by `, ` in order (RFC 9110 §5.3).
+- Never forwarded, whatever the list says: `authorization`, `x-api-key`, `proxy-authorization`, `cookie`, `host`, `content-length`, `content-encoding`, `transfer-encoding`, `accept-encoding`, `expect`, and the hop-by-hop fields of [RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1): `connection`, `keep-alive`, `proxy-connection`, `te`, `trailer`, `upgrade`, and every field the inbound `Connection` header names. Naming one of the listed fields exactly in `forward_headers` fails the load; a prefix or `*` that matches one simply skips it.
 - Precedence: the provider's credential header > `extra_headers` > forwarded inbound headers > defaults (`anthropic-version: 2023-06-01` for `anthropic` providers, `user-agent`).
 - `X-Claude-Code-Session-Id` is not forwarded by default; at debug with `log_completed` it is logged as `session_id` (see [Logging](#logging)).
 
@@ -340,7 +341,7 @@ instructions_file = "~/.rosetta-llm/auto-mode.md"
 | `max_output_tokens` | `4096` | Cap on the classifier's reply |
 | `builtin_rules` | `claude_cli` | `claude_cli` loads Claude Code's built-in rules at startup; `none` uses only the user's rules and your instructions |
 | `claude_cli` | `claude` | The Claude Code executable `builtin_rules` runs |
-| `instructions_file` | none | A Markdown file of your own instructions, added to the classifier's prompt |
+| `instructions_file` | none | A Markdown file of your own instructions, added to the classifier's prompt; a relative path is relative to the config file |
 
 Without `auto_mode`, a request Rosetta would have to review gets `400 invalid_request_error` naming `safeguards`, as [Anthropic's gateway guide](https://code.claude.com/docs/en/llm-gateway-protocol#feature-pass-through) specifies. Claude Code then stops asking for the review in that session and denies the calls, unless it was started with `CLAUDE_CODE_AUTO_MODE_SERVER=0` to use its own classifier.
 
@@ -436,7 +437,7 @@ One JSON object per line on stdout, each with `ts`, `level` and `event`. Lines l
 |---------|-----------|------|---------|
 | Level: `debug`, `info`, `warning`, `error` | `log_level` | `--log-level` | `info` |
 | Log `request_completed` too | `log_completed` | `--log-completed` / `--no-log-completed` | off |
-| Add headers to debug events (credentials redacted) | `log_headers` | `--log-headers` / `--no-log-headers` | off |
+| Add headers to debug events (credentials and configured header values redacted) | `log_headers` | `--log-headers` / `--no-log-headers` | off |
 | Add bodies to debug events (capped at 64 KiB) | `log_bodies` | `--log-bodies` / `--no-log-bodies` | off |
 
 Precedence for each: flag > config > default. `log_headers` and `log_bodies` only take effect at `debug`.

@@ -88,9 +88,7 @@ def load_instructions(config: AutoModeConfig) -> Instructions:
     builtin = (
         _load_builtin_rules(config.claude_cli) if config.builtin_rules == "claude_cli" else None
     )
-    operator_file = (
-        Path(config.instructions_file).expanduser() if config.instructions_file else None
-    )
+    operator_file = config.instructions_file
     operator_text = _read_operator_file(operator_file) if operator_file else None
     parts = [BASE_PROMPT, _render_builtin(builtin)]
     if operator_text:

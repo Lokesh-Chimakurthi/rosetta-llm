@@ -319,7 +319,7 @@ async def test_disabled_tls_verification_is_logged_at_startup(fake: FakeUpstream
     assert [(e["event"], e["providers"]) for e in logs] == [("tls_verification_disabled", ["lax"])]
 
 
-async def test_hop_by_hop_fields_are_never_forwarded_even_with_a_wildcard(
+async def test_hop_by_hop_and_credential_fields_are_never_forwarded_even_with_a_wildcard(
     fake: FakeUpstream,
 ) -> None:
     provider = {"format": "openai_chat", "base_url": "https://w.test/v1", "forward_headers": ["*"]}
@@ -332,6 +332,8 @@ async def test_hop_by_hop_fields_are_never_forwarded_even_with_a_wildcard(
         "Connection": "keep-alive, X-Hop",
         "x-hop": "per-connection",
         "expect": "100-continue",
+        "cookie": "session=1",
+        "authorization": "Bearer sk-proxy-client",
         "x-end-to-end": "kept",
     }
     try:
@@ -339,9 +341,12 @@ async def test_hop_by_hop_fields_are_never_forwarded_even_with_a_wildcard(
     finally:
         await client.close()
     sent = fake.requests[-1].headers
-    assert {name: sent.get(name) for name in ("x-hop", "expect", "x-end-to-end")} == {
+    watched = ("x-hop", "expect", "cookie", "authorization", "x-end-to-end")
+    assert {name: sent.get(name) for name in watched} == {
         "x-hop": None,
         "expect": None,
+        "cookie": None,
+        "authorization": None,
         "x-end-to-end": "kept",
     }
     # httpx2 sets its own Connection; the client's never passes through.

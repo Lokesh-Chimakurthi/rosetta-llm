@@ -33,7 +33,8 @@ RENDER_REQUEST: Mapping[Format, RenderRequest] = {
     "openai_responses": or_codec.render_request,
 }
 # Fields a rendered request still needs when neither the client nor a
-# `request_defaults` entry sets them; `Route.request_body` adds them last.
+# `request_defaults` entry sets them; `Route.request_body` merges them below
+# every other layer.
 RENDER_FALLBACKS: Mapping[Format, Mapping[str, Any]] = {
     "anthropic": ac_codec.RENDER_FALLBACKS,
     "openai_chat": {},

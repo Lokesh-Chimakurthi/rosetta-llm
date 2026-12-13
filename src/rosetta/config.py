@@ -73,8 +73,9 @@ HttpUrl = Annotated[str, AfterValidator(_http_url), Field(json_schema_extra={"fo
 ConfigPath = Annotated[Path, Field(strict=False), AfterValidator(_relative_to_config)]
 
 
-# Never forwarded, whatever `forward_headers` says (upstream.py applies it): credentials, cookies, fields
-# the client computes for its own request, and RFC 9110 §7.6.1 hop-by-hop fields.
+# Never forwarded, whatever `forward_headers` says (upstream.py applies it):
+# credentials, cookies, fields the client computes for its own request, and
+# RFC 9110 §7.6.1 hop-by-hop fields.
 NEVER_FORWARDED = frozenset(
     {
         "authorization",

@@ -96,7 +96,8 @@ async def handle(
 
     # Copy and rewrite the model field without mutating the caller's dict.
     upstream_body = {**payload, "model": upstream_name}
-    is_stream = bool(payload.get("stream", False))
+    # Only a JSON true streams; anything else is the upstream's to reject.
+    is_stream = payload.get("stream") is True
     upstream_path = UPSTREAM_PATH[provider.format]
 
     rec.upstream_model = upstream_name

@@ -11,7 +11,10 @@ from collections.abc import Mapping
 from typing import Any
 
 import orjson
+from fastapi import Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from rosetta.config import Format
 from rosetta.observability import request_log
@@ -232,3 +235,59 @@ def _is_context_length(status: int, message: str, code: str | None) -> bool:
     if status not in (400, 413):
         return False
     return code == _CONTEXT_LENGTH_CODE or _CONTEXT_LENGTH_WORDING.search(message) is not None
+
+
+class RequestRejected(Exception):
+    """A request refused before routing; the app renders it in the path's envelope."""
+
+    def __init__(
+        self, status: int, message: str, *, param: str | None = None, log_error: str
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.param = param
+        self.log_error = log_error
+
+
+def _request_format(request: Request) -> Format:
+    return inbound_format_for(request.url.path, request.headers)
+
+
+async def rejected_handler(request: Request, exc: RequestRejected) -> Response:
+    request_log().error = exc.log_error
+    return error_response(_request_format(request), exc.status, exc.message, param=exc.param)
+
+
+async def http_error_handler(request: Request, exc: StarletteHTTPException) -> Response:
+    """Starlette's routing errors (unknown path, wrong method) in the path's envelope."""
+    if exc.status_code == 404:
+        message = f"no endpoint at {request.url.path}; /docs lists the API"
+    elif exc.status_code == 405:
+        message = f"{request.method} is not allowed on {request.url.path}"
+    else:
+        message = exc.detail
+    return error_response(_request_format(request), exc.status_code, message, headers=exc.headers)
+
+
+async def validation_error_handler(request: Request, exc: RequestValidationError) -> Response:
+    """A query or header parameter out of range is a 400, never FastAPI's 422."""
+    request_log().error = "invalid_request"
+    first = exc.errors()[0]
+    loc = [str(part) for part in first.get("loc", ())]
+    # `loc` is (source, name, ...); pydantic's `msg` never contains the input value.
+    name = ".".join(loc[1:]) or "request"
+    source = loc[0] if loc else "request"
+    return error_response(
+        _request_format(request),
+        400,
+        f"{source} parameter '{name}': {first.get('msg', 'is invalid')}",
+        param=name,
+    )
+
+
+async def unhandled_error_handler(request: Request, exc: Exception) -> Response:
+    """500 without exception text; the traceback goes to the server log."""
+    return error_response(
+        _request_format(request), 500, "internal error in Rosetta; the server log has the details"
+    )

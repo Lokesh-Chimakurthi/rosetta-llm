@@ -24,6 +24,8 @@ api_keys_env = ["ROSETTA_API_KEY"]
 allow_unauthenticated = false
 trust_proxy_headers = false
 forwarded_allow_ips = "127.0.0.1"
+# Request bodies above this many bytes get a 413 (default: 32 MiB, Anthropic's limit).
+max_request_bytes = 33554432
 
 # --- Providers: the key is the prefix of model ids, "<provider>/<model>". ---
 

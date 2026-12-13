@@ -6,11 +6,20 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from rosetta import __version__
 from rosetta.auth import AuthMiddleware, ensure_safe_bind
 from rosetta.auto_mode.classifier import Classifier, describe, prepare
 from rosetta.config import Config
+from rosetta.errors import (
+    RequestRejected,
+    http_error_handler,
+    rejected_handler,
+    unhandled_error_handler,
+    validation_error_handler,
+)
 from rosetta.observability import RequestContextMiddleware, get_logger
 from rosetta.routes.chat_completions import router as chat_router
 from rosetta.routes.health import router as health_router
@@ -110,6 +119,13 @@ def create_app(config: Config, *, upstream: UpstreamClient | None = None) -> Fas
         description=_DESCRIPTION,
         redoc_url=None,
         lifespan=lifespan,
+        # Every error a client sees uses its API's envelope, never `{"detail": ...}`.
+        exception_handlers={
+            RequestRejected: rejected_handler,
+            StarletteHTTPException: http_error_handler,
+            RequestValidationError: validation_error_handler,
+            Exception: unhandled_error_handler,
+        },
     )
     app.state.config = config
     app.state.upstream = upstream if upstream is not None else UpstreamClient(config)

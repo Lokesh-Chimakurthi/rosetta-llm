@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -10,21 +9,22 @@ import pytest
 
 from rosetta import __version__
 from rosetta.__main__ import main
+from tests.support import toml
 
 _PROVIDERS: dict[str, Any] = {
     "chat": {
         "format": "openai_chat",
         "base_url": "https://chat.secret-host.test/v1",
         "api_key": "sk-provider-secret",
-        "models": [{"id": "m1"}, {"id": "m2"}],
     },
     "disc": {
         "format": "anthropic",
         "base_url": "https://disc.test/v1",
         "api_key": "sk-provider-secret",
-        "models": ["*"],
+        "discover": True,
     },
 }
+_MODELS: dict[str, Any] = {"chat/m1": {}, "chat/m2": {}}
 
 
 @pytest.fixture
@@ -40,8 +40,8 @@ def served(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
 
 def _config(tmp_path: Path, **overrides: Any) -> str:
-    path = tmp_path / "config.json"
-    path.write_text(json.dumps({"providers": _PROVIDERS, **overrides}))
+    path = tmp_path / "config.toml"
+    path.write_text(toml.dumps({"providers": _PROVIDERS, "models": _MODELS, **overrides}))
     return str(path)
 
 
@@ -168,9 +168,9 @@ def test_check_prints_a_secret_free_summary(
     ("content", "flags", "reason"),
     [
         (None, [], "config file not found"),
-        ("{not json", [], "not valid JSON"),
-        (json.dumps({"providers": {"a/b": _PROVIDERS["chat"]}}), [], "is invalid"),
-        (json.dumps({"providers": _PROVIDERS}), ["--host", "0.0.0.0"], "--allow-unauthenticated"),  # noqa: S104
+        ("[providers\n", [], "not valid TOML"),
+        (toml.dumps({"providers": {"a/b": _PROVIDERS["chat"]}}), [], "is invalid"),
+        (toml.dumps({"providers": _PROVIDERS}), ["--host", "0.0.0.0"], "--allow-unauthenticated"),  # noqa: S104
     ],
 )
 def test_check_exits_2_with_the_reason(
@@ -180,7 +180,7 @@ def test_check_exits_2_with_the_reason(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    path = tmp_path / "config.json"
+    path = tmp_path / "config.toml"
     if content is not None:
         path.write_text(content)
     with pytest.raises(SystemExit) as info:

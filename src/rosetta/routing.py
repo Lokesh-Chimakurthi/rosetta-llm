@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import assert_never
+from typing import Any, assert_never
 
 from rosetta.config import Config, ModelConfig, ProviderConfig
 
@@ -17,8 +17,11 @@ class Route:
     provider: ProviderConfig
     provider_key: str
     upstream_name: str
-    # The provider's `models` entry for this id; None when it lists no such model.
+    # The `[models]` entry for this id; None when the config has none.
     model: ModelConfig | None
+    # The id as the client sent it, and the `<provider>/<model>` it resolved to.
+    requested_id: str
+    canonical_id: str
 
     @property
     def forwards_cache_control(self) -> bool:
@@ -40,37 +43,79 @@ class Route:
             case unreachable:
                 assert_never(unreachable)
 
+    def request_body(self, body: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """The final upstream body of an inference call, and the keys `drop_params` removed.
+
+        Precedence (top level only, right side wins): provider `request_defaults`, model `request_defaults`, the request, provider `request_overrides`, model `request_overrides`. Then every `drop_params` key of either is removed and recorded as `dropped_params`.
+
+        On a translated call `body` is the rendered request, so a field the
+        renderer always sets (Anthropic's `max_tokens`) wins over any default.
+        """
+        provider, model = self.provider, self.model
+        merged = {
+            **provider.request_defaults,
+            **(model.request_defaults if model else {}),
+            **body,
+            **provider.request_overrides,
+            **(model.request_overrides if model else {}),
+        }
+        drop = {*provider.drop_params, *(model.drop_params if model else ())}
+        dropped = sorted(drop & merged.keys())
+        return {key: value for key, value in merged.items() if key not in drop}, dropped
+
+
+class ModelNotFound(ValueError):
+    """No provider serves the requested model id; the message names the remedies."""
+
+
+def _remedy(model_id: str) -> str:
+    return (
+        f"Model '{model_id}' does not resolve to a provider. Send '<provider>/<model>' with a "
+        "provider from the config, add an [aliases] entry for it, or set default_provider "
+        "to route bare model names"
+    )
+
 
 def resolve_model(model_id: str, config: Config) -> Route:
-    """Resolve `<provider>/<model>` to its provider, upstream model name and model entry.
+    """Resolve the model id a client sent to its provider, upstream name and `[models]` entry.
 
-    A `claude-code/` prefix is stripped first; a bare name routes to
-    `default_provider` when one is set. `upstream_name` remaps the model name.
+    Order: strip one leading `claude-code/`; an exact `[aliases]` key is replaced
+    by its target; `<provider>/<model>` splits at the first `/`; a bare id
+    without the `claude-code/` prefix goes to `default_provider`. Any model
+    name is accepted for a known provider: the upstream decides whether it exists.
 
     Raises:
-        ValueError: the id has no provider, names an unknown one, or is empty.
-            The message says how to fix it.
+        ModelNotFound: no provider matches (the caller answers 404).
+        ValueError: the id or its model name is empty (a malformed request).
     """
-    if model_id.startswith(CLAUDE_CODE_GW_PREFIX):
-        inner = model_id[len(CLAUDE_CODE_GW_PREFIX) :]
-        if "/" in inner:
-            return resolve_model(inner, config)
-        raise ValueError(f"Model id '{model_id}' has gateway prefix but no provider/model")
+    requested_id = model_id
+    gateway = model_id.startswith(CLAUDE_CODE_GW_PREFIX)
+    if gateway:
+        model_id = model_id.removeprefix(CLAUDE_CODE_GW_PREFIX)
+    model_id = config.aliases.get(model_id, model_id)
+    if not model_id:
+        raise ValueError(f"Model id '{requested_id}' must be in format '<provider>/<model>'")
     if "/" not in model_id:
-        # Some clients (e.g. OpenAI Codex CLI) strip the provider prefix, so the
-        # operator may name a default provider. An empty id is never routed.
-        if model_id and config.default_provider is not None:
-            return resolve_model(f"{config.default_provider}/{model_id}", config)
-        raise ValueError(
-            f"Model id '{model_id}' must be in format '<provider>/<model>' "
-            "(or set 'default_provider' in config to route bare model names)"
-        )
+        # The model picker only lists `claude-code/<provider>/<model>`, so a
+        # gateway id without a provider is never rerouted.
+        if gateway:
+            raise ModelNotFound(
+                f"Model id '{requested_id}' has gateway prefix but no provider/model. "
+                + _remedy(requested_id)
+            )
+        # Some clients (e.g. OpenAI Codex CLI) strip the provider prefix.
+        if config.default_provider is None:
+            raise ModelNotFound(
+                f"Model id '{requested_id}' must be in format '<provider>/<model>'. "
+                + _remedy(requested_id)
+            )
+        model_id = f"{config.default_provider}/{model_id}"
     provider_key, model_name = model_id.split("/", 1)
     if not model_name:
-        raise ValueError(f"Model id '{model_id}' must be in format '<provider>/<model>'")
+        raise ValueError(f"Model id '{requested_id}' must be in format '<provider>/<model>'")
     provider = config.providers.get(provider_key)
     if provider is None:
-        raise ValueError(f"Unknown provider '{provider_key}'")
-    model = next((m for m in provider.static_models if m.id == model_name), None)
-    upstream_name = model.effective_upstream_name if model else model_name
-    return Route(provider, provider_key, upstream_name, model)
+        raise ModelNotFound(f"Unknown provider '{provider_key}'. " + _remedy(requested_id))
+    model = config.models.get(model_id)
+    upstream_name = (model.upstream_name if model else None) or model_name
+    return Route(provider, provider_key, upstream_name, model, requested_id, model_id)

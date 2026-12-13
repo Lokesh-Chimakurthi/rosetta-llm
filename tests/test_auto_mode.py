@@ -42,25 +42,21 @@ _PROVIDERS: dict[str, Any] = {
         "format": "openai_chat",
         "base_url": "https://abc.test/v1",
         "api_key": "k",
-        "models": [{"id": "m1"}],
     },
     "cls": {
         "format": "openai_chat",
         "base_url": "https://cls.test/v1",
         "api_key": "k",
-        "models": [{"id": "judge"}],
     },
     "anth": {
         "format": "anthropic",
         "base_url": "https://anth.test/v1",
         "api_key": "k",
-        "models": [{"id": "claude"}],
     },
     "mirror": {
         "format": "anthropic",
         "base_url": "https://mirror.test/v1",
         "api_key": "k",
-        "models": [{"id": "glm"}],
         "auto_mode_review": "rosetta",
     },
 }
@@ -717,3 +713,30 @@ def test_unusable_classifier_reply_logs_its_fault(
         fault,
         "end_turn",
     )
+
+
+def test_classifier_calls_carry_the_providers_request_params(fake: FakeUpstream) -> None:
+    fake.add_json("abc", "POST", "/chat/completions", 200, _chat_tool_call())
+    fake.add_json(
+        "cls",
+        "POST",
+        "/chat/completions",
+        200,
+        _classifier_reply(_verdicts(**{_TOOL_ID: {"flagged": False}})),
+    )
+    providers = {
+        **_PROVIDERS,
+        "cls": {
+            **_PROVIDERS["cls"],
+            "request_overrides": {"user": "rosetta-classifier"},
+            "drop_params": ["tool_choice"],
+        },
+    }
+    with _client(fake, {**_CONFIG, "providers": providers}) as c:
+        r = c.post("/v1/messages", json=_messages("abc/m1"), headers={"anthropic-beta": _BETA})
+
+    assert r.status_code == 200
+    [sent] = [req.json() for req in fake.requests if req.provider_key == "cls"]
+    assert sent["user"] == "rosetta-classifier"
+    assert "tool_choice" not in sent
+    assert sent["tools"][0]["function"]["name"] == "submit_verdicts"

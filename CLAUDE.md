@@ -10,7 +10,7 @@ uv run pytest tests/ -q        # run tests
 uv run ruff check src/ tests/  # lint
 uv run ruff format src/ tests/ # format
 uv run pyrefly check           # type-check (strict preset, src + tests)
-uv run python -m rosetta       # start the proxy (reads ~/.rosetta-llm/config.json)
+uv run python -m rosetta       # start the proxy (reads ~/.rosetta-llm/config.toml)
 ```
 
 ## Running
@@ -21,12 +21,12 @@ uvx rosetta-llm
 
 # uv tool (persistent)
 uv tool install rosetta-llm
-rosetta-llm serve --config /path/to/config.json --port 7860   # `serve` is the default command
-rosetta-llm check --config /path/to/config.json               # validate + secret-free summary; exit 2 if serve would refuse
+rosetta-llm serve --config /path/to/config.toml --port 7860   # `serve` is the default command
+rosetta-llm check --config /path/to/config.toml               # validate + secret-free summary; exit 2 if serve would refuse
 rosetta-llm version
 
-# Docker (config must set proxy.api_keys: the container binds 0.0.0.0)
-docker run -p 127.0.0.1:7860:7860 -v ~/.rosetta-llm/config.json:/app/config.json \
+# Docker (config must set proxy.api_keys or api_keys_env: the container binds 0.0.0.0)
+docker run -p 127.0.0.1:7860:7860 -v ~/.rosetta-llm/config.toml:/app/config.toml -e ROSETTA_CONFIG=/app/config.toml \
   ghcr.io/lokesh-chimakurthi/rosetta-llm:latest
 ```
 
@@ -44,9 +44,9 @@ CLI (`__main__.py`, argparse only): `serve` and `check` share `--config/-c`, `--
 
 - **uv project** — always use `uv run <cmd>`, never `.venv/bin/python` directly.
 - **No pydantic-ai** — pure httpx2 async. pydantic-ai's agent abstraction obscures wire-level fidelity.
-- **Upstream seam** — `upstream.py` is the only module that imports httpx2. Everything else uses `UpstreamClient.post/get/stream`, `UpstreamResponse`, `UpstreamStream`, `UpstreamError` (connect/timeout/protocol, message never names the host) and `UpstreamStatusError` (stream status >= 400, raised on enter). Stream requests send `accept-encoding: identity`; all providers share one TLS context (system trust store via truststore).
+- **Upstream seam** — `upstream.py` is the only module that imports httpx2. Everything else uses `UpstreamClient.post/get/stream`, `UpstreamResponse`, `UpstreamStream`, `UpstreamError` (connect/timeout/protocol, message never names the host) and `UpstreamStatusError` (stream status >= 400, raised on enter). Stream requests send `accept-encoding: identity`; one TLS context per distinct `tls` (`verify`, `ca_bundle`) setting, shared across providers (system trust store via truststore unless `ca_bundle` replaces it); per-provider `timeout` and `limits` map onto the client.
 - **No BaseHTTPMiddleware** — blocks SSE streaming. Auth and request-id are pure ASGI middleware.
-- **Dockerfile** — multi-stage build using uv. Project is installed into the venv; CMD uses the `rosetta-llm` CLI. Config is mounted at `/app/config.json` via the `ROSETTA_CONFIG` env var.
+- **Dockerfile** — multi-stage build using uv. Project is installed into the venv; CMD uses the `rosetta-llm` CLI. `ROSETTA_CONFIG` defaults to `/app/config.json` until JSON support is removed; TOML users set it to their mount.
 - **Dockerfile.hf** — Hugging Face Spaces variant. Pulls the GHCR image directly (`FROM ghcr.io/...`) — no clone, no build. Just COPY your config.json in.
 
 ## Claude Code gateway
@@ -56,7 +56,7 @@ When `ANTHROPIC_BASE_URL` points at Rosetta, Claude Code discovers models via `G
 - Models named `claude-*` or `anthropic/*` pass through unchanged.
 - All other models get a `claude-code/` prefix — this bypasses Claude Code's built-in filter (which only shows models starting with `claude` or `anthropic`).
 
-On inference, the `claude-code/` prefix is stripped and the model resolves normally. Session headers (`anthropic-beta`, `anthropic-version`, `x-claude-code-session-id`) are forwarded to every upstream call.
+On inference, the `claude-code/` prefix is stripped and the model resolves normally. `anthropic` providers receive Claude Code's `anthropic-*` headers (`forward_headers` default); other providers receive none unless configured. `x-claude-code-session-id` is logged as `session_id`, not forwarded.
 
 ## Critical invariants
 
@@ -86,11 +86,12 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 - **Server-side state**: a non-null `previous_response_id` or `conversation` refers to state stored on an OpenAI Responses server. Translating it raises a 400 with the remedy instead of answering without the history; same-format requests pass through unparsed.
 
 ### Pipeline
-- **Header forwarding**: `anthropic-beta`, `anthropic-version`, `x-claude-code-session-id` extracted from inbound request and forwarded to every upstream call.
+- **Request parameters**: `Route.request_body` (routing.py) is the one rule for the final inference body (passthrough and translated, after rendering; also the auto mode classifier's calls); `pipeline._with_request_params` records its drops: provider `request_defaults` < model `request_defaults` < request < provider `request_overrides` < model `request_overrides`, top level only; then `drop_params` of both removed and logged as `dropped_params`. Not applied to count_tokens or discovery. `model`/`stream` cannot be set; `model`/`stream`/`messages`/`input` cannot be dropped (load error).
+- **Header forwarding**: the pipeline hands `UpstreamClient` every inbound header; `upstream._Forwarding` is the one rule for what a provider receives: its `forward_headers` patterns (default `["anthropic-*"]` for `anthropic`, `[]` otherwise; case-insensitive, trailing `*` = prefix), never `_NEVER_FORWARDED` (credentials, cookie, client-computed fields, `expect`, RFC 9110 hop-by-hop fields) nor a field the inbound `Connection` names, never a header the provider sets itself. Precedence: credential > `extra_headers` > forwarded > defaults (`anthropic-version: 2023-06-01`, `user-agent`).
 - **Untranslated fields**: top-level request fields a codec doesn't translate land in `raw_extras`, tagged with `raw_extras_format`. `codecs/extras.py::extras_for` is the one rule for what a renderer forwards: everything to the same format, only `_SHARED_FIELDS` (same name and meaning) between Chat and Responses, nothing between Anthropic and either OpenAI format. Strict upstreams reject unknown fields. The pipeline logs dropped names (never values) as `dropped_fields` at debug.
 - **Auto mode review**: Claude Code sends `safeguards` (a `dangerous_tool_use` entry with `classifier_context`) plus a `dangerous-tool-use-*` beta, and from 2.1.319 denies any tool call without a verdict in `safeguard_results`; behind a gateway it no longer falls back to its own classifier. `pipeline._rosetta_reviews` is the one rule for who answers. An `anthropic` provider with `auto_mode_review: "upstream"` (the default) gets the request byte for byte, and its `safeguard_results` are relayed verbatim. Every other route gets verdicts from `auto_mode.classifier_model` (`auto_mode/`); `safeguards` and its beta are stripped before forwarding. Without `auto_mode` such a request is a 400 naming `safeguards`, Anthropic's documented gateway refusal. Never rewrite tool-use ids: verdicts are keyed by them. A classifier failure is an `unavailable` verdict, never `not_flagged`. The classifier answers only through the forced, strict `submit_verdicts` tool call; free text is never parsed for verdicts (models drop closing braces of hand-written nested JSON). The tool schema is static so it never breaks the prompt-cache prefix. The classifier's prompt is Rosetta's base prompt, then Claude Code's built-in rules (`claude auto-mode defaults`, run at startup), then the operator's `instructions_file`. The rules policy comes from Claude Code; Rosetta owns only the base prompt. The transcript mirrors Claude Code's own classifier: user text and tool calls, never tool results or assistant prose.
 - **Prompt-cache breakpoints**: `Route.forwards_cache_control` is the one rule: always for `anthropic`; for `openai_chat` the model entry's `forward_cache_control`, else the provider's (default true; opt out where LiteLLM's Gemini route fails or strict servers reject the field); never for `openai_responses`. Otherwise `_translate` strips them from the IR and logs `cache_control` in `dropped_fields`.
-- **Model resolution**: `<provider_key>/<model_name>` split on first `/`. Optional `upstream_name` per model remaps what we forward. `claude-code/` prefix stripped and re-resolved.
+- **Model resolution** (`routing.resolve_model`, the one rule; returns `Route` with `requested_id` and `canonical_id`): strip one `claude-code/`; an exact `[aliases]` key becomes its target; split `<provider_key>/<model_name>` on the first `/`; a bare id goes to `default_provider` unless it came with `claude-code/`. `upstream_name` from `[models]` remaps what we forward. No match raises `ModelNotFound` → 404 (`not_found_error` / `code: model_not_found`, `param: model`); an unknown provider prefix is never rerouted. Empty ids are a 400.
 - **Provider status**: recorded after each upstream call; exposed via `GET /providers`.
 - **Cancellation**: `request.is_disconnected()` polled in streaming loops; on disconnect, the generator exits, closing the `UpstreamClient.stream` context and its connection.
 
@@ -105,7 +106,7 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 ### Logging
 - `RequestContextMiddleware` owns the per-request `RequestLog` (contextvar, `request_log()`); code sets fields on it instead of logging. `request_started` is emitted once (pipeline after model resolution, else at response start); `request_completed` only with `log_completed`, level by status. `/health` is never logged.
 - Debug adds `upstream_request`/`upstream_response` (from `upstream.py`). Headers and bodies appear only with debug plus `log_headers`/`log_bodies`; bodies come from a pass-through receive tap capped at 64 KiB — never buffer the body. No per-chunk counters or logs.
-- Credential header values are redacted; startup and error messages never contain provider URLs or keys. README "Logging" documents every event and field.
+- Credential header values, and values of a provider's `extra_headers_env` headers, are redacted; startup and error messages never contain provider URLs or keys. README "Logging" documents every event and field.
 
 ### Streaming
 - **Ping injection**: when outbound format is anthropic, `wrap_with_ping()` emits a `ping` event if 15s pass without an upstream event. Uses a producer-task + queue pattern so the source generator is never cancelled mid-await.
@@ -115,41 +116,57 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 
 ### Models endpoint
 - Static models: listed in config, emitted immediately.
-- `["*"]` auto-discover: queries upstream `/models` first, falls back to `/v1/models`. Results cached with per-provider `models_ttl_seconds`. Model entries beside `"*"` configure discovered models (routing reads them) without adding to the list.
+- `discover = true`: queries upstream `/models` first, falls back to `/v1/models`, on a fixed refresh interval. `[models]` entries of a discovering provider configure discovered models (routing reads them) without adding to the list.
 - `display_name` from upstream is preserved when present.
 - Per-provider `asyncio.Lock` prevents concurrent fan-out on cache miss.
 - **Claude Code**: detected via `x-claude-code-session-id` header. Returns models with `claude-code/` prefix for non-Anthropic models so they appear in the picker.
 
-## Config.json shape
+## Config
 
-```json
-{
-  "host": "127.0.0.1",
-  "port": 7860,
-  "proxy": {"api_keys": [], "allow_unauthenticated": false, "trust_proxy_headers": false, "forwarded_allow_ips": "127.0.0.1"},
-  "log_level": "info",
-  "log_completed": false,
-  "log_headers": false,
-  "log_bodies": false,
-  "providers": {
-    "<key>": {
-      "format": "openai_chat | openai_responses | anthropic",
-      "base_url": "https://...",
-      "api_key": "sk-..." or "api_key_env": "ENV_VAR",
-      "extra_headers": {},
-      "extra_headers_env": {},
-      "timeout": {"connect": 30, "read": 600},
-      "models": [{"id": "model-name", "upstream_name": "...", "supports": {...}, "thinking_budget_default": 12288, "forward_cache_control": false}],  // or ["*", {...entries configuring discovered models}]
-      "forward_cache_control": true,
-      "models_ttl_seconds": 300,
-      "auto_mode_review": "upstream | rosetta (anthropic format only)"
-    }
-  },
-  "auto_mode": {"classifier_model": "<provider>/<model>", "timeout_seconds": 30, "max_output_tokens": 4096, "builtin_rules": "claude_cli | none", "claude_cli": "claude", "instructions_file": "~/.rosetta-llm/auto-mode.md"}
-}
+TOML (`tomllib`, no dependency); `config.example.toml` is the reference and `config.schema.json` is generated from `Config` (`tests/test_config.py` fails when it is stale). Path precedence lives in `config.resolve_config_path`: `--config` > `ROSETTA_CONFIG` > `~/.rosetta-llm/config.toml` > `~/.rosetta-llm/config.json` (deprecated).
+
+```toml
+host = "127.0.0.1"
+port = 7860
+log_level = "info"            # log_completed, log_headers, log_bodies: false
+default_provider = "<key>"    # optional: bare model names route here
+
+[proxy]
+api_keys_env = ["ROSETTA_API_KEY"]   # and/or api_keys = [...]; allow_unauthenticated, trust_proxy_headers, forwarded_allow_ips
+
+[providers.<key>]                    # key: ^[A-Za-z0-9_.-]+$, not "claude-code"
+format = "openai_chat"               # | openai_responses | anthropic
+base_url = "https://..."
+api_key_env = "ENV_VAR"              # or api_key; neither = no credential header
+extra_headers = {}
+extra_headers_env = {}               # header -> env var
+discover = false
+forward_headers = ["anthropic-*"]   # the anthropic default; [] for other formats
+request_defaults = {}                # also request_overrides, drop_params; on [models] entries too
+timeout = { connect = 30, read = 600, pool = 10 }   # write defaults to read
+limits = { max_connections = 100, max_keepalive_connections = 20, keepalive_expiry = 5 }
+tls = { verify = true }              # ca_bundle = "<pem>" replaces the trust store
+forward_cache_control = true         # openai_chat only
+auto_mode_review = "upstream"        # anthropic only: upstream | rosetta
+
+[models."<key>/<model>"]             # optional; keyed by the id clients send
+upstream_name = "..."
+supports = { tools = true, vision = true, thinking = true, structured_output = true }
+thinking_budget_default = 12288
+forward_cache_control = false        # openai_chat only
+
+[aliases]
+"<id a client sends>" = "<key>/<model>"   # target is never itself an alias
+
+[auto_mode]
+classifier_model = "<key>/<model>"   # timeout_seconds, max_output_tokens, builtin_rules, claude_cli, instructions_file
 ```
 
-Model id format: `<provider_key>/<model_name>` (e.g., `anthropic/claude-opus-4-7`). Config lives at `~/.rosetta-llm/config.json` by default. Override with `--config` flag or `ROSETTA_CONFIG` env var.
+- Every table is `extra="forbid"`, `strict` (no type coercion; `ca_bundle` alone accepts a string path) and `hide_input_in_errors`; `load_config` raises `ConfigError` naming each failing key by dotted path.
+- Secrets resolve at load (`ProviderConfig.credential`, `.headers`, `ProxyConfig.resolved_api_keys()`); they live in private attributes, so `repr(config)` never shows them. Every named env var must be set and non-empty.
+- Legacy JSON (`.json`/`.jsonc`) is converted by `_convert_legacy` into the same `Config`, warning `config_deprecated` (and `config_field_ignored` for `models_ttl_seconds`). Removed in the next minor release.
+
+Model id format: `<provider_key>/<model_name>` (e.g., `anthropic/claude-opus-4-7`).
 
 ## Tests
 
@@ -158,8 +175,10 @@ Model id format: `<provider_key>/<model_name>` (e.g., `anthropic/claude-opus-4-7
 - `tests/support/contracts.py` — SDK-schema plus lifecycle validators for every wire format (`validate_anthropic_message/stream`, `validate_chat_completion/stream`, `validate_response/responses_stream`); each failure starts with `[<rule>]`.
 - `tests/fixtures/sse/<format>/` — upstream SSE fixtures (text, tool_call, reasoning, error_midstream; anthropic also tool_call_safeguards), each opening with a comment naming the documentation it follows.
 - `tests/test_harness.py` — the harness itself: fixtures pass, targeted mutations fail their named rule, passthrough stays byte-identical under any upstream chunking (hypothesis).
-- `tests/test_upstream.py` — `UpstreamClient` contract: error-status streams, capped error body, stream headers, transport-error kinds without host leakage.
-- `tests/test_e2e.py` — FastAPI TestClient + FakeUpstream: health, models, count_tokens, Chat passthrough, Anthropic→Chat translation, unknown provider 400, upstream-error format matching, auth, stream passthrough, auto mode passthrough (keeps `safeguards`/`safeguard_results`), prompt-cache breakpoints sent to Chat models unless opted out at provider or model level, model entries beside `"*"`.
+- `tests/test_upstream.py` — `UpstreamClient` contract: error-status streams, capped error body, stream headers, credential header only with a key, configured timeouts on each request, `max_connections` and `pool` against a loopback server, transport-error kinds without host leakage.
+- `tests/test_routing.py` — the resolution order table (gateway prefix, aliases, default provider, slashes in model names) and unknown prefixes never rerouted.
+- `tests/test_config.py` — TOML and its legacy-JSON equivalent load equal, unknown keys by dotted path, reference and env-var failures, secrets absent from `repr` and errors, path precedence, schema freshness, the example loads. `tests/support/toml.py` writes TOML for test configs.
+- `tests/test_e2e.py` — FastAPI TestClient + FakeUpstream: health, models, count_tokens, Chat passthrough, Anthropic→Chat translation, unknown model 404 in each inbound envelope, upstream-error format matching, auth, stream passthrough, auto mode passthrough (keeps `safeguards`/`safeguard_results`), prompt-cache breakpoints sent to Chat models unless opted out at provider or model level, `[models]` entries of a discovering provider, header forwarding per provider (`forward_headers`, never-forwarded names, precedence), request parameter merge order and drops (passthrough, translated, streaming).
 - `tests/test_auto_mode.py` — Rosetta's auto mode review end to end: verdicts on translated and `auto_mode_review: "rosetta"` responses (JSON and SSE), what the classifier is sent (no tool results or assistant prose), every failure as `unavailable`, truncated tool calls, the unconfigured 400, built-in rules from a fake `claude` executable, setup errors, logging.
 
 Run with: `uv run pytest tests/ -q`.

@@ -18,7 +18,7 @@ from typing import Annotated, Any, cast
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 
-from rosetta.config import ProviderConfig
+from rosetta.config import Config, ModelConfig, ProviderConfig
 from rosetta.observability import get_logger
 from rosetta.routes.deps import ConfigDep
 from rosetta.routes.schemas import (
@@ -134,9 +134,8 @@ async def _try_fetch(
         return None
 
 
-def _anthropic_capabilities(entry: dict[str, Any], prov: ProviderConfig) -> dict[str, Any]:
+def _anthropic_capabilities(entry: dict[str, Any], mc: ModelConfig | None) -> dict[str, Any]:
     caps: dict[str, Any] = entry.get("capabilities", {}) or {}
-    mc = next((m for m in prov.static_models if m.id == entry["id"]), None)
 
     def _supported(key: str) -> bool:
         if caps.get(key, {}).get("supported") is True:
@@ -177,7 +176,7 @@ def _anthropic_capabilities(entry: dict[str, Any], prov: ProviderConfig) -> dict
 
 
 def _build_snapshot(
-    config: Any, entries_by_provider: dict[str, list[dict[str, Any]]]
+    config: Config, entries_by_provider: dict[str, list[dict[str, Any]]]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Pre-build all response shapes from raw upstream entries. Runs at refresh time only."""
     openai_models: list[dict[str, Any]] = []
@@ -185,18 +184,19 @@ def _build_snapshot(
 
     for key, provider in config.providers.items():
         entries: list[dict[str, Any]] = entries_by_provider.get(key, [])
+        configured = config.provider_models(key)
         if not entries:
             # Static fallback when upstream fetch failed or provider uses static models.
-            if provider.is_auto_discover:
+            if provider.discover:
                 continue
             entries = [
                 {
-                    "id": m.id,
-                    "display_name": m.id,
+                    "id": name,
+                    "display_name": name,
                     "max_tokens": m.thinking_budget_default * 4,
                     "max_input_tokens": 200000,
                 }
-                for m in provider.static_models
+                for name, m in configured.items()
             ]
         for entry in entries:
             caps = entry.get("capabilities", {}) or {}
@@ -211,7 +211,7 @@ def _build_snapshot(
                     "created_at": _pick(entry.get("created_at"), "2000-01-01T00:00:00Z"),
                     "max_input_tokens": _pick(entry.get("max_input_tokens"), 200000),
                     "max_tokens": _pick(entry.get("max_tokens"), 32000),
-                    "capabilities": _anthropic_capabilities(entry, provider),
+                    "capabilities": _anthropic_capabilities(entry, configured.get(entry["id"])),
                 }
             )
 
@@ -256,14 +256,14 @@ def _build_snapshot(
 
 
 async def _fetch_all_providers(
-    config: Any,
+    config: Config,
     upstream: UpstreamClient,
 ) -> dict[str, list[dict[str, Any]]]:
     """Fetch models from all auto-discovery providers in parallel."""
     entries_by_provider: dict[str, list[dict[str, Any]]] = {}
 
     async def _fetch_one(key: str, provider: ProviderConfig) -> None:
-        if provider.is_auto_discover:
+        if provider.discover:
             try:
                 entries = await _try_fetch(upstream, key, "/models") or await _try_fetch(
                     upstream, key, "/v1/models"
@@ -280,7 +280,9 @@ async def _fetch_all_providers(
     return entries_by_provider
 
 
-async def refresh_models(config: Any, upstream: UpstreamClient, snapshot: dict[str, Any]) -> None:
+async def refresh_models(
+    config: Config, upstream: UpstreamClient, snapshot: dict[str, Any]
+) -> None:
     """Fetch from all upstreams and rebuild the in-memory snapshot."""
     log = get_logger()
     started = time.monotonic()
@@ -318,7 +320,7 @@ def _snapshot(
     summary="List models",
     description=(
         "Every routable `<provider>/<model>` id: configured models plus those discovered from "
-        'providers configured with `["*"]`, refreshed in the background. With an '
+        "providers with `discover = true`, refreshed in the background. With an "
         "`anthropic-version` header the reply is an Anthropic model page (`after_id`, "
         "`before_id`, `limit` paginate it), and so is the 401 envelope; otherwise an OpenAI "
         "model list. Claude Code clients get non-Anthropic ids prefixed with `claude-code/` so "

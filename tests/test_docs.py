@@ -15,7 +15,6 @@ _CONFIG: dict[str, Any] = {
             "format": "openai_chat",
             "base_url": "https://chat.test/v1",
             "api_key": "k",
-            "models": [{"id": "m"}],
         },
     },
 }

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx2
 import pytest
+from structlog.testing import capture_logs
 
 from rosetta import __version__
 from rosetta.config import Config
@@ -19,7 +22,6 @@ _CONFIG: dict[str, Any] = {
             "format": "openai_chat",
             "base_url": "https://secret-host.test/v1",
             "api_key": "sk-up",
-            "models": [{"id": "m1"}],
         },
     },
 }
@@ -111,3 +113,222 @@ def test_translated_stream_upstream_error_status_becomes_error_event(
     assert b"event: error" in body
     assert b"Upstream returned 429" in body
     assert b"slow down" in body
+
+
+@pytest.mark.parametrize(
+    ("fmt", "credential", "expected"),
+    [
+        ("openai_chat", {"api_key": "sk-up"}, {"authorization": "Bearer sk-up"}),
+        ("anthropic", {"api_key": "sk-up"}, {"x-api-key": "sk-up"}),
+        ("openai_chat", {}, {}),
+        ("anthropic", {}, {}),
+    ],
+)
+async def test_credential_header_is_sent_only_when_a_key_is_configured(
+    fmt: str, credential: dict[str, str], expected: dict[str, str], fake: FakeUpstream
+) -> None:
+    provider = {"format": fmt, "base_url": "https://local.test/v1", **credential}
+    cfg = Config.model_validate({"providers": {"local": provider}})
+    fake.bind(cfg)
+    fake.add_sse("local", "/messages", b"data: [DONE]\n\n")
+    client = UpstreamClient(cfg, transport=fake)
+    await client.start()
+    try:
+        async with client.stream("local", "/messages", b"{}", {}) as stream:
+            _ = [chunk async for chunk in stream.iter_bytes()]
+    finally:
+        await client.close()
+    sent = fake.requests[-1].headers
+    assert {
+        name: sent[name] for name in ("authorization", "x-api-key") if name in sent
+    } == expected
+
+
+@pytest.mark.parametrize(
+    ("phases", "expected"),
+    [
+        ({"connect": 1, "read": 2}, {"connect": 1, "read": 2, "write": 2, "pool": 10}),
+        (
+            {"connect": 1, "read": 2, "write": 3, "pool": 4},
+            {"connect": 1, "read": 2, "write": 3, "pool": 4},
+        ),
+    ],
+)
+async def test_configured_timeouts_reach_each_request(
+    phases: dict[str, float], expected: dict[str, float], fake: FakeUpstream
+) -> None:
+    provider = {"format": "openai_chat", "base_url": "https://t.test/v1", "timeout": phases}
+    cfg = Config.model_validate({"providers": {"t": provider}})
+    fake.bind(cfg)
+    fake.add_json("t", "POST", "/chat/completions", 200, {})
+    client = UpstreamClient(cfg, transport=fake)
+    await client.start()
+    try:
+        await client.post("t", "/chat/completions", b"{}", {})
+    finally:
+        await client.close()
+    assert fake.requests[-1].timeout == expected
+
+
+async def test_max_connections_and_pool_timeout_reach_the_network_pool() -> None:
+    """With one connection allowed and held, the next request waits `pool` seconds, then fails."""
+    accepted = 0
+    first_arrived = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal accepted
+        accepted += 1
+        await reader.readuntil(b"\r\n\r\n")
+        first_arrived.set()
+        await release.wait()  # hold the connection without answering
+        writer.close()
+
+    server = await asyncio.start_server(hold, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    provider = {
+        "format": "openai_chat",
+        "base_url": f"http://127.0.0.1:{port}/v1",
+        "timeout": {"connect": 5, "read": 30, "pool": 0.05},
+        "limits": {"max_connections": 1},
+    }
+    cfg = Config.model_validate({"providers": {"held": provider}})
+    client = UpstreamClient(cfg)
+    await client.start()
+    first = asyncio.create_task(client.post("held", "/chat/completions", b"{}", {}))
+    try:
+        async with asyncio.timeout(5):
+            await first_arrived.wait()
+            with pytest.raises(UpstreamError) as info:
+                await client.post("held", "/chat/completions", b"{}", {})
+        assert info.value.kind == "timeout"
+        assert accepted == 1
+    finally:
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+        await client.close()
+        release.set()
+        server.close()
+        # wait_closed also waits for open connections, so bound it.
+        async with asyncio.timeout(5):
+            await server.wait_closed()
+
+
+@pytest.mark.parametrize(
+    ("fmt", "extra", "name", "expected"),
+    [
+        ("openai_chat", {"authorization": "Bearer other"}, "authorization", "Bearer sk-up"),
+        ("anthropic", {"X-Api-Key": "other"}, "x-api-key", "sk-up"),
+        ("anthropic", {"Anthropic-Version": "2024-01-01"}, "anthropic-version", "2024-01-01"),
+        ("openai_chat", {"User-Agent": "custom/1"}, "user-agent", "custom/1"),
+    ],
+)
+async def test_credential_beats_extra_headers_beat_defaults_in_any_case(
+    fmt: str, extra: dict[str, str], name: str, expected: str, fake: FakeUpstream
+) -> None:
+    provider = {"format": fmt, "base_url": "https://p.test/v1", "api_key": "sk-up"}
+    cfg = Config.model_validate({"providers": {"p": {**provider, "extra_headers": extra}}})
+    fake.bind(cfg)
+    fake.add_json("p", "POST", "/messages", 200, {})
+    client = UpstreamClient(cfg, transport=fake)
+    await client.start()
+    try:
+        await client.post("p", "/messages", b"{}", {})
+    finally:
+        await client.close()
+    # A header sent twice would arrive as one comma-joined value.
+    assert fake.requests[-1].headers[name] == expected
+
+
+@pytest.mark.parametrize(
+    ("limits", "connections"),
+    [
+        ({}, 1),
+        ({"max_keepalive_connections": 0}, 2),
+        ({"keepalive_expiry": 0}, 2),
+    ],
+)
+async def test_keepalive_limits_decide_whether_a_connection_is_reused(
+    limits: dict[str, float], connections: int
+) -> None:
+    accepted = 0
+
+    async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal accepted
+        accepted += 1
+        try:
+            while True:
+                await reader.readuntil(b"\r\n\r\n")
+                await reader.readexactly(2)  # the b"{}" body
+                writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(answer, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    provider = {
+        "format": "openai_chat",
+        "base_url": f"http://127.0.0.1:{port}/v1",
+        "limits": limits,
+    }
+    client = UpstreamClient(Config.model_validate({"providers": {"local": provider}}))
+    await client.start()
+    try:
+        async with asyncio.timeout(5):
+            for _ in range(2):
+                assert (await client.post("local", "/chat/completions", b"{}", {})).status == 200
+    finally:
+        await client.close()
+        server.close()
+        async with asyncio.timeout(5):
+            await server.wait_closed()
+    assert accepted == connections
+
+
+async def test_disabled_tls_verification_is_logged_at_startup(fake: FakeUpstream) -> None:
+    providers = {
+        "lax": {
+            "format": "openai_chat",
+            "base_url": "https://lax.test/v1",
+            "tls": {"verify": False},
+        },
+        "strict": {"format": "openai_chat", "base_url": "https://strict.test/v1"},
+    }
+    client = UpstreamClient(Config.model_validate({"providers": providers}), transport=fake)
+    with capture_logs() as logs:
+        await client.start()
+    await client.close()
+    assert [(e["event"], e["providers"]) for e in logs] == [("tls_verification_disabled", ["lax"])]
+
+
+async def test_hop_by_hop_fields_are_never_forwarded_even_with_a_wildcard(
+    fake: FakeUpstream,
+) -> None:
+    provider = {"format": "openai_chat", "base_url": "https://w.test/v1", "forward_headers": ["*"]}
+    cfg = Config.model_validate({"providers": {"w": provider}})
+    fake.bind(cfg)
+    fake.add_json("w", "POST", "/chat/completions", 200, {})
+    client = UpstreamClient(cfg, transport=fake)
+    await client.start()
+    inbound = {
+        "Connection": "keep-alive, X-Hop",
+        "x-hop": "per-connection",
+        "expect": "100-continue",
+        "x-end-to-end": "kept",
+    }
+    try:
+        await client.post("w", "/chat/completions", b"{}", inbound)
+    finally:
+        await client.close()
+    sent = fake.requests[-1].headers
+    assert {name: sent.get(name) for name in ("x-hop", "expect", "x-end-to-end")} == {
+        "x-hop": None,
+        "expect": None,
+        "x-end-to-end": "kept",
+    }
+    # httpx2 sets its own Connection; the client's never passes through.
+    assert sent.get("connection") != "keep-alive, X-Hop"

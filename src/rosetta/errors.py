@@ -28,9 +28,18 @@ def inbound_format_for(path: str, headers: Mapping[str, str]) -> Format:
 
 
 def format_error(
-    inbound_format: str, status_code: int, error_type: str, message: str
+    inbound_format: str,
+    status_code: int,
+    error_type: str,
+    message: str,
+    *,
+    code: str | None = None,
+    param: str | None = None,
 ) -> dict[str, Any]:
-    """Produce an error response body matching the inbound endpoint format."""
+    """Produce an error response body matching the inbound endpoint format.
+
+    `code` and `param` exist only in the OpenAI envelope; Anthropic's drops them.
+    """
     if inbound_format == "anthropic":
         return {
             "type": "error",
@@ -40,8 +49,8 @@ def format_error(
         "error": {
             "message": message,
             "type": error_type,
-            "code": None,
-            "param": None,
+            "code": code,
+            "param": param,
         }
     }
 

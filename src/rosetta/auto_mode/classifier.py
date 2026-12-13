@@ -35,7 +35,7 @@ from rosetta.ir.request import (
     ToolCallPart,
 )
 from rosetta.observability import get_logger, sub_request_log
-from rosetta.routing import resolve_model
+from rosetta.routing import Route, resolve_model
 from rosetta.upstream import UpstreamClient, UpstreamError, UpstreamResponse
 
 type UnavailableReason = Literal["timeout", "error", "refused", "input_too_long", "truncated"]
@@ -92,6 +92,8 @@ class ClassifierRoute:
     provider_key: str
     provider_format: Format
     upstream_model: str
+    # Supplies the provider's and model's request parameters.
+    resolved: Route
 
 
 # Static, so the tool definition never breaks the prompt-cache prefix: tools
@@ -159,6 +161,7 @@ def prepare(config: Config, auto_mode: AutoModeConfig) -> tuple[Instructions, Cl
         resolved.provider_key,
         resolved.provider.format,
         resolved.upstream_name,
+        resolved,
     )
     return load_instructions(auto_mode), route
 
@@ -201,7 +204,11 @@ class Classifier:
         """One verdict per call id; never raises for a classifier or provider failure."""
         if not calls:
             return {}
-        body = RENDER_REQUEST[self.route.provider_format](self._request(session, calls))
+        # The provider's request parameters apply here too: a field its gateway
+        # requires is as required for the classifier's calls.
+        body, _ = self.route.resolved.request_body(
+            RENDER_REQUEST[self.route.provider_format](self._request(session, calls))
+        )
         try:
             async with asyncio.timeout(self._timeout_s):
                 with sub_request_log(self.route.upstream_model):

@@ -13,7 +13,15 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, MutableMapping
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Mapping,
+    MutableMapping,
+)
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -39,12 +47,13 @@ BODY_LOG_LIMIT = 64 * 1024
 type Route = Literal["passthrough", "translate"]
 type AutoModeReviewOutcome = Literal["no_tool_calls", "reviewed", "unavailable"]
 
-_STARTED_FIELDS = ("path", "model", "route", "stream")
+_STARTED_FIELDS = ("path", "model", "provider", "route", "stream")
 _COMPLETED_FIELDS = (
     "path",
     "status",
     "duration_ms",
     "model",
+    "provider",
     "route",
     "stream",
     "ttft_ms",
@@ -65,6 +74,7 @@ _COMPLETED_DEBUG_FIELDS = (
     "upstream_status",
     "session_id",
     "dropped_fields",
+    "dropped_params",
 )
 
 
@@ -72,8 +82,14 @@ def ms_since(started: float) -> int:
     return round((time.perf_counter() - started) * 1000)
 
 
-def redact_headers(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
-    return {k.lower(): ("***" if k.lower() in _REDACTED_HEADERS else v) for k, v in headers}
+def redact_headers(
+    headers: Iterable[tuple[str, str]], secret: Collection[str] = ()
+) -> dict[str, str]:
+    """Headers for a log line; credential headers and `secret` (lower-case names) become `***`."""
+    return {
+        k.lower(): ("***" if k.lower() in _REDACTED_HEADERS or k.lower() in secret else v)
+        for k, v in headers
+    }
 
 
 def body_fields(prefix: bytes, size: int) -> dict[str, Any]:
@@ -127,6 +143,7 @@ class RequestLog:
     status: int | None = None
     duration_ms: int | None = None
     model: str | None = None
+    provider: str | None = None
     route: Route | None = None
     stream: bool | None = None
     ttft_ms: int | None = None
@@ -143,6 +160,7 @@ class RequestLog:
     reasoning_tokens: int | None = None
     session_id: str | None = None
     dropped_fields: list[str] | None = None
+    dropped_params: list[str] | None = None
     auto_mode_review: AutoModeReviewOutcome | None = None
     auto_mode_flagged: int | None = None
     auto_mode_review_ms: int | None = None
@@ -236,7 +254,7 @@ def _leading_keys_first(
 
 
 def setup_logging(level: LogLevel) -> None:
-    """Configure structlog once, before the app starts serving requests."""
+    """Configure structlog; called again when the config sets a different level."""
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,

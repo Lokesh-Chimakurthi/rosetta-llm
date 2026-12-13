@@ -24,12 +24,11 @@ _PROVIDERS: dict[str, Any] = {
         "format": "openai_chat",
         "base_url": "https://chat.test/v1",
         "api_key": _PROVIDER_KEY,
-        "models": [{"id": "m"}],
     },
 }
 _LIFECYCLE_EVENTS = frozenset({"startup", "models_refreshed"})
 _BASE = {"ts", "level", "event", "request_id", "path"}
-_ROUTED = _BASE | {"model", "route", "stream"}
+_ROUTED = _BASE | {"model", "provider", "route", "stream"}
 _COMPLETION = {
     "id": "c",
     "object": "chat.completion",
@@ -345,3 +344,31 @@ def test_debug_completion_names_fields_dropped_by_translation(
     completed = mine[-1]
     assert completed["dropped_fields"] == ["cache_control", "context_management", "safeguards"]
     assert "sk-in-body" not in json.dumps(mine)
+
+
+def test_debug_completion_names_params_removed_by_drop_params(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    method, path, kwargs = _CHAT
+    _, mine, _ = _run(
+        "debug",
+        capsys,
+        _fake("ok"),
+        (method, path, {"json": {**kwargs["json"], "top_p": 0.9}}),
+        log_completed=True,
+        providers={"chat": {**_PROVIDERS["chat"], "drop_params": ["user", "top_p"]}},
+    )
+    assert mine[-1]["dropped_params"] == ["top_p"]
+
+
+def test_debug_log_headers_redacts_values_from_extra_headers_env(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GW_TOKEN", "tok-env-secret")
+    provider = {**_PROVIDERS["chat"], "extra_headers_env": {"X-Gw-Token": "GW_TOKEN"}}
+    _, mine, _ = _run(
+        "debug", capsys, _fake("ok"), _CHAT, log_headers=True, providers={"chat": provider}
+    )
+    upstream_request = next(line for line in mine if line["event"] == "upstream_request")
+    assert upstream_request["headers"]["x-gw-token"] == "***"
+    assert "tok-env-secret" not in json.dumps(mine)

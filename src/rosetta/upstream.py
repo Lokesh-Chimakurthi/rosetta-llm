@@ -11,6 +11,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -18,7 +19,7 @@ import httpx2
 import orjson
 
 from rosetta import __version__
-from rosetta.config import Config
+from rosetta.config import Config, TlsConfig
 from rosetta.observability import body_fields, get_logger, ms_since, redact_headers, request_log
 
 type TransportErrorKind = Literal["connect", "timeout", "protocol"]
@@ -26,8 +27,30 @@ type TransportErrorKind = Literal["connect", "timeout", "protocol"]
 # Error bodies on streams are only ever shown to clients as a message; a
 # misbehaving upstream must not make us buffer an unbounded body.
 _STREAM_ERROR_BODY_LIMIT = 1024 * 1024
-_POOL_TIMEOUT_S = 10.0
 _USER_AGENT = f"rosetta/{__version__}"
+# Never forwarded, whatever `forward_headers` says: credentials, cookies, fields
+# the client computes for its own request, and RFC 9110 §7.6.1 hop-by-hop fields.
+_NEVER_FORWARDED = frozenset(
+    {
+        "authorization",
+        "x-api-key",
+        "proxy-authorization",
+        "cookie",
+        "host",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+        "accept-encoding",
+        # 100-continue is negotiated per connection; the client never asks for it.
+        "expect",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+    }
+)
 _KIND_MESSAGE: dict[TransportErrorKind, str] = {
     "connect": "connection failed",
     "timeout": "timed out",
@@ -86,7 +109,9 @@ def _transport_error(provider_key: str, exc: httpx2.RequestError) -> UpstreamErr
     return UpstreamError(provider_key, "protocol")
 
 
-def _log_request(provider_key: str, request: httpx2.Request, *, stream: bool) -> bool:
+def _log_request(
+    provider_key: str, request: httpx2.Request, secret: frozenset[str], *, stream: bool
+) -> bool:
     """Emit `upstream_request` at debug; returns whether debug is on."""
     rec = request_log()
     if not rec.debug:
@@ -99,7 +124,7 @@ def _log_request(provider_key: str, request: httpx2.Request, *, stream: bool) ->
         "body_bytes": len(request.content),
     }
     if rec.log_headers:
-        event["headers"] = redact_headers(request.headers.items())
+        event["headers"] = redact_headers(request.headers.items(), secret)
     if rec.log_bodies:
         event.update(body_fields(request.content, len(request.content)))
     get_logger().debug("upstream_request", **event)
@@ -160,52 +185,121 @@ class UpstreamStream:
         return b"".join(parts)
 
 
+@dataclass(frozen=True, slots=True)
+class _Forwarding:
+    """Which inbound headers one provider receives."""
+
+    exact: frozenset[str]
+    prefixes: tuple[str, ...]
+    # Set by the provider's credential or `extra_headers`, which outrank inbound headers.
+    configured: frozenset[str]
+
+    def select(self, inbound: Mapping[str, str]) -> dict[str, str]:
+        # RFC 9110 §7.6.1: fields named in Connection are hop-by-hop too.
+        connection = next((v for k, v in inbound.items() if k.lower() == "connection"), "")
+        hop_by_hop = {option.strip().lower() for option in connection.split(",")}
+        selected: dict[str, str] = {}
+        for name, value in inbound.items():
+            lower = name.lower()
+            if lower in _NEVER_FORWARDED or lower in self.configured or lower in hop_by_hop:
+                continue
+            if lower in self.exact or lower.startswith(self.prefixes):
+                selected[lower] = value
+        return selected
+
+
+def _forwarding(patterns: tuple[str, ...], configured: Mapping[str, str]) -> _Forwarding:
+    return _Forwarding(
+        exact=frozenset(p for p in patterns if not p.endswith("*")),
+        prefixes=tuple(p.removesuffix("*") for p in patterns if p.endswith("*")),
+        configured=frozenset(name.lower() for name in configured),
+    )
+
+
+def _ssl_context(tls: TlsConfig) -> ssl.SSLContext:
+    if not tls.verify:
+        return httpx2.create_ssl_context(verify=False)
+    if tls.ca_bundle is not None:
+        return ssl.create_default_context(cafile=tls.ca_bundle)
+    return httpx2.create_ssl_context()
+
+
 class UpstreamClient:
     """One pooled HTTP client per provider, created in `start()`.
 
     Args:
         config: Provider connection settings are read from `config.providers`.
         transport: Replaces the network for every provider (tests use an
-            in-memory transport). When set, TLS settings are not used.
+            in-memory transport). When set, TLS settings and connection limits
+            are not used.
     """
 
     def __init__(self, config: Config, transport: httpx2.AsyncBaseTransport | None = None) -> None:
         self._config = config
         self._transport = transport
         self._clients: dict[str, httpx2.AsyncClient] = {}
+        self._forwarding: dict[str, _Forwarding] = {}
+        # Per provider: `extra_headers_env` names, whose values are secrets.
+        self._secret_headers: dict[str, frozenset[str]] = {}
 
     async def start(self) -> None:
-        # One context for all providers: building it loads the trust store,
-        # which is the expensive part of client construction.
-        ssl_context: ssl.SSLContext | None = None
-        if self._transport is None:
-            ssl_context = httpx2.create_ssl_context()
+        # One context per distinct TLS setting: building one loads the trust
+        # store, which is the expensive part of client construction.
+        contexts: dict[tuple[bool, Path | None], ssl.SSLContext] = {}
         for key, prov in self._config.providers.items():
-            headers = dict(prov.extra_headers)
+            # Precedence: credential > extra_headers > forwarded inbound > defaults.
+            # Forwarded headers are per request, so they override the client's
+            # headers; the ones the provider sets itself are never forwarded.
+            # Names are lower-cased first: header names are case-insensitive, and
+            # two spellings of one name would both be sent.
+            configured = {name.lower(): value for name, value in prov.headers.items()}
+            # No key (a local server): send no credential header at all.
+            if prov.credential is not None:
+                if prov.format == "anthropic":
+                    configured["x-api-key"] = prov.credential
+                else:
+                    configured["authorization"] = f"Bearer {prov.credential}"
+            defaults = {"user-agent": _USER_AGENT}
             if prov.format == "anthropic":
-                headers["x-api-key"] = prov.api_key or ""
-                headers.setdefault("anthropic-version", "2023-06-01")
-            else:
-                headers["Authorization"] = f"Bearer {prov.api_key or ''}"
-            headers.setdefault("user-agent", _USER_AGENT)
+                defaults["anthropic-version"] = "2023-06-01"
+            headers = {**defaults, **configured}
+            self._forwarding[key] = _forwarding(prov.forward_header_patterns, configured)
+            self._secret_headers[key] = frozenset(name.lower() for name in prov.extra_headers_env)
 
+            verify: ssl.SSLContext | bool = True
+            if self._transport is None:
+                tls = (prov.tls.verify, prov.tls.ca_bundle)
+                if tls not in contexts:
+                    contexts[tls] = _ssl_context(prov.tls)
+                verify = contexts[tls]
+            limits = prov.limits
             self._clients[key] = httpx2.AsyncClient(
                 base_url=prov.base_url.rstrip("/"),
                 headers=headers,
                 timeout=httpx2.Timeout(
                     connect=prov.timeout.connect,
                     read=prov.timeout.read,
-                    write=prov.timeout.read,
-                    pool=_POOL_TIMEOUT_S,
+                    write=prov.timeout.effective_write,
+                    pool=prov.timeout.pool,
                 ),
-                verify=ssl_context if ssl_context is not None else True,
+                limits=httpx2.Limits(
+                    max_connections=limits.max_connections,
+                    max_keepalive_connections=limits.max_keepalive_connections,
+                    keepalive_expiry=limits.keepalive_expiry,
+                ),
+                verify=verify,
                 transport=self._transport,
             )
+        unverified = [key for key, prov in self._config.providers.items() if not prov.tls.verify]
+        if unverified:
+            get_logger().warning("tls_verification_disabled", providers=unverified)
 
     async def close(self) -> None:
         for client in self._clients.values():
             await client.aclose()
         self._clients.clear()
+        self._forwarding.clear()
+        self._secret_headers.clear()
 
     def _client(self, provider_key: str) -> httpx2.AsyncClient:
         client = self._clients.get(provider_key)
@@ -213,16 +307,26 @@ class UpstreamClient:
             raise ValueError(f"Unknown provider: {provider_key}")
         return client
 
+    def _forwarded(self, provider_key: str, inbound: Mapping[str, str]) -> dict[str, str]:
+        self._client(provider_key)
+        return self._forwarding[provider_key].select(inbound)
+
     async def post(
-        self, provider_key: str, path: str, body: bytes, headers: Mapping[str, str]
+        self, provider_key: str, path: str, body: bytes, inbound_headers: Mapping[str, str]
     ) -> UpstreamResponse:
         """POST a JSON body and read the whole response, whatever its status.
+
+        Args:
+            inbound_headers: The client's request headers; only those the
+                provider's `forward_headers` match are sent.
 
         Raises:
             UpstreamError: on connect, timeout or protocol failure.
         """
+        headers = {**self._forwarded(provider_key, inbound_headers)}
+        headers["content-type"] = "application/json"
         request = self._client(provider_key).build_request(
-            "POST", path, content=body, headers={"content-type": "application/json", **headers}
+            "POST", path, content=body, headers=headers
         )
         return await self._send_and_read(provider_key, request)
 
@@ -251,7 +355,9 @@ class UpstreamClient:
 
     async def _send_and_read(self, provider_key: str, request: httpx2.Request) -> UpstreamResponse:
         client = self._client(provider_key)
-        debug = _log_request(provider_key, request, stream=False)
+        debug = _log_request(
+            provider_key, request, self._secret_headers[provider_key], stream=False
+        )
         started = time.perf_counter()
         try:
             resp = await client.send(request, stream=True)
@@ -267,23 +373,23 @@ class UpstreamClient:
         return result
 
     def stream(
-        self, provider_key: str, path: str, body: bytes, headers: Mapping[str, str]
+        self, provider_key: str, path: str, body: bytes, inbound_headers: Mapping[str, str]
     ) -> AbstractAsyncContextManager[UpstreamStream]:
         """POST a JSON body and open the response as a stream.
 
         Entering sends the request and reads the status and headers; exiting
-        closes the connection.
+        closes the connection. `inbound_headers` are filtered as for `post`.
 
         Raises (on enter):
             UpstreamError: on connect, timeout or protocol failure.
             UpstreamStatusError: when the status is >= 400, carrying at most
                 1 MiB of the error body.
         """
-        return self._open_stream(provider_key, path, body, headers)
+        return self._open_stream(provider_key, path, body, inbound_headers)
 
     @asynccontextmanager
     async def _open_stream(
-        self, provider_key: str, path: str, body: bytes, headers: Mapping[str, str]
+        self, provider_key: str, path: str, body: bytes, inbound_headers: Mapping[str, str]
     ) -> AsyncGenerator[UpstreamStream]:
         client = self._client(provider_key)
         request = client.build_request(
@@ -291,14 +397,16 @@ class UpstreamClient:
             path,
             content=body,
             headers={
+                **self._forwarded(provider_key, inbound_headers),
                 "content-type": "application/json",
                 "accept": "text/event-stream",
                 # iter_bytes() yields raw bytes, so the body must not be compressed.
                 "accept-encoding": "identity",
-                **headers,
             },
         )
-        debug = _log_request(provider_key, request, stream=True)
+        debug = _log_request(
+            provider_key, request, self._secret_headers[provider_key], stream=True
+        )
         started = time.perf_counter()
         try:
             response = await client.send(request, stream=True)

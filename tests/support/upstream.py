@@ -31,6 +31,8 @@ class RecordedRequest:
     path: str
     headers: Mapping[str, str]
     body: bytes
+    # The per-phase timeouts the client attached, as the network transport reads them.
+    timeout: Mapping[str, float | None]
 
     def json(self) -> Any:
         return orjson.loads(self.body)
@@ -171,8 +173,11 @@ class FakeUpstream(httpx2.AsyncBaseTransport):
                 provider_key,
                 request.method,
                 path,
+                # httpx2 joins repeated fields with ", " (RFC 9110 §5.3), so a
+                # header sent twice shows up as one combined value.
                 {k.lower(): v for k, v in request.headers.items()},
                 body,
+                dict(request.extensions.get("timeout", {})),
             )
         )
         canned = self._routes.get((provider_key, request.method, path))

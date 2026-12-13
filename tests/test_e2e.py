@@ -18,15 +18,14 @@ _CONFIG: dict[str, Any] = {
             "format": "openai_chat",
             "base_url": "https://upstream.test/v1",
             "api_key": "sk-up",
-            "models": [{"id": "m1"}],
         },
         "anth": {
             "format": "anthropic",
             "base_url": "https://anth.test/v1",
             "api_key": "sk-up",
-            "models": [{"id": "claude"}],
         },
     },
+    "models": {"abc/m1": {}, "anth/claude": {}},
 }
 
 _CHAT_COMPLETION: dict[str, Any] = {
@@ -134,10 +133,44 @@ def test_anthropic_to_chat_translation(client: TestClient, fake: FakeUpstream) -
     assert body["stop_reason"] == "end_turn"
 
 
-def test_unknown_provider_400(client: TestClient) -> None:
-    r = client.post("/v1/chat/completions", json={"model": "ghost/missing", "messages": []})
-    assert r.status_code == 400
-    assert "error" in r.json()
+_OPENAI_NOT_FOUND = {"type": "invalid_request_error", "code": "model_not_found", "param": "model"}
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "error"),
+    [
+        (
+            "/v1/messages",
+            {"max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
+            {"type": "not_found_error"},
+        ),
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hi"}]},
+            _OPENAI_NOT_FOUND,
+        ),
+        ("/v1/responses", {"input": "hi"}, _OPENAI_NOT_FOUND),
+    ],
+)
+def test_unknown_model_is_404_in_the_inbound_envelope(
+    client: TestClient,
+    fake: FakeUpstream,
+    path: str,
+    body: dict[str, Any],
+    error: dict[str, Any],
+) -> None:
+    r = client.post(path, json={**body, "model": "ghost/missing"})
+    assert r.status_code == 404
+    payload = r.json()
+    message = payload["error"]["message"]
+    anthropic = path == "/v1/messages"
+    expected_error = {**error, "message": message}
+    assert payload == (
+        {"type": "error", "error": expected_error} if anthropic else {"error": expected_error}
+    )
+    for remedy in ("'<provider>/<model>'", "[aliases]", "default_provider"):
+        assert remedy in message
+    assert fake.requests == []
 
 
 def test_upstream_error_passthrough_format(client: TestClient, fake: FakeUpstream) -> None:
@@ -408,7 +441,6 @@ def test_translated_anthropic_stream_is_valid_for_every_upstream_fixture(
                 "format": fmt,
                 "base_url": "https://up.test/v1",
                 "api_key": "sk-up",
-                "models": [{"id": "m"}],
             }
         }
     }
@@ -502,10 +534,11 @@ def _gateway_config(**provider: Any) -> dict[str, Any]:
                 "format": "openai_chat",
                 "base_url": "https://gw.test/v1",
                 "api_key": "sk-up",
-                "models": ["*", {"id": "gemini", "forward_cache_control": False}],
+                "discover": True,
                 **provider,
             }
-        }
+        },
+        "models": {"gw/gemini": {"forward_cache_control": False}},
     }
 
 
@@ -550,10 +583,7 @@ def test_breakpoints_reach_chat_models_by_default() -> None:
         pytest.param("claude-haiku", {"forward_cache_control": False}, id="provider-opted-out"),
         pytest.param(
             "gemini",
-            {
-                "forward_cache_control": True,
-                "models": [{"id": "gemini", "forward_cache_control": False}],
-            },
+            {"forward_cache_control": True},
             id="model-overrides-provider",
         ),
     ],
@@ -628,3 +658,220 @@ def test_chat_stream_from_anthropic_reports_prompt_tokens_from_message_start(
     ]
     usage = next(c["usage"] for c in reversed(chunks) if c.get("usage"))
     assert (usage["prompt_tokens"], usage["completion_tokens"]) == (25, 15)
+
+
+_HEADER_CONFIG: dict[str, Any] = {
+    "providers": {
+        "anth": {"format": "anthropic", "base_url": "https://anth.test/v1", "api_key": "sk-anth"},
+        "chat": {
+            "format": "openai_chat",
+            "base_url": "https://chat.test/v1",
+            "api_key": "sk-chat",
+        },
+        "custom": {
+            "format": "openai_chat",
+            "base_url": "https://custom.test/v1",
+            "api_key": "sk-custom",
+            "forward_headers": ["X-Custom", "x-team-*", "authorization", "cookie"],
+            "extra_headers": {"X-Team-Id": "configured"},
+        },
+    }
+}
+_ANTHROPIC_MESSAGE: dict[str, Any] = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude",
+    "content": [{"type": "text", "text": "hi"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+_INBOUND = {
+    "anthropic-beta": "beta-1",
+    "anthropic-workspace-id": "ws-1",
+    "x-claude-code-session-id": "sess-1",
+    "x-custom": "custom-1",
+    "x-team-a": "team-a",
+    "x-team-id": "inbound",
+    "authorization": "Bearer sk-proxy-client",
+    "cookie": "session=1",
+}
+_WATCHED = (*_INBOUND, "anthropic-version", "x-api-key")
+
+
+def _sent_headers(path: str, model: str, headers: dict[str, str]) -> dict[str, str]:
+    provider = model.split("/", 1)[0]
+    fake = FakeUpstream()
+    upstream_path, reply = (
+        ("/messages", _ANTHROPIC_MESSAGE)
+        if provider == "anth"
+        else ("/chat/completions", _CHAT_COMPLETION)
+    )
+    fake.add_json(provider, "POST", upstream_path, 200, reply)
+    body: dict[str, Any] = {
+        "model": model,
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    with build_client(_HEADER_CONFIG, fake) as client:
+        assert client.post(path, json=body, headers=headers).status_code == 200
+    sent = fake.requests[-1].headers
+    return {name: sent[name] for name in _WATCHED if name in sent}
+
+
+def test_anthropic_provider_receives_anthropic_headers_only() -> None:
+    assert _sent_headers("/v1/messages", "anth/claude", _INBOUND) == {
+        "anthropic-beta": "beta-1",
+        "anthropic-workspace-id": "ws-1",
+        "anthropic-version": "2023-06-01",
+        "x-api-key": "sk-anth",
+    }
+
+
+def test_streaming_requests_forward_the_same_headers() -> None:
+    fake = FakeUpstream()
+    fake.add_sse("anth", "/messages", "text")
+    body: dict[str, Any] = {
+        "model": "anth/claude",
+        "max_tokens": 8,
+        "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    headers = {**_INBOUND, "accept-encoding": "gzip"}
+    with (
+        build_client(_HEADER_CONFIG, fake) as client,
+        client.stream("POST", "/v1/messages", json=body, headers=headers) as r,
+    ):
+        r.read()
+    sent = fake.requests[-1].headers
+    assert {name: sent[name] for name in _WATCHED if name in sent} == {
+        "anthropic-beta": "beta-1",
+        "anthropic-workspace-id": "ws-1",
+        "anthropic-version": "2023-06-01",
+        "x-api-key": "sk-anth",
+    }
+    assert sent["accept-encoding"] == "identity"
+
+
+def test_forwarded_anthropic_version_replaces_the_default() -> None:
+    sent = _sent_headers("/v1/messages", "anth/claude", {"anthropic-version": "2099-01-01"})
+    assert sent["anthropic-version"] == "2099-01-01"
+
+
+def test_openai_provider_receives_no_inbound_headers_by_default() -> None:
+    assert _sent_headers("/v1/chat/completions", "chat/m", _INBOUND) == {
+        "authorization": "Bearer sk-chat"
+    }
+
+
+def test_configured_patterns_forward_but_never_credentials_or_configured_headers() -> None:
+    assert _sent_headers("/v1/chat/completions", "custom/m", _INBOUND) == {
+        "x-custom": "custom-1",
+        "x-team-a": "team-a",
+        "x-team-id": "configured",
+        "authorization": "Bearer sk-custom",
+    }
+
+
+_PARAMS_CONFIG: dict[str, Any] = {
+    "providers": {
+        "gw": {
+            "format": "openai_chat",
+            "base_url": "https://gw.test/v1",
+            "request_defaults": {"seed": 1, "shared": "provider-default"},
+            "request_overrides": {"temperature": 0.1, "provider_forced": True},
+            "drop_params": ["top_p"],
+        }
+    },
+    "models": {
+        "gw/tuned": {
+            "request_defaults": {"shared": "model-default", "model_default": "m"},
+            "request_overrides": {"temperature": 0.2},
+            "drop_params": ["user"],
+        }
+    },
+}
+_CLIENT_PARAMS = {"shared": "client", "temperature": 0.9, "top_p": 0.5, "user": "u-1"}
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        (
+            "gw/tuned",
+            {
+                "seed": 1,
+                "model_default": "m",
+                "shared": "client",
+                "temperature": 0.2,
+                "provider_forced": True,
+            },
+        ),
+        (
+            "gw/plain",
+            {
+                "seed": 1,
+                "shared": "client",
+                "temperature": 0.1,
+                "provider_forced": True,
+                "user": "u-1",
+            },
+        ),
+    ],
+)
+def test_passthrough_body_merges_defaults_request_overrides_then_drops(
+    model: str, expected: dict[str, Any]
+) -> None:
+    fake = FakeUpstream()
+    fake.add_json("gw", "POST", "/chat/completions", 200, _CHAT_COMPLETION)
+    messages = [{"role": "user", "content": "hi"}]
+    with build_client(_PARAMS_CONFIG, fake) as client:
+        body = {"model": model, "messages": messages, **_CLIENT_PARAMS}
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+    sent = fake.requests[-1].json()
+    # ProxyRequest always carries `stream`.
+    assert sent == {
+        "model": model.split("/", 1)[1],
+        "messages": messages,
+        "stream": False,
+        **expected,
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_translated_body_gets_configured_params(stream: bool) -> None:
+    fake = FakeUpstream()
+    if stream:
+        fake.add_sse("gw", "/chat/completions", "text")
+    else:
+        fake.add_json("gw", "POST", "/chat/completions", 200, _CHAT_COMPLETION)
+    body = {
+        "model": "gw/tuned",
+        "max_tokens": 8,
+        "temperature": 0.9,
+        "top_p": 0.5,
+        "stream": stream,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    with build_client(_PARAMS_CONFIG, fake) as client:
+        assert client.post("/v1/messages", json=body).status_code == 200
+    sent = fake.requests[-1].json()
+    assert {
+        k: sent.get(k) for k in ("seed", "model_default", "temperature", "provider_forced")
+    } == {
+        "seed": 1,
+        "model_default": "m",
+        "temperature": 0.2,
+        "provider_forced": True,
+    }
+    assert "top_p" not in sent
+    assert sent.get("stream", False) is stream
+
+
+def test_count_tokens_ignores_configured_params() -> None:
+    fake = FakeUpstream()
+    with build_client(_PARAMS_CONFIG, fake) as client:
+        body = {"model": "gw/tuned", "messages": [{"role": "user", "content": "hi"}]}
+        assert client.post("/v1/messages/count_tokens", json=body).status_code == 200
+    assert fake.requests == []

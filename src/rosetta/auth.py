@@ -14,7 +14,7 @@ from typing import Any
 import orjson
 
 from rosetta.config import Config
-from rosetta.errors import format_error, inbound_format_for
+from rosetta.errors import error_body, inbound_format_for
 
 Receive = Callable[[], Awaitable[dict[str, Any]]]
 Send = Callable[[dict[str, Any]], Awaitable[None]]
@@ -93,8 +93,9 @@ class AuthMiddleware:
             return
 
         fmt = inbound_format_for(scope["path"], headers)
+        # Every envelope says authentication_error here; the Open Responses table alone would say invalid_request.
         body = orjson.dumps(
-            format_error(fmt, 401, "authentication_error", "Invalid or missing API key")
+            error_body(fmt, 401, "Invalid or missing API key", error_type="authentication_error")
         )
         await send(
             {

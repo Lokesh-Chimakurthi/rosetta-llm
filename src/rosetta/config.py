@@ -319,6 +319,8 @@ class ProxyConfig(_Table):
     # Honour X-Forwarded-For/-Proto only from `forwarded_allow_ips`.
     trust_proxy_headers: bool = False
     forwarded_allow_ips: str = "127.0.0.1"
+    # Anthropic's Messages ceiling is 32 MB; larger bodies are a 413 before parsing.
+    max_request_bytes: int = Field(default=33_554_432, gt=0)
 
     _resolved: frozenset[str] = PrivateAttr(default=frozenset())
 

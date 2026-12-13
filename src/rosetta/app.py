@@ -4,13 +4,23 @@ import asyncio
 import contextlib
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from typing import Any, override
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from rosetta import __version__
 from rosetta.auth import AuthMiddleware, ensure_safe_bind
 from rosetta.auto_mode.classifier import Classifier, describe, prepare
 from rosetta.config import Config
+from rosetta.errors import (
+    RequestRejected,
+    http_error_handler,
+    rejected_handler,
+    unhandled_error_handler,
+    validation_error_handler,
+)
 from rosetta.observability import RequestContextMiddleware, get_logger
 from rosetta.routes.chat_completions import router as chat_router
 from rosetta.routes.health import router as health_router
@@ -37,6 +47,22 @@ When the provider speaks the inbound format the body is forwarded verbatim with 
 
 **Authentication**: when proxy API keys are configured, send `Authorization: Bearer <key>` or `x-api-key: <key>`. `/health`, `/docs` and `/openapi.json` never need a key.
 """
+
+
+class _RosettaAPI(FastAPI):
+    @override
+    def openapi(self) -> dict[str, Any]:
+        """FastAPI's schema without its automatic 422: `validation_error_handler` answers 400."""
+        if self.openapi_schema is None:
+            schema = super().openapi()
+            for item in schema.get("paths", {}).values():
+                for operation in item.values():
+                    operation.get("responses", {}).pop("422", None)
+            schemas = schema.get("components", {}).get("schemas", {})
+            schemas.pop("HTTPValidationError", None)
+            schemas.pop("ValidationError", None)
+            self.openapi_schema = schema
+        return self.openapi_schema
 
 
 async def _models_refresh_loop(app: FastAPI, interval: float) -> None:
@@ -104,12 +130,19 @@ def create_app(config: Config, *, upstream: UpstreamClient | None = None) -> Fas
             is `claude_cli`.
     """
     ensure_safe_bind(config)
-    app = FastAPI(
+    app = _RosettaAPI(
         title="Rosetta",
         version=__version__,
         description=_DESCRIPTION,
         redoc_url=None,
         lifespan=lifespan,
+        # Every error a client sees uses its API's envelope, never `{"detail": ...}`.
+        exception_handlers={
+            RequestRejected: rejected_handler,
+            StarletteHTTPException: http_error_handler,
+            RequestValidationError: validation_error_handler,
+            Exception: unhandled_error_handler,
+        },
     )
     app.state.config = config
     app.state.upstream = upstream if upstream is not None else UpstreamClient(config)

@@ -334,6 +334,12 @@
           "title": "Forwarded Allow Ips",
           "type": "string"
         },
+        "max_request_bytes": {
+          "default": 33554432,
+          "exclusiveMinimum": 0,
+          "title": "Max Request Bytes",
+          "type": "integer"
+        },
         "trust_proxy_headers": {
           "default": false,
           "title": "Trust Proxy Headers",

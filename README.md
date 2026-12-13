@@ -125,6 +125,7 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[proxy] allow_unauthenticated` | `false` | Serve a non-loopback host without keys |
 | `[proxy] trust_proxy_headers` | `false` | Honour `X-Forwarded-*` from `forwarded_allow_ips` |
 | `[proxy] forwarded_allow_ips` | `"127.0.0.1"` | Comma-separated IPs trusted for proxy headers |
+| `[proxy] max_request_bytes` | `33554432` (32 MiB, Anthropic's Messages limit) | Larger request bodies are refused with a 413 before parsing |
 | `[providers.<key>] format` | required | `openai_chat`, `openai_responses` or `anthropic` |
 | `[providers.<key>] base_url` | required | Provider root, an `http://` or `https://` URL (checked at load); Rosetta appends `/chat/completions`, `/responses` or `/messages` |
 | `[providers.<key>] api_key` / `api_key_env` | none | The key, or the variable holding it; at most one. With neither, no credential header is sent (local servers) |
@@ -232,6 +233,19 @@ Examples:
 - `abc/kimi-k2.5` — routes to the "abc" provider with model "kimi-k2.5"
 - `openrouter/moonshotai/kimi-k2` — routes to "openrouter" with model "moonshotai/kimi-k2"
 - `claude-code/openai/gpt-5.4` — the picker's form of `openai/gpt-5.4`
+
+## Errors
+
+Every error uses the envelope of the API the endpoint speaks: `{"type": "error", "error": {"type", "message"}, "request_id"}` on `/v1/messages*`, `{"error": {"message", "type", "code", "param"}}` on the OpenAI endpoints. The Anthropic `request_id` is the upstream's `request-id` when it sent one, else Rosetta's `x-request-id`.
+
+- **Request body**: on the inference routes and `/v1/messages/count_tokens`, a body larger than `proxy.max_request_bytes` is a 413 (`request_too_large` on Anthropic), and invalid JSON, a body that is not a JSON object, or a missing, non-string or empty `model` is a 400 (`param: "model"` for the last). Unknown paths are a 404, a wrong method a 405 with `Allow`, an out-of-range query parameter such as `/v1/models?limit=0` a 400, and an unexpected failure a 500 with a generic message; none of them uses FastAPI's `{"detail": ...}`.
+- **Same format as the provider**: the upstream's error status and body are returned byte for byte.
+- **Translated**: the upstream status and its own `error.message` are kept (the first 512 characters of the body when it is not a JSON error envelope); `code` and `param` are copied onto the OpenAI envelope. The `type` follows the status, per [Anthropic's](https://platform.claude.com/docs/en/api/errors#http-errors), OpenAI's and [Open Responses'](https://www.openresponses.org/specification#error-types) tables: for example a 429 is `rate_limit_error`, `rate_limit_error` and `too_many_requests`, a 5xx `api_error` (529 `overloaded_error`), `server_error` and `server_error`.
+- **Context window exceeded**: an upstream 400 or 413 with `code: "context_length_exceeded"`, or whose message mentions the maximum context length, context window, `prompt is too long`, too many tokens, Amazon Bedrock's `Input is too long` or Gemini's `exceeds the maximum number of tokens`, reaches Anthropic clients as a 400 whose message starts `prompt is too long: ` (the wording [Claude Code compacts on](https://code.claude.com/docs/en/claude-apps-gateway-config#upstream-error-messages); added only when the message doesn't already start with it) and OpenAI clients with `code: "context_length_exceeded"` and `param` `messages` (Chat) or `input` (Responses).
+- **Streams**: a `stream: true` request opens the upstream before answering, so an upstream error status reaches the client as that status with a JSON error body (per the rules above), never as HTTP 200 followed by an error event. Only a failure after the stream has started is an in-stream error event.
+- **Response headers**: every response that had an upstream reply, success or error, streamed or not, carries the upstream's `request-id`, `x-should-retry`, `anthropic-ratelimit-*`, `anthropic-priority-*` and `x-ratelimit-*` headers unchanged, its `x-request-id` as `x-upstream-request-id` (Rosetta's own `x-request-id` stays), and `retry-after` as integer seconds, the form [Claude Code reads](https://code.claude.com/docs/en/llm-gateway-protocol#response-headers): an HTTP-date (any of RFC 9110's three forms) becomes the seconds left (at least 0), `retry-after-ms` is rounded up to seconds when `retry-after` is absent, and an unreadable value is dropped. Values above 60 pass through unchanged; Claude Code then stops retrying.
+- **Provider unreachable**: 502 when the connection fails or breaks, 504 when it times out; the message names the provider key, never its URL.
+- **Untranslatable**: a request Rosetta cannot express in the provider's format is a 400, and an upstream reply it cannot translate back is a 502. The message names the direction, or the field and its remedy (for example `previous_response_id`); it never carries exception text.
 
 ## Claude Code Integration
 
@@ -453,7 +467,7 @@ With `log_completed`, each request also logs `request_completed` — at `info` f
 | `status`, `duration_ms` | Status sent and total time |
 | `ttft_ms` | Streams only: time to the first bytes sent |
 | `input_tokens`, `output_tokens`, `stop_reason` | Translated responses only, from the upstream usage and stop reason; `input_tokens` counts every prompt token, cached ones included |
-| `error` | `model_not_found`, `invalid_request`, `auto_mode_unreviewed`, `upstream_connect`, `upstream_timeout`, `upstream_protocol`, `upstream_status`, `translation_error`, or the exception class name |
+| `error` | `model_not_found`, `invalid_request`, `auto_mode_unreviewed`, `upstream_connect`, `upstream_timeout`, `upstream_protocol`, `upstream_status`, `translation_error`, `request_too_large`, or the exception class name |
 | `upstream_status` | With `error`, the status the provider returned |
 | `client_disconnected` | `true` when the client left before the response finished |
 | `auto_mode_review` | When Rosetta reviewed for auto mode: `reviewed`, `unavailable` (a call got no verdict) or `no_tool_calls` |

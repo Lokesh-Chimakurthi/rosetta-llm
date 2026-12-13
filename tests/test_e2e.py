@@ -86,7 +86,7 @@ def test_models_static(client: TestClient) -> None:
 
 
 def test_count_tokens_local(client: TestClient) -> None:
-    body = {"messages": [{"role": "user", "content": "hello world"}]}
+    body = {"model": "abc/m1", "messages": [{"role": "user", "content": "hello world"}]}
     r = client.post("/v1/messages/count_tokens", json=body)
     assert r.status_code == 200
     assert r.json()["input_tokens"] >= 1
@@ -167,7 +167,9 @@ def test_unknown_model_is_404_in_the_inbound_envelope(
     anthropic = path == "/v1/messages"
     expected_error = {**error, "message": message}
     assert payload == (
-        {"type": "error", "error": expected_error} if anthropic else {"error": expected_error}
+        {"type": "error", "error": expected_error, "request_id": r.headers["x-request-id"]}
+        if anthropic
+        else {"error": expected_error}
     )
     for remedy in ("'<provider>/<model>'", "[aliases]", "default_provider"):
         assert remedy in message
@@ -892,13 +894,7 @@ def test_passthrough_body_merges_defaults_request_overrides_then_drops(
         body = {"model": model, "messages": messages, **_CLIENT_PARAMS}
         assert client.post("/v1/chat/completions", json=body).status_code == 200
     sent = fake.requests[-1].json()
-    # ProxyRequest always carries `stream`.
-    assert sent == {
-        "model": model.split("/", 1)[1],
-        "messages": messages,
-        "stream": False,
-        **expected,
-    }
+    assert sent == {"model": model.split("/", 1)[1], "messages": messages, **expected}
 
 
 @pytest.mark.parametrize("stream", [False, True])

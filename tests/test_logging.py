@@ -147,7 +147,7 @@ def test_info_logs_only_request_started_by_default(
             ("POST", "/v1/messages", {"json": _MESSAGES}),
             "error",
             {"error"},
-            {"status": 502, "error": "upstream_timeout"},
+            {"status": 504, "error": "upstream_timeout"},
         ),
     ],
     ids=["passthrough", "translated-stream", "upstream-429", "upstream-timeout"],

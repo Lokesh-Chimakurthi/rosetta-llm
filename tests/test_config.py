@@ -218,6 +218,25 @@ def test_invalid_key_or_value_is_rejected_by_its_dotted_path(
             "models.'r/m': forward_cache_control applies only to 'openai_chat' providers",
         ),
         (
+            {"providers": {"p": {**_CHAT, "forward_headers": ["x-team-*", "Cookie"]}}},
+            "providers.p: forward_headers: ['Cookie'] are never forwarded",
+        ),
+        (
+            {
+                "providers": {
+                    "p": {**_CHAT, "request_overrides": {"seed": 1}, "drop_params": ["seed"]}
+                }
+            },
+            "providers.p: drop_params removes 'seed', which request_overrides sets",
+        ),
+        (
+            {
+                "providers": {"p": _CHAT},
+                "models": {"p/m": {"request_defaults": {"user": "u"}, "drop_params": ["user"]}},
+            },
+            "models.\"p/m\": drop_params removes 'user', which request_defaults sets",
+        ),
+        (
             {"providers": {"a": {**_CHAT, "format": "anthropic", "forward_cache_control": True}}},
             "providers.a: forward_cache_control applies only to 'openai_chat' providers",
         ),

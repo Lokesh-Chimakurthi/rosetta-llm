@@ -72,6 +72,31 @@ HttpUrl = Annotated[str, AfterValidator(_http_url), Field(json_schema_extra={"fo
 ConfigPath = Annotated[Path, Field(strict=False), AfterValidator(_relative_to_config)]
 
 
+# Never forwarded, whatever `forward_headers` says (upstream.py applies it): credentials, cookies, fields
+# the client computes for its own request, and RFC 9110 §7.6.1 hop-by-hop fields.
+NEVER_FORWARDED = frozenset(
+    {
+        "authorization",
+        "x-api-key",
+        "proxy-authorization",
+        "cookie",
+        "host",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+        "accept-encoding",
+        # 100-continue is negotiated per connection; the client never asks for it.
+        "expect",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+    }
+)
+
+
 class ConfigError(Exception):
     """The config file cannot be parsed or is invalid; the message says where and why."""
 
@@ -122,6 +147,11 @@ class _RequestParams(_Table):
         problems += [
             f"drop_params cannot drop {key!r}"
             for key in sorted(_UNDROPPABLE_PARAMS & set(self.drop_params))
+        ]
+        problems += [
+            f"drop_params removes {key!r}, which {table} sets; remove one"
+            for table in ("request_defaults", "request_overrides")
+            for key in sorted(set(self.drop_params) & getattr(self, table).keys())
         ]
         if problems:
             raise ValueError("; ".join(problems))
@@ -227,6 +257,20 @@ class ProviderConfig(_RequestParams):
                 "forward_cache_control applies only to 'openai_chat' providers; remove it "
                 "(anthropic providers always forward cache_control, openai_responses has "
                 "no such field)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_forward_headers(self) -> ProviderConfig:
+        never = sorted(
+            pattern
+            for pattern in self.forward_headers or ()
+            if not pattern.endswith("*") and pattern.lower() in NEVER_FORWARDED
+        )
+        if never:
+            raise ValueError(
+                f"forward_headers: {never} are never forwarded (credentials, cookies, fields "
+                "the client computes, hop-by-hop fields); remove them"
             )
         return self
 

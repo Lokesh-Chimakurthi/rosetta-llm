@@ -19,7 +19,7 @@ import httpx2
 import orjson
 
 from rosetta import __version__
-from rosetta.config import Config, TlsConfig
+from rosetta.config import NEVER_FORWARDED, Config, TlsConfig
 from rosetta.observability import body_fields, get_logger, ms_since, redact_headers, request_log
 
 type TransportErrorKind = Literal["connect", "timeout", "protocol"]
@@ -28,29 +28,6 @@ type TransportErrorKind = Literal["connect", "timeout", "protocol"]
 # misbehaving upstream must not make us buffer an unbounded body.
 _STREAM_ERROR_BODY_LIMIT = 1024 * 1024
 _USER_AGENT = f"rosetta/{__version__}"
-# Never forwarded, whatever `forward_headers` says: credentials, cookies, fields
-# the client computes for its own request, and RFC 9110 §7.6.1 hop-by-hop fields.
-_NEVER_FORWARDED = frozenset(
-    {
-        "authorization",
-        "x-api-key",
-        "proxy-authorization",
-        "cookie",
-        "host",
-        "content-length",
-        "content-encoding",
-        "transfer-encoding",
-        "accept-encoding",
-        # 100-continue is negotiated per connection; the client never asks for it.
-        "expect",
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "upgrade",
-    }
-)
 _KIND_MESSAGE: dict[TransportErrorKind, str] = {
     "connect": "connection failed",
     "timeout": "timed out",
@@ -201,7 +178,7 @@ class _Forwarding:
         selected: dict[str, str] = {}
         for name, value in inbound.items():
             lower = name.lower()
-            if lower in _NEVER_FORWARDED or lower in self.configured or lower in hop_by_hop:
+            if lower in NEVER_FORWARDED or lower in self.configured or lower in hop_by_hop:
                 continue
             if lower in self.exact or lower.startswith(self.prefixes):
                 selected[lower] = value

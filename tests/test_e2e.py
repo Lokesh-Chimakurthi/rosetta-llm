@@ -700,7 +700,7 @@ _HEADER_CONFIG: dict[str, Any] = {
             "format": "openai_chat",
             "base_url": "https://custom.test/v1",
             "api_key": "sk-custom",
-            "forward_headers": ["X-Custom", "x-team-*", "authorization", "cookie"],
+            "forward_headers": ["X-Custom", "x-team-*"],
             "extra_headers": {"X-Team-Id": "configured"},
         },
     }

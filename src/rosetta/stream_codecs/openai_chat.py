@@ -10,6 +10,7 @@ from typing import Any
 
 import orjson
 
+from rosetta import usage as usage_rules
 from rosetta.ir.events import (
     CanonicalStreamEvent,
     ErrorEvent,
@@ -25,28 +26,6 @@ from rosetta.ir.response import StopInfo, Usage
 from rosetta.sse import OutboundEvent, sse_events
 from rosetta.stop_reasons import from_chat, to_chat
 from rosetta.stream_codecs import RenderOptions, encoded
-
-
-def _usage(usage_data: dict[str, Any]) -> Usage:
-    """IR usage holding only the fields this chunk reports.
-
-    `ensure_terminal` merges usage per field, so a later usage-only chunk can
-    add cache or reasoning detail to totals the finish chunk carried.
-    """
-    prompt_details = usage_data.get("prompt_tokens_details") or {}
-    completion_details = usage_data.get("completion_tokens_details") or {}
-    reported: dict[str, int] = {}
-    if "prompt_tokens" in usage_data:
-        reported["input_tokens"] = int(usage_data["prompt_tokens"] or 0)
-    if "completion_tokens" in usage_data:
-        reported["output_tokens"] = int(usage_data["completion_tokens"] or 0)
-    if "cached_tokens" in prompt_details:
-        reported["cache_read_input_tokens"] = int(prompt_details["cached_tokens"] or 0)
-    if "cache_write_tokens" in prompt_details:
-        reported["cache_creation_input_tokens"] = int(prompt_details["cache_write_tokens"] or 0)
-    if "reasoning_tokens" in completion_details:
-        reported["reasoning_tokens"] = int(completion_details["reasoning_tokens"] or 0)
-    return Usage(**reported)
 
 
 async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEvent]:
@@ -98,7 +77,7 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
         # include_usage), the finish chunk, or one holding an empty delta (LiteLLM).
         usage_data = data.get("usage")
         if isinstance(usage_data, dict) and usage_data:
-            yield MessageDeltaEvent(usage=_usage(usage_data))
+            yield MessageDeltaEvent(usage=usage_rules.from_chat(usage_data))
 
         choices = data.get("choices") or []
         if not choices:
@@ -155,14 +134,6 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             yield MessageDeltaEvent(
                 stop=StopInfo(reason=from_chat(finish, has_tool_calls=saw_tool_call), raw=finish)
             )
-
-
-def _usage_payload(usage: Usage) -> dict[str, Any]:
-    return {
-        "prompt_tokens": usage.input_tokens,
-        "completion_tokens": usage.output_tokens,
-        "total_tokens": usage.input_tokens + usage.output_tokens,
-    }
 
 
 def render(
@@ -245,7 +216,7 @@ async def render_events(
         elif isinstance(event, MessageStopEvent):
             yield chunk([{"index": 0, "delta": {}, "finish_reason": finish}])
             if options.include_usage:
-                yield chunk([], usage=_usage_payload(usage))
+                yield chunk([], usage=usage_rules.to_chat(usage))
             yield OutboundEvent(None, "[DONE]")
         elif isinstance(event, ErrorEvent):
             yield OutboundEvent(

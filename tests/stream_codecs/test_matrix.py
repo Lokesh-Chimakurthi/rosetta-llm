@@ -378,6 +378,14 @@ def test_chat_clients_get_the_usage_chunk_only_when_they_ask(include_usage: bool
     with_usage = [c["usage"] for c in chunks if c.get("usage")]
     if include_usage:
         # anthropic/text.sse: input_tokens 25 in message_start, output_tokens 15 at the end.
-        assert with_usage == [{"prompt_tokens": 25, "completion_tokens": 15, "total_tokens": 40}]
+        assert with_usage == [
+            {
+                "prompt_tokens": 25,
+                "completion_tokens": 15,
+                "total_tokens": 40,
+                "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": 0},
+            }
+        ]
     else:
         assert with_usage == []

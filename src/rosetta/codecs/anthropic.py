@@ -12,6 +12,7 @@ from typing import Any
 
 import orjson
 
+from rosetta import usage as usage_rules
 from rosetta.codecs.extras import extras_for
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.request import (
@@ -30,7 +31,7 @@ from rosetta.ir.request import (
     ToolCallPart,
     ToolResultPart,
 )
-from rosetta.ir.response import CanonicalResponse, StopInfo, Usage
+from rosetta.ir.response import CanonicalResponse, StopInfo
 from rosetta.stop_reasons import from_anthropic, to_anthropic
 
 # Anthropic requires max_tokens. `Route.request_body` adds this below the
@@ -55,25 +56,6 @@ _REQUEST_TOP_LEVEL_KEYS = frozenset(
         "metadata",
     }
 )
-
-
-def parse_usage(usage: Mapping[str, Any]) -> Usage:
-    """IR usage from an Anthropic `usage` object, whose `input_tokens` excludes the cache."""
-    read = int(usage.get("cache_read_input_tokens", 0) or 0)
-    creation = int(usage.get("cache_creation_input_tokens", 0) or 0)
-    return Usage(
-        input_tokens=int(usage.get("input_tokens", 0) or 0) + read + creation,
-        output_tokens=int(usage.get("output_tokens", 0) or 0),
-        cache_read_input_tokens=read,
-        cache_creation_input_tokens=creation,
-    )
-
-
-def uncached_input_tokens(usage: Usage) -> int:
-    """Anthropic's `input_tokens`: prompt tokens neither read from nor written to the cache."""
-    return max(
-        usage.input_tokens - usage.cache_read_input_tokens - usage.cache_creation_input_tokens, 0
-    )
 
 
 def _decode_signature(signature: str) -> tuple[str, str]:
@@ -483,7 +465,7 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
                 raw=stop_reason,
                 stop_sequence=payload.get("stop_sequence"),
             ),
-            usage=parse_usage(usage_data),
+            usage=usage_rules.from_anthropic(usage_data),
         ),
         payload,
     )
@@ -500,10 +482,5 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
         "content": content,
         "stop_reason": to_anthropic(ir.stop.reason),
         "stop_sequence": ir.stop.stop_sequence,
-        "usage": {
-            "input_tokens": uncached_input_tokens(ir.usage),
-            "output_tokens": ir.usage.output_tokens,
-            "cache_read_input_tokens": ir.usage.cache_read_input_tokens,
-            "cache_creation_input_tokens": ir.usage.cache_creation_input_tokens,
-        },
+        "usage": usage_rules.to_anthropic(ir.usage),
     }

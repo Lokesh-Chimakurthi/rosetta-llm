@@ -76,7 +76,7 @@ async def test_anthropic_render_single_terminal_delta_with_cache_fields() -> Non
     # Anthropic semantics: 10 - 7 cached = 3 non-cached input tokens.
     assert payload["usage"]["input_tokens"] == 3
     assert payload["usage"]["cache_read_input_tokens"] == 7
-    assert "cache_creation_input_tokens" not in payload["usage"]
+    assert payload["usage"]["cache_creation_input_tokens"] == 0
     assert payload["delta"]["stop_reason"] == "end_turn"
 
 

@@ -11,6 +11,7 @@ import time
 import uuid
 from typing import Any, Literal
 
+from rosetta import usage as usage_rules
 from rosetta.codecs.extras import extras_for
 from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
 from rosetta.ir.helpers import with_raw
@@ -29,7 +30,7 @@ from rosetta.ir.request import (
     ToolCallPart,
     ToolResultPart,
 )
-from rosetta.ir.response import CanonicalResponse, StopInfo, Usage
+from rosetta.ir.response import CanonicalResponse, StopInfo
 from rosetta.stop_reasons import from_responses, to_responses
 
 _REQUEST_TOP_LEVEL_KEYS = frozenset(
@@ -525,9 +526,7 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
         error = payload.get("error") or {}
         raise UpstreamFailed(str(error.get("message") or f"upstream response {status}"))
 
-    usage_data = payload.get("usage", {}) or {}
-    in_details = usage_data.get("input_tokens_details", {}) or {}
-    out_details = usage_data.get("output_tokens_details", {}) or {}
+    usage_data = payload.get("usage")
 
     return with_raw(
         CanonicalResponse(
@@ -535,13 +534,7 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
             model=payload.get("model", ""),
             output_messages=output_messages,
             stop=StopInfo(reason=reason, raw=status),
-            usage=Usage(
-                input_tokens=int(usage_data.get("input_tokens", 0) or 0),
-                output_tokens=int(usage_data.get("output_tokens", 0) or 0),
-                cache_read_input_tokens=int(in_details.get("cached_tokens", 0) or 0),
-                cache_creation_input_tokens=int(in_details.get("cache_write_tokens", 0) or 0),
-                reasoning_tokens=int(out_details.get("reasoning_tokens", 0) or 0),
-            ),
+            usage=usage_rules.from_responses(usage_data if isinstance(usage_data, dict) else {}),
         ),
         payload,
     )
@@ -600,32 +593,5 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
         "status": status,
         **({"incomplete_details": {"reason": incomplete_reason}} if incomplete_reason else {}),
         "output": output,
-        "usage": {
-            "input_tokens": ir.usage.input_tokens,
-            "output_tokens": ir.usage.output_tokens,
-            "total_tokens": ir.usage.input_tokens + ir.usage.output_tokens,
-            **(
-                {
-                    "input_tokens_details": {
-                        **(
-                            {"cached_tokens": ir.usage.cache_read_input_tokens}
-                            if ir.usage.cache_read_input_tokens
-                            else {}
-                        ),
-                        **(
-                            {"cache_write_tokens": ir.usage.cache_creation_input_tokens}
-                            if ir.usage.cache_creation_input_tokens
-                            else {}
-                        ),
-                    }
-                }
-                if ir.usage.cache_read_input_tokens or ir.usage.cache_creation_input_tokens
-                else {}
-            ),
-            **(
-                {"output_tokens_details": {"reasoning_tokens": ir.usage.reasoning_tokens}}
-                if ir.usage.reasoning_tokens
-                else {}
-            ),
-        },
+        "usage": usage_rules.to_responses(ir.usage),
     }

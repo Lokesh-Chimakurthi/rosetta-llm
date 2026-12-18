@@ -9,6 +9,7 @@ from typing import Any
 
 import orjson
 
+from rosetta import usage as usage_rules
 from rosetta.ir.events import (
     UNSTARTED_PART,
     CanonicalStreamEvent,
@@ -148,9 +149,7 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
 
         elif evt_type in ("response.completed", "response.incomplete"):
             resp = data.get("response", {}) or {}
-            usage_data = resp.get("usage", {}) or {}
-            in_details = usage_data.get("input_tokens_details", {}) or {}
-            out_details = usage_data.get("output_tokens_details", {}) or {}
+            usage_data = resp.get("usage")
             status = resp.get("status") or evt_type.removeprefix("response.")
             reason = from_responses(
                 status,
@@ -163,12 +162,9 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             yield with_raw(
                 MessageDeltaEvent(
                     stop=StopInfo(reason=reason, raw=status),
-                    usage=Usage(
-                        input_tokens=int(usage_data.get("input_tokens", 0) or 0),
-                        output_tokens=int(usage_data.get("output_tokens", 0) or 0),
-                        cache_read_input_tokens=int(in_details.get("cached_tokens", 0) or 0),
-                        reasoning_tokens=int(out_details.get("reasoning_tokens", 0) or 0),
-                    ),
+                    usage=usage_rules.from_responses(usage_data)
+                    if isinstance(usage_data, dict)
+                    else None,
                 ),
                 data,
             )
@@ -292,7 +288,6 @@ async def render_events(
             if event.stop is None:
                 continue
             status, incomplete_reason = to_responses(event.stop.reason)
-            usage = event.usage
             yield _event(
                 {
                     "type": f"response.{status}",
@@ -306,13 +301,7 @@ async def render_events(
                             if incomplete_reason
                             else {}
                         ),
-                        "usage": {
-                            "input_tokens": usage.input_tokens if usage else 0,
-                            "output_tokens": usage.output_tokens if usage else 0,
-                            "total_tokens": (usage.input_tokens + usage.output_tokens)
-                            if usage
-                            else 0,
-                        },
+                        "usage": usage_rules.to_responses(event.usage or Usage()),
                     },
                 }
             )

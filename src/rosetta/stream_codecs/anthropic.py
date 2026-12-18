@@ -16,7 +16,7 @@ from typing import Any
 
 import orjson
 
-from rosetta.codecs.anthropic import parse_usage, uncached_input_tokens
+from rosetta import usage as usage_rules
 from rosetta.ir.events import (
     UNSTARTED_PART,
     CanonicalStreamEvent,
@@ -114,7 +114,8 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
                 if isinstance(stop_reason, str) and stop_reason
                 else None
             )
-            yield MessageDeltaEvent(stop=stop, usage=parse_usage({**start_usage, **reported}))
+            usage = usage_rules.from_anthropic({**start_usage, **reported})
+            yield MessageDeltaEvent(stop=stop, usage=usage)
         elif evt == "message_stop":
             yield MessageStopEvent()
         elif evt == "ping":
@@ -144,27 +145,13 @@ _DELTA_TYPE_MAP = {
 
 
 def _message_delta_payload(event: MessageDeltaEvent) -> dict[str, Any]:
-    """Build the wire payload for the single terminal message_delta.
-
-    Anthropic semantics conversion happens here: the IR's input_tokens is
-    OpenAI-style (includes cached + cache-written tokens), Anthropic's
-    excludes them. Cache fields are omitted when zero, matching real Anthropic.
-    """
     delta_data: dict[str, Any] = {}
     if event.stop:
         delta_data["stop_reason"] = to_anthropic(event.stop.reason)
         delta_data["stop_sequence"] = event.stop.stop_sequence
     # An upstream that reported no usage still gets the counts Anthropic clients read.
-    u = event.usage or Usage()
-    usage_data: dict[str, Any] = {
-        "input_tokens": uncached_input_tokens(u),
-        "output_tokens": u.output_tokens,
-    }
-    if u.cache_read_input_tokens:
-        usage_data["cache_read_input_tokens"] = u.cache_read_input_tokens
-    if u.cache_creation_input_tokens:
-        usage_data["cache_creation_input_tokens"] = u.cache_creation_input_tokens
-    return {"type": "message_delta", "delta": delta_data, "usage": usage_data}
+    usage = usage_rules.to_anthropic(event.usage or Usage())
+    return {"type": "message_delta", "delta": delta_data, "usage": usage}
 
 
 def render(

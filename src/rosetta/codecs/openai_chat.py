@@ -6,6 +6,7 @@ import time
 import uuid
 from typing import Any
 
+from rosetta import usage as usage_rules
 from rosetta.codecs.extras import extras_for
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.request import (
@@ -23,7 +24,7 @@ from rosetta.ir.request import (
     ToolCallPart,
     ToolResultPart,
 )
-from rosetta.ir.response import CanonicalResponse, StopInfo, Usage
+from rosetta.ir.response import CanonicalResponse, StopInfo
 from rosetta.stop_reasons import from_chat, to_chat
 
 _REQUEST_TOP_LEVEL_KEYS = frozenset(
@@ -456,9 +457,7 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
     output_messages = [Message(role="assistant", parts=parts)] if parts else []
 
     finish = choice.get("finish_reason", "") or ""
-    usage_data = payload.get("usage", {}) or {}
-    prompt_details = usage_data.get("prompt_tokens_details", {}) or {}
-    completion_details = usage_data.get("completion_tokens_details", {}) or {}
+    usage_data = payload.get("usage")
 
     return with_raw(
         CanonicalResponse(
@@ -468,13 +467,7 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
             stop=StopInfo(
                 reason=from_chat(finish, has_tool_calls=bool(msg.get("tool_calls"))), raw=finish
             ),
-            usage=Usage(
-                input_tokens=int(usage_data.get("prompt_tokens", 0) or 0),
-                output_tokens=int(usage_data.get("completion_tokens", 0) or 0),
-                cache_read_input_tokens=int(prompt_details.get("cached_tokens", 0) or 0),
-                cache_creation_input_tokens=int(prompt_details.get("cache_write_tokens", 0) or 0),
-                reasoning_tokens=int(completion_details.get("reasoning_tokens", 0) or 0),
-            ),
+            usage=usage_rules.from_chat(usage_data if isinstance(usage_data, dict) else {}),
         ),
         payload,
     )
@@ -527,34 +520,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
                 "finish_reason": to_chat(ir.stop.reason),
             }
         ],
-        "usage": {
-            "prompt_tokens": ir.usage.input_tokens,
-            "completion_tokens": ir.usage.output_tokens,
-            "total_tokens": ir.usage.input_tokens + ir.usage.output_tokens,
-            **(
-                {
-                    "prompt_tokens_details": {
-                        **(
-                            {"cached_tokens": ir.usage.cache_read_input_tokens}
-                            if ir.usage.cache_read_input_tokens
-                            else {}
-                        ),
-                        **(
-                            {"cache_write_tokens": ir.usage.cache_creation_input_tokens}
-                            if ir.usage.cache_creation_input_tokens
-                            else {}
-                        ),
-                    }
-                }
-                if ir.usage.cache_read_input_tokens or ir.usage.cache_creation_input_tokens
-                else {}
-            ),
-            **(
-                {"completion_tokens_details": {"reasoning_tokens": ir.usage.reasoning_tokens}}
-                if ir.usage.reasoning_tokens
-                else {}
-            ),
-        },
+        "usage": usage_rules.to_chat(ir.usage),
     }
     # Carry through provider-specific response fields when present in _raw.
     raw: dict[str, Any] = ir._raw if hasattr(ir, "_raw") and isinstance(ir._raw, dict) else {}

@@ -30,7 +30,7 @@ A translated stream is a chain of async generators, each closing the one below i
 
 1. `UpstreamStream.iter_bytes()` — the raw upstream body.
 2. `STREAM_PARSE[provider]` — the provider's parser, reading events through `sse.sse_events` (the one WHATWG event-stream decoder: LF, CRLF and CR line endings, multi-line data, comments ignored) and emitting `CanonicalStreamEvent`s.
-3. `runaway.abort_runaway_whitespace` — Chat and Responses upstreams only: more than 20 JSON whitespace characters in a row outside strings in one tool call's arguments end the stream with an `api_error`.
+3. `runaway.abort_runaway_whitespace` — Chat and Responses upstreams only: more than 256 JSON whitespace characters in a row outside strings in one tool call's arguments end the stream with an `api_error`.
 4. `terminal.ensure_terminal` — the stream contract (below).
 5. `_usage_tap` — records the final usage and stop reason on the request log.
 6. `STREAM_RENDER[client]` — the client's renderer: `render_events` yields `OutboundEvent`s, framed by `sse.encode_sse`.

@@ -16,7 +16,10 @@ from dataclasses import dataclass
 from rosetta.ir.events import CanonicalStreamEvent, ErrorEvent, PartDeltaEvent
 from rosetta.observability import request_log
 
-MAX_WHITESPACE_RUN = 20
+# Pretty-printed arguments put a line break and indentation between tokens, so the
+# bound sits far above any formatting (4 spaces, 63 levels deep); a runaway model
+# loops on whitespace until its output limit, thousands of characters.
+MAX_WHITESPACE_RUN = 256
 RUNAWAY_MESSAGE = "upstream model produced runaway whitespace in tool arguments; stream aborted"
 
 # JSON whitespace (RFC 8259 section 2); anything else outside a string ends a run.

@@ -29,24 +29,30 @@ async def _guard(*deltas: tuple[int, str]) -> list[CanonicalStreamEvent]:
     return [e async for e in abort_runaway_whitespace(source())]
 
 
+_PRETTY_DEEP = json.dumps({"a": {"b": {"c": {"d": {"e": {"f": {"g": {"h": 1}}}}}}}}, indent=4)
+
+
 @pytest.mark.parametrize(
     ("deltas", "aborted"),
     [
-        # 20 whitespace characters between tokens are allowed, the 21st is a runaway.
-        (((0, '{"a": 1,' + " " * 9), (0, "\n" * 10), (0, '"b": 2}')), False),
-        (((0, '{"a": 1,' + " " * 10), (0, "\n" * 11)), True),
+        # 256 whitespace characters between tokens are allowed, the 257th is a runaway.
+        (((0, '{"a": 1,' + " " * 128), (0, "\n" * 128), (0, '"b": 2}')), False),
+        (((0, '{"a": 1,' + " " * 128), (0, "\n" * 129)), True),
+        # Pretty-printed arguments 8 levels deep: a line break and 32 spaces between tokens.
+        (((0, _PRETTY_DEEP),), False),
         # Whitespace inside a string is content: indented code a tool writes.
-        (((0, '{"code": "' + " " * 40 + 'x"}'),), False),
-        (((0, '{"code": "a\\"' + " " * 40), (0, '"}')), False),
+        (((0, '{"code": "' + " " * 400 + 'x"}'),), False),
+        (((0, '{"code": "a\\"' + " " * 400), (0, '"}')), False),
         # An escape split across deltas still leaves the string open.
-        (((0, '{"code": "a\\'), (0, '"' + " " * 40 + '"}')), False),
+        (((0, '{"code": "a\\'), (0, '"' + " " * 400 + '"}')), False),
         # Each tool call counts its own run.
-        (((0, '{"a":' + " " * 15), (1, '{"b":' + " " * 15)), False),
-        (((0, '{"a":' + " " * 15), (0, "1" + " " * 15)), False),
+        (((0, '{"a":' + " " * 200), (1, '{"b":' + " " * 200)), False),
+        (((0, '{"a":' + " " * 200), (0, "1" + " " * 200)), False),
     ],
     ids=[
-        "20-allowed",
-        "21-aborts",
+        "256-allowed",
+        "257-aborts",
+        "pretty-printed-deep",
         "string-content",
         "escaped-quote",
         "split-escape",

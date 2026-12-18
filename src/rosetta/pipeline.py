@@ -31,6 +31,7 @@ from starlette.types import Receive, Scope, Send
 
 from rosetta.auto_mode.classifier import Classifier
 from rosetta.auto_mode.review import Review, requested_session, without_review_request
+from rosetta.codecs import openai_chat as oc_codec
 from rosetta.codecs.extras import extras_for
 from rosetta.codecs.registry import (
     PARSE_REQUEST,
@@ -342,14 +343,6 @@ def _stream_response(
     )
 
 
-def _wants_usage(inbound_format: Format, payload: Mapping[str, Any]) -> bool:
-    """Whether a Chat client asked for the usage chunk (`stream_options.include_usage`)."""
-    if inbound_format != "openai_chat":
-        return False
-    options = payload.get("stream_options")
-    return isinstance(options, dict) and options.get("include_usage") is True
-
-
 def _record_outcome(rec: RequestLog, usage: Usage | None, stop: StopInfo | None) -> None:
     """Usage and stop reason on the request log; the one writer of `upstream_stop_reason`."""
     if stop is not None:
@@ -470,8 +463,7 @@ async def _translate(
                 ensure_terminal(parsed, requested_model=route.requested_id), request_log()
             )
             options = RenderOptions(
-                include_usage=_wants_usage(inbound_format, payload),
-                requested_model=route.requested_id,
+                include_usage=inbound_format == "openai_chat" and oc_codec.wants_usage(payload)
             )
             out_bytes = STREAM_RENDER[inbound_format](ir_events, options)
             if review is not None:

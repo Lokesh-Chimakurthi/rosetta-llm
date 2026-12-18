@@ -217,7 +217,7 @@ async def test_streamed_anthropic_reasoning_survives_a_responses_client_turn() -
 
     rendered = or_stream.render_events(
         ensure_terminal(ac_stream.parse(upstream()), requested_model="m"),
-        RenderOptions(include_usage=False, requested_model="m"),
+        RenderOptions(include_usage=False),
     )
     items = [
         event.data["item"]

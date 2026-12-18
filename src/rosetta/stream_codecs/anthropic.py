@@ -205,7 +205,7 @@ async def render_events(
                             "id": event.id or f"msg_{uuid.uuid4().hex[:24]}",
                             "type": "message",
                             "role": "assistant",
-                            "model": event.model or options.requested_model,
+                            "model": event.model,
                             "content": [],
                             "stop_reason": None,
                             "stop_sequence": None,

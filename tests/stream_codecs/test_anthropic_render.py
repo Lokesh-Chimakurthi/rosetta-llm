@@ -28,7 +28,7 @@ async def _feed(*events: CanonicalStreamEvent) -> AsyncGenerator[CanonicalStream
 
 
 async def _render(*events: CanonicalStreamEvent) -> bytes:
-    options = RenderOptions(include_usage=False, requested_model="m")
+    options = RenderOptions(include_usage=False)
     return b"".join([chunk async for chunk in ac_stream.render(_feed(*events), options)])
 
 

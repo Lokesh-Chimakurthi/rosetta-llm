@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from rosetta import usage as usage_rules
@@ -469,6 +470,12 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
         ),
         payload,
     )
+
+
+def wants_usage(payload: Mapping[str, Any]) -> bool:
+    """Whether a streaming Chat request asks for the usage chunk (`stream_options.include_usage`)."""
+    options = payload.get("stream_options")
+    return isinstance(options, dict) and options.get("include_usage") is True
 
 
 def render_response(ir: CanonicalResponse) -> dict[str, Any]:

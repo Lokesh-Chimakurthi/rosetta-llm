@@ -24,7 +24,7 @@ from rosetta.stream_codecs import anthropic as ac_stream
 from rosetta.stream_codecs import openai_chat as oc_stream
 from rosetta.stream_codecs import openai_responses as or_stream
 
-_OPTIONS = RenderOptions(include_usage=False, requested_model="client/model")
+_OPTIONS = RenderOptions(include_usage=False)
 
 
 def _two_tools_after_reasoning(start: MessageStartEvent) -> list[CanonicalStreamEvent]:
@@ -61,7 +61,10 @@ def _payloads(events: list[OutboundEvent]) -> list[dict[str, Any]]:
 
 async def test_chat_tool_call_indices_count_tool_parts_from_zero() -> None:
     out = _payloads(
-        await _collect(oc_stream.render_events, _two_tools_after_reasoning(MessageStartEvent()))
+        await _collect(
+            oc_stream.render_events,
+            _two_tools_after_reasoning(MessageStartEvent(model="client/model")),
+        )
     )
     calls = [
         (tc["index"], tc.get("id"))

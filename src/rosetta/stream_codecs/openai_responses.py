@@ -265,7 +265,7 @@ async def render_events(
     gets a fresh `msg_`/`fc_`/`rs_` id. The response id is the upstream's
     when MessageStart carries one.
     """
-    model = options.requested_model
+    model = ""
     response_id = f"resp_{uuid.uuid4().hex}"
     output_index: dict[int, int] = {}
     reasoning: dict[int, _Reasoning] = {}
@@ -273,7 +273,7 @@ async def render_events(
     async with aclosing(events) as source:
         async for event in source:
             if isinstance(event, MessageStartEvent):
-                model = event.model or options.requested_model
+                model = event.model
                 response_id = event.id or response_id
                 yield _event(
                     {

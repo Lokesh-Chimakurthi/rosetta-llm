@@ -193,7 +193,7 @@ async def render_events(
     and the usage follows it, before [DONE]. A stream that ends in error
     ends with the error object, as OpenAI's do: no finish_reason, no [DONE].
     """
-    model = options.requested_model
+    model = ""
     response_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     sent_role = False
@@ -227,7 +227,7 @@ async def render_events(
     async with aclosing(events) as source:
         async for event in source:
             if isinstance(event, MessageStartEvent):
-                model = event.model or options.requested_model
+                model = event.model
             elif isinstance(event, PartStartEvent):
                 if event.part_type == "tool_call":
                     tool_index[event.index] = len(tool_index)

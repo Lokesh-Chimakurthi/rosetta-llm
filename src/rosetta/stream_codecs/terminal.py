@@ -40,9 +40,11 @@ async def ensure_terminal(
 ) -> AsyncGenerator[CanonicalStreamEvent]:
     """Enforce the stream contract on `events`.
 
-    - MessageStart is first: when the upstream's first event is something
-      else, one is synthesized with `requested_model`, and a later upstream
-      MessageStart is dropped (the start already sent carries id and model).
+    - MessageStart is first and names a model: when the upstream's first
+      event is something else, one is synthesized with `requested_model`
+      (also the model of an upstream start that names none), and a later
+      upstream MessageStart is dropped (the start already sent carries id
+      and model).
     - A PartStart for an index already used, and a PartDelta or PartStop for
       a part not open, are dropped.
     - Upstream MessageDeltas are merged, not forwarded: `stop` is the first
@@ -70,7 +72,7 @@ async def ensure_terminal(
                     rec.dropped_events += 1
                     continue
                 started = True
-                yield event
+                yield event if event.model else event.model_copy(update={"model": requested_model})
                 continue
             if not started:
                 if isinstance(event, PingEvent):

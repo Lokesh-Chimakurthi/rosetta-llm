@@ -62,9 +62,16 @@ async def test_a_start_is_synthesized_and_a_late_upstream_start_dropped() -> Non
     ]
 
 
+async def test_an_upstream_start_without_a_model_names_the_requested_one() -> None:
+    out = await _run(
+        MessageStartEvent(id="msg_1"), MessageDeltaEvent(stop=_END), MessageStopEvent()
+    )
+    assert out[0] == MessageStartEvent(id="msg_1", model="client/model")
+
+
 async def test_reused_unstarted_and_stopped_parts_are_dropped() -> None:
     out = await _run(
-        MessageStartEvent(),
+        MessageStartEvent(model="up"),
         PartStartEvent(index=0, part_type="reasoning"),
         PartStopEvent(index=0),
         PartStartEvent(index=0, part_type="text"),
@@ -77,7 +84,7 @@ async def test_reused_unstarted_and_stopped_parts_are_dropped() -> None:
         MessageStopEvent(),
     )
     assert out == [
-        MessageStartEvent(),
+        MessageStartEvent(model="up"),
         PartStartEvent(index=0, part_type="reasoning"),
         PartStopEvent(index=0),
         PartStartEvent(index=1, part_type="text"),
@@ -90,7 +97,7 @@ async def test_reused_unstarted_and_stopped_parts_are_dropped() -> None:
 
 async def test_open_parts_stop_in_start_order_before_the_delta() -> None:
     out = await _run(
-        MessageStartEvent(),
+        MessageStartEvent(model="up"),
         PartStartEvent(index=2, part_type="tool_call", call_id="a", name="f"),
         PartStartEvent(index=1, part_type="tool_call", call_id="b", name="g"),
         MessageDeltaEvent(stop=_TOOL),
@@ -106,7 +113,7 @@ async def test_open_parts_stop_in_start_order_before_the_delta() -> None:
 
 async def test_deltas_merge_first_stop_and_last_usage_per_field() -> None:
     out = await _run(
-        MessageStartEvent(),
+        MessageStartEvent(model="up"),
         MessageDeltaEvent(usage=Usage(input_tokens=10, output_tokens=1)),
         MessageDeltaEvent(stop=_TOOL),
         MessageDeltaEvent(stop=None, usage=Usage(output_tokens=7)),
@@ -114,7 +121,7 @@ async def test_deltas_merge_first_stop_and_last_usage_per_field() -> None:
         MessageStopEvent(),
     )
     assert out == [
-        MessageStartEvent(),
+        MessageStartEvent(model="up"),
         MessageDeltaEvent(
             stop=_TOOL,
             usage=Usage(input_tokens=10, output_tokens=7, cache_read_input_tokens=4),
@@ -125,7 +132,7 @@ async def test_deltas_merge_first_stop_and_last_usage_per_field() -> None:
 
 async def test_input_ending_after_stop_information_still_terminates() -> None:
     out = await _run(
-        MessageStartEvent(),
+        MessageStartEvent(model="up"),
         PartStartEvent(index=0, part_type="text"),
         MessageDeltaEvent(stop=_END, usage=Usage(output_tokens=2)),
     )
@@ -138,24 +145,24 @@ async def test_input_ending_after_stop_information_still_terminates() -> None:
 
 async def test_nothing_follows_the_message_stop() -> None:
     out = await _run(
-        MessageStartEvent(),
+        MessageStartEvent(model="up"),
         MessageDeltaEvent(stop=_END),
         MessageStopEvent(),
         PartStartEvent(index=0, part_type="text"),
         MessageStopEvent(),
     )
-    assert out == [MessageStartEvent(), MessageDeltaEvent(stop=_END), MessageStopEvent()]
+    assert out == [MessageStartEvent(model="up"), MessageDeltaEvent(stop=_END), MessageStopEvent()]
 
 
 async def test_an_end_without_stop_information_is_an_error_not_end_turn() -> None:
     assert await _run(
-        MessageStartEvent(),
+        MessageStartEvent(model="up"),
         PartStartEvent(index=0, part_type="text"),
         PartDeltaEvent(index=0, text="Hel"),
         MessageDeltaEvent(usage=Usage(output_tokens=1)),
         MessageStopEvent(),
     ) == [
-        MessageStartEvent(),
+        MessageStartEvent(model="up"),
         PartStartEvent(index=0, part_type="text"),
         PartDeltaEvent(index=0, text="Hel"),
         _INCOMPLETE,

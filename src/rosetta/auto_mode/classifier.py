@@ -41,6 +41,7 @@ from rosetta.ir.request import (
 )
 from rosetta.observability import get_logger, sub_request_log
 from rosetta.routing import Route, resolve_model
+from rosetta.stop_reasons import StopReason
 from rosetta.upstream import UpstreamClient, UpstreamError, UpstreamResponse
 
 type UnavailableReason = Literal["timeout", "error", "refused", "input_too_long", "truncated"]
@@ -268,8 +269,8 @@ class Classifier:
         except Exception:  # noqa: BLE001 - an unreadable classifier reply is a verdict-less call, logged
             return self._failed(calls, "error", fault="unreadable_reply")
         parts = [p for m in parsed.output_messages for p in m.parts]
-        stop = parsed.stop.normalized
-        if any(isinstance(p, RefusalPart) for p in parts) or stop == "refusal":
+        stop = parsed.stop.reason
+        if any(isinstance(p, RefusalPart) for p in parts) or stop == StopReason.REFUSAL:
             return self._failed(calls, "refused")
         submitted = [p for p in parts if isinstance(p, ToolCallPart) and p.name == VERDICT_TOOL]
         if not submitted:

@@ -6,6 +6,8 @@ import re
 from collections.abc import AsyncIterator
 from typing import Any
 
+import pytest
+
 from rosetta.ir.events import (
     CanonicalStreamEvent,
     MessageDeltaEvent,
@@ -17,6 +19,7 @@ from rosetta.ir.events import (
 )
 from rosetta.ir.response import StopInfo
 from rosetta.sse import OutboundEvent
+from rosetta.stop_reasons import StopReason
 from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs import openai_chat as oc_stream
 from rosetta.stream_codecs import openai_responses as or_stream
@@ -37,7 +40,7 @@ def _two_tools_after_reasoning(start: MessageStartEvent) -> list[CanonicalStream
         PartDeltaEvent(index=2, delta_type="json", text="{}"),
         PartStopEvent(index=9),
         PartStopEvent(index=2),
-        MessageDeltaEvent(stop=StopInfo(normalized="tool_use", provider_raw="tool_use")),
+        MessageDeltaEvent(stop=StopInfo(reason=StopReason("tool_use"), raw="tool_use")),
         MessageStopEvent(),
     ]
 
@@ -96,3 +99,27 @@ async def test_responses_id_is_the_upstream_id_when_the_start_carries_one() -> N
         )
     )
     assert {e["response"]["id"] for e in out if "response" in e} == {"resp_up"}
+
+
+@pytest.mark.parametrize(
+    ("reason", "terminal", "details"),
+    [
+        (StopReason.TOOL_USE, "response.completed", None),
+        (StopReason.END_TURN, "response.completed", None),
+        (StopReason.MAX_TOKENS, "response.incomplete", {"reason": "max_output_tokens"}),
+    ],
+)
+async def test_responses_terminal_follows_the_stop_reason(
+    reason: StopReason, terminal: str, details: dict[str, str] | None
+) -> None:
+    events: list[CanonicalStreamEvent] = [
+        MessageStartEvent(),
+        MessageDeltaEvent(stop=StopInfo(reason=reason, raw=reason.value)),
+        MessageStopEvent(),
+    ]
+    [end] = [
+        e for e in _payloads(await _collect(or_stream.render_events, events)) if "response" in e
+    ][1:]
+    assert end["type"] == terminal
+    assert end["response"]["status"] == terminal.removeprefix("response.")
+    assert end["response"].get("incomplete_details") == details

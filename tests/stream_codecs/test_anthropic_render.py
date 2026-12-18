@@ -17,6 +17,7 @@ from rosetta.ir.events import (
     PartStopEvent,
 )
 from rosetta.ir.response import StopInfo, Usage
+from rosetta.stop_reasons import StopReason
 from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs import anthropic as ac_stream
 
@@ -53,7 +54,7 @@ def _full_sequence(stop_normalized: str = "end_turn") -> list[CanonicalStreamEve
         PartDeltaEvent(index=0, delta_type="text", text="hi"),
         PartStopEvent(index=0),
         MessageDeltaEvent(
-            stop=StopInfo(normalized=stop_normalized, provider_raw=stop_normalized),
+            stop=StopInfo(reason=StopReason(stop_normalized), raw=stop_normalized),
             usage=Usage(input_tokens=10, output_tokens=5, cache_read_input_tokens=7),
         ),
         MessageStopEvent(),

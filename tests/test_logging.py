@@ -216,6 +216,17 @@ def test_stream_summary_counts_events_dropped_from_the_upstream_stream(
     assert not any(line["event"] == "stream_summary" for line in at_info)
 
 
+def test_an_unrecognized_stop_reason_is_logged_at_info(capsys: pytest.CaptureFixture[str]) -> None:
+    fake = FakeUpstream()
+    choice = {**_COMPLETION["choices"][0], "finish_reason": "eos"}
+    fake.add_json("chat", "POST", "/chat/completions", 200, {**_COMPLETION, "choices": [choice]})
+    _, mine, _ = _run(
+        "info", capsys, fake, ("POST", "/v1/messages", {"json": _MESSAGES}), log_completed=True
+    )
+    completed = next(line for line in mine if line["event"] == "request_completed")
+    assert (completed["stop_reason"], completed["upstream_stop_reason"]) == ("end_turn", "eos")
+
+
 def test_debug_log_headers_adds_redacted_headers(capsys: pytest.CaptureFixture[str]) -> None:
     method, path, kwargs = _MESSAGES_STREAM
     _, mine, _ = _run(

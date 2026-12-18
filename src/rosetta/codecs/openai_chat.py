@@ -24,8 +24,7 @@ from rosetta.ir.request import (
     ToolResultPart,
 )
 from rosetta.ir.response import CanonicalResponse, StopInfo, Usage
-from rosetta.stop_reasons import OPENAI_CHAT_STOP_IN as _STOP_IN
-from rosetta.stop_reasons import OPENAI_CHAT_STOP_OUT as _STOP_OUT
+from rosetta.stop_reasons import from_chat, to_chat
 
 _REQUEST_TOP_LEVEL_KEYS = frozenset(
     {
@@ -466,7 +465,9 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
             id=payload.get("id", ""),
             model=payload.get("model", ""),
             output_messages=output_messages,
-            stop=StopInfo(normalized=_STOP_IN.get(finish, finish), provider_raw=finish),
+            stop=StopInfo(
+                reason=from_chat(finish, has_tool_calls=bool(msg.get("tool_calls"))), raw=finish
+            ),
             usage=Usage(
                 input_tokens=int(usage_data.get("prompt_tokens", 0) or 0),
                 output_tokens=int(usage_data.get("completion_tokens", 0) or 0),
@@ -523,7 +524,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
             {
                 "index": 0,
                 "message": message,
-                "finish_reason": _STOP_OUT.get(ir.stop.normalized, ir.stop.provider_raw or "stop"),
+                "finish_reason": to_chat(ir.stop.reason),
             }
         ],
         "usage": {

@@ -32,7 +32,7 @@ from rosetta.ir.events import (
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import StopInfo, Usage
 from rosetta.sse import OutboundEvent, encode_sse, sse_events
-from rosetta.stop_reasons import ANTHROPIC_STOP as _STOP_NORM
+from rosetta.stop_reasons import from_anthropic, to_anthropic
 from rosetta.stream_codecs import RenderOptions, encoded
 
 
@@ -107,8 +107,8 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             stop_reason = delta.get("stop_reason")
             stop = (
                 StopInfo(
-                    normalized=_STOP_NORM.get(stop_reason, stop_reason),
-                    provider_raw=stop_reason,
+                    reason=from_anthropic(stop_reason),
+                    raw=stop_reason,
                     stop_sequence=delta.get("stop_sequence"),
                 )
                 if isinstance(stop_reason, str) and stop_reason
@@ -152,7 +152,7 @@ def _message_delta_payload(event: MessageDeltaEvent) -> dict[str, Any]:
     """
     delta_data: dict[str, Any] = {}
     if event.stop:
-        delta_data["stop_reason"] = _STOP_NORM.get(event.stop.normalized, event.stop.provider_raw)
+        delta_data["stop_reason"] = to_anthropic(event.stop.reason)
         delta_data["stop_sequence"] = event.stop.stop_sequence
     # An upstream that reported no usage still gets the counts Anthropic clients read.
     u = event.usage or Usage()

@@ -685,18 +685,28 @@ def test_rosetta_reviewed_anthropic_provider_json_reply_gets_verdicts(fake: Fake
 
 
 @pytest.mark.parametrize(
-    ("reply", "fault"),
+    ("reply", "fault", "stop_reason"),
     [
-        (_classifier_text(_verdicts(**{_TOOL_ID: {"flagged": False}})), "no_verdict_tool_call"),
+        (
+            _classifier_text(_verdicts(**{_TOOL_ID: {"flagged": False}})),
+            "no_verdict_tool_call",
+            "end_turn",
+        ),
+        # A forced tool call finishes with "stop" on OpenAI; holding a tool call, it is tool_use.
         (
             _classifier_reply(_verdicts(**{_TOOL_ID: {"flagged": True}})[:-1]),
             "invalid_verdict_arguments",
+            "tool_use",
         ),
     ],
     ids=["text_reply", "malformed_arguments"],
 )
 def test_unusable_classifier_reply_logs_its_fault(
-    fake: FakeUpstream, capsys: pytest.CaptureFixture[str], reply: dict[str, Any], fault: str
+    fake: FakeUpstream,
+    capsys: pytest.CaptureFixture[str],
+    reply: dict[str, Any],
+    fault: str,
+    stop_reason: str,
 ) -> None:
     fake.add_json("abc", "POST", "/chat/completions", 200, _chat_tool_call())
     fake.add_json("cls", "POST", _CLS_PATH, 200, reply)
@@ -711,7 +721,7 @@ def test_unusable_classifier_reply_logs_its_fault(
     assert (failed["reason"], failed["reply_fault"], failed["stop_reason"]) == (
         "error",
         fault,
-        "end_turn",
+        stop_reason,
     )
 
 

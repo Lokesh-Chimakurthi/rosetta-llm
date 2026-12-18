@@ -1,4 +1,4 @@
-"""Errors a codec raises on purpose about a client's request."""
+"""Errors a codec raises on purpose: about a client's request, or an upstream's reply."""
 
 
 class UntranslatableRequest(ValueError):
@@ -7,3 +7,14 @@ class UntranslatableRequest(ValueError):
     The message is shown to the client as is, so it names the field and the
     remedy and never echoes input values.
     """
+
+
+class UpstreamFailed(Exception):
+    """The upstream answered with a response whose status is failed or cancelled.
+
+    `message` is the upstream's own error message, shown to the client.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message

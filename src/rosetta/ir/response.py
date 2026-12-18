@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, Field, PrivateAttr
 
 from rosetta.ir.request import Message
+from rosetta.stop_reasons import StopReason
 
 
 class Usage(BaseModel):
@@ -25,8 +26,10 @@ class Usage(BaseModel):
 
 
 class StopInfo(BaseModel):
-    normalized: str = ""
-    provider_raw: str = ""
+    """Why the response ended: the IR reason, and the value the upstream sent."""
+
+    reason: StopReason
+    raw: str = ""
     stop_sequence: str | None = None
 
 
@@ -34,6 +37,6 @@ class CanonicalResponse(BaseModel):
     id: str = ""
     model: str = ""
     output_messages: list[Message] = Field(default_factory=list)
-    stop: StopInfo = Field(default_factory=StopInfo)
+    stop: StopInfo
     usage: Usage = Field(default_factory=Usage)
     _raw: dict[str, Any] | None = PrivateAttr(default=None)

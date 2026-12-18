@@ -53,7 +53,7 @@ from rosetta.errors import (
     transport_status,
     upstream_headers,
 )
-from rosetta.ir.errors import UntranslatableRequest
+from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
 from rosetta.ir.events import MessageDeltaEvent
 from rosetta.ir.response import StopInfo, Usage
 from rosetta.observability import RequestLog, log_translation_failed, request_log
@@ -317,14 +317,14 @@ def _wants_usage(inbound_format: Format, payload: Mapping[str, Any]) -> bool:
 def _record_usage(rec: RequestLog, usage: Usage, stop: StopInfo | None) -> None:
     rec.input_tokens = usage.input_tokens
     rec.output_tokens = usage.output_tokens
-    if stop is not None and stop.normalized:
-        rec.stop_reason = stop.normalized
+    if stop is not None:
+        rec.stop_reason = stop.reason
     if rec.debug:
         rec.cache_read_tokens = usage.cache_read_input_tokens
         rec.cache_creation_tokens = usage.cache_creation_input_tokens
         rec.reasoning_tokens = usage.reasoning_tokens
-        if stop is not None and stop.provider_raw:
-            rec.upstream_stop_reason = stop.provider_raw
+        if stop is not None and stop.raw:
+            rec.upstream_stop_reason = stop.raw
 
 
 async def _usage_tap(events: AsyncIterator[Any], rec: RequestLog) -> AsyncIterator[Any]:
@@ -466,6 +466,9 @@ async def _translate(
         upstream_data = resp.json()
         ir_resp = PARSE_RESPONSE[provider_format](upstream_data)
         out = RENDER_RESPONSE[inbound_format](ir_resp)
+    except UpstreamFailed as e:
+        request_log().error = "upstream_failed"
+        return error_response(inbound_format, 502, e.message, headers=view)
     except Exception as e:  # noqa: BLE001 - any codec failure on upstream output becomes a 502; logged
         log_translation_failed("response", e)
         return error_response(inbound_format, 502, RESPONSE_UNTRANSLATABLE, headers=view)

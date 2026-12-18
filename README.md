@@ -245,6 +245,7 @@ Every error uses the envelope of the API the endpoint speaks: `{"type": "error",
 - **Streams**: a `stream: true` request opens the upstream before answering, so an upstream error status reaches the client as that status with a JSON error body (per the rules above), never as HTTP 200 followed by an error event. Only a failure after the stream has started is an in-stream error event.
 - **Response headers**: every response that had an upstream reply, success or error, streamed or not, carries the upstream's `request-id`, `x-should-retry`, `anthropic-ratelimit-*`, `anthropic-priority-*` and `x-ratelimit-*` headers unchanged, its `x-request-id` as `x-upstream-request-id` (Rosetta's own `x-request-id` stays), and `retry-after` as integer seconds, the form [Claude Code reads](https://code.claude.com/docs/en/llm-gateway-protocol#response-headers): an HTTP-date (any of RFC 9110's three forms) becomes the seconds left (at least 0), `retry-after-ms` is rounded up to seconds when `retry-after` is absent, and an unreadable value is dropped. Values above 60 pass through unchanged; Claude Code then stops retrying.
 - **Provider unreachable**: 502 when the connection fails or breaks, 504 when it times out; the message names the provider key, never its URL.
+- **Failed responses**: a translated Responses reply whose `status` is `failed` or `cancelled` is a 502 carrying the upstream's `error.message`; in a stream it is an error event.
 - **Untranslatable**: a request Rosetta cannot express in the provider's format is a 400, and an upstream reply it cannot translate back is a 502. The message names the direction, or the field and its remedy (for example `previous_response_id`); it never carries exception text.
 
 ## Streaming
@@ -253,6 +254,7 @@ A streaming request gets the stream in its client's format. When the provider sp
 
 - One start event comes first; each text, reasoning or tool-call block is started once and stopped once, under its own index.
 - A successful stream ends with one stop reason and its usage: Anthropic `message_delta` then `message_stop`, a Chat finish chunk then `data: [DONE]`, a Responses `response.completed` or `response.incomplete`.
+- Stop reasons map the same way on streams and whole responses: Chat `stop` (or a value Rosetta does not know) is `tool_use` when the reply holds tool calls and `end_turn` otherwise, `length` is `max_tokens`, `content_filter` is `refusal`; a Responses `completed` is `tool_use` or `end_turn` the same way, `incomplete` is `max_tokens` (`refusal` for `content_filter`). Towards OpenAI clients, `max_tokens` and `model_context_window_exceeded` are Chat `length` and Responses `incomplete` with `incomplete_details.reason` `max_output_tokens`; every other reason is `completed`, and Chat `stop`, `tool_calls` or `content_filter`.
 - Chat clients get usage only when they ask for it with `stream_options.include_usage`: a chunk with `choices: []` and `usage` after the finish chunk, as OpenAI sends it.
 - An upstream stream that ends without a stop reason (no `stop_reason`, `finish_reason` or `response.completed`) ends in an `api_error` error event, `upstream stream ended before completion`. Rosetta never reports a stop reason the upstream did not give.
 - An error is the last event. On Chat it is the error object, with no `finish_reason` and no `data: [DONE]` after it, as OpenAI ends a failed stream.
@@ -477,7 +479,8 @@ With `log_completed`, each request also logs `request_completed` — at `info` f
 | `status`, `duration_ms` | Status sent and total time |
 | `ttft_ms` | Streams only: time to the first bytes sent |
 | `input_tokens`, `output_tokens`, `stop_reason` | Translated responses only, from the upstream usage and stop reason; `input_tokens` counts every prompt token, cached ones included |
-| `error` | `model_not_found`, `invalid_request`, `auto_mode_unreviewed`, `upstream_connect`, `upstream_timeout`, `upstream_protocol`, `upstream_status`, `translation_error`, `request_too_large`, or the exception class name |
+| `upstream_stop_reason` | The stop reason the upstream sent, when Rosetta did not recognize it (mapped to `end_turn`, or `tool_use` when the reply holds tool calls); at debug, always |
+| `error` | `model_not_found`, `invalid_request`, `auto_mode_unreviewed`, `upstream_connect`, `upstream_timeout`, `upstream_protocol`, `upstream_status`, `upstream_failed` (a Responses reply with status `failed` or `cancelled`), `translation_error`, `request_too_large`, or the exception class name |
 | `upstream_status` | With `error`, the status the provider returned |
 | `client_disconnected` | `true` when the client left before the response finished |
 | `auto_mode_review` | When Rosetta reviewed for auto mode: `reviewed`, `unavailable` (a call got no verdict) or `no_tool_calls` |

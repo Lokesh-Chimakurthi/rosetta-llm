@@ -23,6 +23,7 @@ from rosetta.ir.events import (
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import StopInfo, Usage
 from rosetta.sse import OutboundEvent, sse_events
+from rosetta.stop_reasons import from_responses, to_responses
 from rosetta.stream_codecs import RenderOptions, encoded
 
 MAX_WHITESPACE_RUN = 20
@@ -150,19 +151,18 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             usage_data = resp.get("usage", {}) or {}
             in_details = usage_data.get("input_tokens_details", {}) or {}
             out_details = usage_data.get("output_tokens_details", {}) or {}
-            incomplete_reason = (resp.get("incomplete_details") or {}).get("reason") or ""
-            if evt_type == "response.completed":
-                normalized = "tool_use" if saw_tool_call else "end_turn"
-            elif incomplete_reason == "max_output_tokens":
-                normalized = "max_tokens"
-            else:
-                normalized = "end_turn"
+            status = resp.get("status") or evt_type.removeprefix("response.")
+            reason = from_responses(
+                status,
+                (resp.get("incomplete_details") or {}).get("reason"),
+                has_tool_calls=saw_tool_call,
+            )
+            if reason is None:
+                yield ErrorEvent(error_type="api_error", message=f"upstream response {status}")
+                continue
             yield with_raw(
                 MessageDeltaEvent(
-                    stop=StopInfo(
-                        normalized=normalized,
-                        provider_raw=resp.get("status", evt_type.split(".")[-1]),
-                    ),
+                    stop=StopInfo(reason=reason, raw=status),
                     usage=Usage(
                         input_tokens=int(usage_data.get("input_tokens", 0) or 0),
                         output_tokens=int(usage_data.get("output_tokens", 0) or 0),
@@ -289,9 +289,9 @@ async def render_events(
                     }
                 )
         elif isinstance(event, MessageDeltaEvent):
-            status = (
-                "completed" if event.stop and event.stop.normalized == "end_turn" else "incomplete"
-            )
+            if event.stop is None:
+                continue
+            status, incomplete_reason = to_responses(event.stop.reason)
             usage = event.usage
             yield _event(
                 {
@@ -301,6 +301,11 @@ async def render_events(
                         "object": "response",
                         "model": model,
                         "status": status,
+                        **(
+                            {"incomplete_details": {"reason": incomplete_reason}}
+                            if incomplete_reason
+                            else {}
+                        ),
                         "usage": {
                             "input_tokens": usage.input_tokens if usage else 0,
                             "output_tokens": usage.output_tokens if usage else 0,

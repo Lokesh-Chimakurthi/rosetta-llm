@@ -16,10 +16,11 @@ from rosetta.ir.events import (
     PingEvent,
 )
 from rosetta.ir.response import StopInfo, Usage
+from rosetta.stop_reasons import StopReason
 from rosetta.stream_codecs.terminal import ensure_terminal
 
-_END = StopInfo(normalized="end_turn", provider_raw="end_turn")
-_TOOL = StopInfo(normalized="tool_use", provider_raw="tool_use")
+_END = StopInfo(reason=StopReason("end_turn"), raw="end_turn")
+_TOOL = StopInfo(reason=StopReason("tool_use"), raw="tool_use")
 _INCOMPLETE = ErrorEvent(error_type="api_error", message="upstream stream ended before completion")
 
 

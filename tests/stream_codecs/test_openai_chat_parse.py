@@ -89,8 +89,8 @@ async def test_chat_stream_usage_after_finish_then_done_single_delta() -> None:
     assert delta.usage.output_tokens == 40
     assert delta.usage.cache_read_input_tokens == 7
     assert delta.stop is not None
-    assert delta.stop.normalized == "max_tokens"
-    assert delta.stop.provider_raw == "max_tokens"
+    assert delta.stop.reason == "max_tokens"
+    assert delta.stop.raw == "max_tokens"
 
 
 async def test_chat_stream_usage_inline_on_finish_chunk_single_delta() -> None:
@@ -131,7 +131,7 @@ async def test_chat_stream_usage_inline_on_finish_chunk_single_delta() -> None:
     assert delta.usage.output_tokens == 2
     assert delta.usage.cache_read_input_tokens == 3
     assert delta.stop is not None
-    assert delta.stop.normalized == "end_turn"
+    assert delta.stop.reason == "end_turn"
 
 
 async def test_chat_stream_usage_on_trailing_chunk_with_empty_choice_delta() -> None:
@@ -181,7 +181,7 @@ async def test_chat_stream_usage_on_trailing_chunk_with_empty_choice_delta() -> 
     assert delta.usage.output_tokens == 8
     assert delta.usage.cache_read_input_tokens == 25769
     assert delta.stop is not None
-    assert delta.stop.normalized == "max_tokens"
+    assert delta.stop.reason == "max_tokens"
 
 
 async def test_chat_stream_usage_absent_when_upstream_sends_none() -> None:
@@ -267,7 +267,7 @@ async def test_chat_stream_usage_flushed_on_exhaustion_without_done() -> None:
     assert delta.usage.input_tokens == 9
     assert delta.usage.output_tokens == 4
     assert delta.stop is not None
-    assert delta.stop.normalized == "max_tokens"
+    assert delta.stop.reason == "max_tokens"
 
 
 async def test_chat_stream_usage_double_done_emits_single_terminal_pair() -> None:

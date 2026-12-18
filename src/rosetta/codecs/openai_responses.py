@@ -12,7 +12,7 @@ import uuid
 from typing import Any, Literal
 
 from rosetta.codecs.extras import extras_for
-from rosetta.ir.errors import UntranslatableRequest
+from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.request import (
     CanonicalRequest,
@@ -30,6 +30,7 @@ from rosetta.ir.request import (
     ToolResultPart,
 )
 from rosetta.ir.response import CanonicalResponse, StopInfo, Usage
+from rosetta.stop_reasons import from_responses, to_responses
 
 _REQUEST_TOP_LEVEL_KEYS = frozenset(
     {
@@ -514,20 +515,15 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
             )
 
     status = payload.get("status", "completed") or "completed"
-    incomplete_reason = (payload.get("incomplete_details") or {}).get("reason", "")
-
-    if status == "completed":
-        normalized = (
-            "tool_use"
-            if any(isinstance(p, ToolCallPart) for m in output_messages for p in m.parts)
-            else "end_turn"
-        )
-    elif status == "incomplete":
-        normalized = "max_tokens" if incomplete_reason == "max_output_tokens" else "end_turn"
-    elif status == "failed":
-        normalized = "refusal"
-    else:
-        normalized = status
+    incomplete_reason = (payload.get("incomplete_details") or {}).get("reason")
+    reason = from_responses(
+        status,
+        incomplete_reason,
+        has_tool_calls=any(isinstance(p, ToolCallPart) for m in output_messages for p in m.parts),
+    )
+    if reason is None:
+        error = payload.get("error") or {}
+        raise UpstreamFailed(str(error.get("message") or f"upstream response {status}"))
 
     usage_data = payload.get("usage", {}) or {}
     in_details = usage_data.get("input_tokens_details", {}) or {}
@@ -538,7 +534,7 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
             id=payload.get("id", ""),
             model=payload.get("model", ""),
             output_messages=output_messages,
-            stop=StopInfo(normalized=normalized, provider_raw=status),
+            stop=StopInfo(reason=reason, raw=status),
             usage=Usage(
                 input_tokens=int(usage_data.get("input_tokens", 0) or 0),
                 output_tokens=int(usage_data.get("output_tokens", 0) or 0),
@@ -594,13 +590,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
                 }
             )
 
-    status_map = {
-        "end_turn": "completed",
-        "max_tokens": "incomplete",
-        "refusal": "failed",
-        "tool_use": "completed",
-    }
-    status = status_map.get(ir.stop.normalized, ir.stop.provider_raw or "completed")
+    status, incomplete_reason = to_responses(ir.stop.reason)
 
     return {
         "id": ir.id or f"resp_{uuid.uuid4().hex}",
@@ -608,6 +598,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
         "created_at": int(time.time()),
         "model": ir.model,
         "status": status,
+        **({"incomplete_details": {"reason": incomplete_reason}} if incomplete_reason else {}),
         "output": output,
         "usage": {
             "input_tokens": ir.usage.input_tokens,

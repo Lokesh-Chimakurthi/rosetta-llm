@@ -23,8 +23,7 @@ from rosetta.ir.events import (
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import StopInfo, Usage
 from rosetta.sse import OutboundEvent, sse_events
-from rosetta.stop_reasons import OPENAI_CHAT_STOP_IN as _STOP_IN
-from rosetta.stop_reasons import OPENAI_CHAT_STOP_OUT as _STOP_OUT
+from rosetta.stop_reasons import from_chat, to_chat
 from rosetta.stream_codecs import RenderOptions, encoded
 
 
@@ -64,6 +63,7 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
     flowing: tuple[str, int] | None = None
     # Upstream tool_calls[].index -> IR index, until the finish chunk closes them.
     tools: dict[int, int] = {}
+    saw_tool_call = False
 
     async for sse in sse_events(chunks):
         if sse.data == "[DONE]":
@@ -127,6 +127,7 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
                     yield PartStopEvent(index=flowing[1])
                     flowing = None
                 tools[upstream_index] = next(indices)
+                saw_tool_call = True
                 yield with_raw(
                     PartStartEvent(
                         index=tools[upstream_index],
@@ -152,7 +153,7 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
                 yield PartStopEvent(index=index)
             tools.clear()
             yield MessageDeltaEvent(
-                stop=StopInfo(normalized=_STOP_IN.get(finish, finish), provider_raw=finish)
+                stop=StopInfo(reason=from_chat(finish, has_tool_calls=saw_tool_call), raw=finish)
             )
 
 
@@ -240,7 +241,7 @@ async def render_events(
             if event.usage is not None:
                 usage = event.usage
             if event.stop is not None:
-                finish = _STOP_OUT.get(event.stop.normalized, event.stop.provider_raw or "stop")
+                finish = to_chat(event.stop.reason)
         elif isinstance(event, MessageStopEvent):
             yield chunk([{"index": 0, "delta": {}, "finish_reason": finish}])
             if options.include_usage:

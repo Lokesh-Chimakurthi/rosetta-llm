@@ -31,7 +31,7 @@ from rosetta.ir.request import (
     ToolResultPart,
 )
 from rosetta.ir.response import CanonicalResponse, StopInfo, Usage
-from rosetta.stop_reasons import ANTHROPIC_STOP as _STOP_REASON_MAP
+from rosetta.stop_reasons import from_anthropic, to_anthropic
 
 # Anthropic requires max_tokens. `Route.request_body` adds this below the
 # configured defaults, so a `request_defaults` value replaces it.
@@ -479,8 +479,8 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
             model=payload.get("model", ""),
             output_messages=output_messages,
             stop=StopInfo(
-                normalized=_STOP_REASON_MAP.get(stop_reason, stop_reason),
-                provider_raw=stop_reason,
+                reason=from_anthropic(stop_reason),
+                raw=stop_reason,
                 stop_sequence=payload.get("stop_sequence"),
             ),
             usage=parse_usage(usage_data),
@@ -498,7 +498,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
         "role": "assistant",
         "model": ir.model,
         "content": content,
-        "stop_reason": _STOP_REASON_MAP.get(ir.stop.normalized, ir.stop.provider_raw or None),
+        "stop_reason": to_anthropic(ir.stop.reason),
         "stop_sequence": ir.stop.stop_sequence,
         "usage": {
             "input_tokens": uncached_input_tokens(ir.usage),

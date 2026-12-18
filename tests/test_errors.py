@@ -11,6 +11,7 @@ import pytest
 
 from rosetta.config import Format
 from rosetta.errors import error_type_for, upstream_error_status, upstream_headers
+from rosetta.sse import MAX_EVENT_BYTES, EventTooLarge
 from tests.support.contracts import parse_sse
 from tests.support.upstream import FakeUpstream, build_client
 
@@ -407,6 +408,20 @@ def test_chat_stream_error_given_as_a_string_keeps_its_message() -> None:
         raw = b"".join(r.iter_bytes())
     error = orjson.loads(parse_sse(raw)[-1].data)["error"]
     assert (error["type"], error["message"]) == ("api_error", "upstream overloaded")
+
+
+def test_an_oversized_upstream_event_ends_the_stream_with_an_error() -> None:
+    fake = FakeUpstream()
+    fake.add_sse("chat", "/chat/completions", b"data: " + b"x" * MAX_EVENT_BYTES + b"\n\n")
+    path, body = _INBOUND["anthropic"]
+    with (
+        build_client(_CONFIG, fake) as c,
+        c.stream("POST", path, json={**body, "model": "chat/m", "stream": True}) as r,
+    ):
+        raw = b"".join(r.iter_bytes())
+    error = orjson.loads(parse_sse(raw)[-1].data)["error"]
+    assert (error["type"], error["message"]) == ("api_error", str(EventTooLarge()))
+    assert fake.streams_closed == 1
 
 
 _NOW = datetime(2026, 12, 13, 12, 0, 0, 700_000, tzinfo=UTC)

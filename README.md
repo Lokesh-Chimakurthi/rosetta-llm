@@ -486,7 +486,7 @@ With `log_completed`, each request also logs `request_completed` — at `info` f
 | `ttft_ms` | Streams only: time to the first bytes sent |
 | `input_tokens`, `output_tokens`, `stop_reason` | Translated responses only, from the upstream usage and stop reason; `input_tokens` counts every prompt token, cached ones included |
 | `upstream_stop_reason` | The stop reason the upstream sent (for an incomplete Responses reply, its `incomplete_details.reason`), when Rosetta did not recognize it (mapped to `end_turn`, or `tool_use` when the reply holds tool calls); at debug, always |
-| `error` | `model_not_found`, `invalid_request`, `auto_mode_unreviewed`, `upstream_connect`, `upstream_timeout`, `upstream_protocol`, `upstream_status`, `upstream_failed` (a Responses reply with status `failed` or `cancelled`), `runaway_whitespace` (a stream cut off by the whitespace guard; see [Streaming](#streaming)), `translation_error`, `request_too_large`, or the exception class name |
+| `error` | `model_not_found`, `invalid_request`, `auto_mode_unreviewed`, `upstream_connect`, `upstream_timeout`, `upstream_protocol`, `upstream_status`, `upstream_failed` (a Responses reply with status `failed` or `cancelled`), `runaway_whitespace` (a stream cut off by the whitespace guard; see [Streaming](#streaming)), `upstream_event_too_large` (an upstream stream event over 16 MiB, which ends the stream with an error event), `translation_error`, `request_too_large`, or the exception class name |
 | `upstream_status` | With `error`, the status the provider returned |
 | `client_disconnected` | `true` when the client left before the response finished |
 | `auto_mode_review` | When Rosetta reviewed for auto mode: `reviewed`, `unavailable` (a call got no verdict) or `no_tool_calls` |

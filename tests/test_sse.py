@@ -7,7 +7,14 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from rosetta.sse import OutboundEvent, SSEDecoder, SSEEvent, encode_sse
+from rosetta.sse import (
+    MAX_EVENT_BYTES,
+    EventTooLarge,
+    OutboundEvent,
+    SSEDecoder,
+    SSEEvent,
+    encode_sse,
+)
 from tests.support.contracts import parse_sse
 
 
@@ -126,3 +133,28 @@ def test_encoded_json_events_decode_to_themselves(
 )
 def test_encoder_wire_form(event: OutboundEvent, wire: bytes) -> None:
     assert encode_sse(event) == wire
+
+
+_HALF = MAX_EVENT_BYTES // 2
+
+
+@pytest.mark.parametrize(
+    ("chunks", "too_large"),
+    [
+        # One data line exactly at the bound, then one past it.
+        ((b"data: " + b"x" * (MAX_EVENT_BYTES - 6) + b"\n\n",), False),
+        ((b"data: " + b"x" * (MAX_EVENT_BYTES - 5) + b"\n\n",), True),
+        # A line still unterminated counts, in any chunking.
+        ((b"data: ", b"x" * MAX_EVENT_BYTES), True),
+        # Data lines of one event add up; a blank line starts the count again.
+        ((b"data: " + b"x" * _HALF + b"\n", b"data: " + b"x" * _HALF + b"\n\n"), True),
+        ((b"data: " + b"x" * _HALF + b"\n\n", b"data: " + b"x" * _HALF + b"\n\n"), False),
+    ],
+    ids=["at-bound", "past-bound", "unterminated", "one-event", "two-events"],
+)
+def test_an_event_past_the_bound_is_refused(chunks: tuple[bytes, ...], too_large: bool) -> None:
+    if too_large:
+        with pytest.raises(EventTooLarge):
+            _decode(*chunks)
+    else:
+        assert all(len(ev.data) <= MAX_EVENT_BYTES for ev in _decode(*chunks))

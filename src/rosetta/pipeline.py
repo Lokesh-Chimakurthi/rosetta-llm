@@ -62,6 +62,7 @@ from rosetta.ir.response import Usage
 from rosetta.observability import RequestLog, log_translation_failed, request_log
 from rosetta.routes.health import record_provider_status
 from rosetta.routing import ModelNotFound, Route, resolve_model
+from rosetta.sse import EventTooLarge
 from rosetta.stop_reasons import StopInfo
 from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs.keepalive import keepalive
@@ -395,6 +396,10 @@ async def _relay_stream(
         record_provider_status(status_dict, provider_key, ok=False)
         kind = error_type_for(inbound_format, transport_status(e))
         yield format_stream_error(inbound_format, kind, str(e))
+    except EventTooLarge as e:
+        rec.error = "upstream_event_too_large"
+        record_provider_status(status_dict, provider_key, ok=False)
+        yield format_stream_error(inbound_format, error_type_for(inbound_format, 502), str(e))
     except Exception as e:
         if not translated:
             raise

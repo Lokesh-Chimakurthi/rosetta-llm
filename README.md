@@ -247,6 +247,15 @@ Every error uses the envelope of the API the endpoint speaks: `{"type": "error",
 - **Provider unreachable**: 502 when the connection fails or breaks, 504 when it times out; the message names the provider key, never its URL.
 - **Untranslatable**: a request Rosetta cannot express in the provider's format is a 400, and an upstream reply it cannot translate back is a 502. The message names the direction, or the field and its remedy (for example `previous_response_id`); it never carries exception text.
 
+## Streaming
+
+A streaming request gets the stream in its client's format. When the provider speaks that format, the upstream bytes pass through unchanged. Otherwise each upstream event is translated as it arrives, and the client's stream keeps its format's rules even when the upstream breaks them:
+
+- One start event comes first; each text, reasoning or tool-call block is started once and stopped once, under its own index.
+- A successful stream ends with one stop reason and its usage: Anthropic `message_delta` then `message_stop`, a Chat finish chunk then `data: [DONE]`, a Responses `response.completed` or `response.incomplete`.
+- An upstream stream that ends without a stop reason (no `stop_reason`, `finish_reason` or `response.completed`) ends in an `api_error` error event, `upstream stream ended before completion`. Rosetta never reports a stop reason the upstream did not give.
+- An error is the last event. On Chat it is the error object, with no `finish_reason` and no `data: [DONE]` after it, as OpenAI ends a failed stream.
+
 ## Claude Code Integration
 
 Rosetta is a fully compatible [Claude Code LLM gateway](https://code.claude.com/docs/en/llm-gateway). Point Claude Code at Rosetta and all configured providers appear in the `/model` picker — including non-Anthropic models.
@@ -481,6 +490,8 @@ Adds `upstream_request` and `upstream_response`; with `log_completed`, `request_
 {"ts":"2026-09-30T13:31:17.664Z","level":"debug","event":"upstream_request","request_id":"b4f81a35294d4639","provider":"octo","path":"/v1/chat/completions","upstream_model":"deepseek-v4.1-flash","stream":true,"body_bytes":48211}
 {"ts":"2026-09-30T13:31:20.074Z","level":"debug","event":"upstream_response","request_id":"b4f81a35294d4639","status":200,"ttfb_ms":2410}
 ```
+
+`stream_summary` is logged once a translated stream ends: `dropped_events`, the upstream events Rosetta dropped because they broke the stream rules (a delta for a block that never started, a second stop for one block).
 
 `upstream_response` carries `upstream_request_id` when the provider sends a `request-id` or `x-request-id` header. With `log_headers`, `request_started`, `upstream_request` and `upstream_response` gain `headers`; values of `authorization`, `proxy-authorization`, `x-api-key`, `api-key`, `cookie`, `set-cookie` and every header a provider sets from `extra_headers_env` are replaced by `***`. With `log_bodies` they gain `body` (the first 64 KiB), `body_bytes`, and `body_truncated: true` when cut; a successful streaming response body is never logged.
 

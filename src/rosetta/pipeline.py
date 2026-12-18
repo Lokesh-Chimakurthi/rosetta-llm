@@ -60,6 +60,7 @@ from rosetta.observability import RequestLog, log_translation_failed, request_lo
 from rosetta.routes.health import record_provider_status
 from rosetta.routing import ModelNotFound, Route, resolve_model
 from rosetta.stream_codecs import anthropic as ac_stream
+from rosetta.stream_codecs.terminal import ensure_terminal
 from rosetta.upstream import (
     UpstreamClient,
     UpstreamError,
@@ -356,6 +357,8 @@ async def _relay_stream(
         yield format_stream_error(inbound_format, kind, RESPONSE_UNTRANSLATABLE)
     finally:
         await stack.aclose()
+        if translated:
+            rec.log_stream_summary()
 
 
 async def _translate(
@@ -408,7 +411,11 @@ async def _translate(
             )
         try:
             ir_events = _usage_tap(
-                STREAM_PARSE[provider_format](stream.iter_bytes()), request_log()
+                ensure_terminal(
+                    STREAM_PARSE[provider_format](stream.iter_bytes()),
+                    requested_model=route.requested_id,
+                ),
+                request_log(),
             )
             if inbound_format == "anthropic":
                 ir_events = ac_stream.wrap_with_ping(ir_events)

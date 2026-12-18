@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import AsyncIterator
 from typing import Any
 
 import orjson
 
 from rosetta.ir.events import (
+    UNSTARTED_PART,
     CanonicalStreamEvent,
     ErrorEvent,
     MessageDeltaEvent,
@@ -26,19 +28,22 @@ MAX_WHITESPACE_RUN = 20
 
 async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEvent]:
     """Parse OpenAI Responses semantic event stream into canonical IR events."""
-    current_item_index = -1
+    indices = itertools.count()
+    # Upstream output_index -> IR part index.
+    items: dict[int, int] = {}
+    current_item = -1
     ws_counters: dict[int, int] = {}
-    # The Responses API ends its stream after response.completed/incomplete
-    # with no [DONE]; some compatible servers still send one afterwards.
-    terminated = False
     saw_tool_call = False
+
+    def part(data: dict[str, Any]) -> int:
+        return items.get(data.get("output_index", current_item), UNSTARTED_PART)
 
     async for sse in sse_events(chunks):
         data_str = sse.data
+        # The Responses API ends after response.completed/incomplete with no
+        # [DONE]; compatible servers that send one end at the same point.
         if data_str == "[DONE]":
-            if not terminated:
-                terminated = True
-                yield MessageStopEvent()
+            yield MessageStopEvent()
             continue
 
         try:
@@ -56,7 +61,9 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
 
         elif evt_type == "response.output_item.added":
             item = data.get("item", {}) or {}
-            current_item_index = data.get("output_index", 0)
+            current_item = data.get("output_index", 0)
+            items[current_item] = next(indices)
+            current_item_index = items[current_item]
             item_type = item.get("type", "")
             if item_type == "message":
                 yield with_raw(PartStartEvent(index=current_item_index, part_type="text"), data)
@@ -82,7 +89,7 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             if delta_text:
                 yield with_raw(
                     PartDeltaEvent(
-                        index=data.get("output_index", current_item_index),
+                        index=part(data),
                         delta_type="text",
                         text=delta_text,
                     ),
@@ -90,14 +97,14 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
                 )
 
         elif evt_type == "response.output_text.done":
-            yield with_raw(PartStopEvent(index=data.get("output_index", current_item_index)), data)
+            yield with_raw(PartStopEvent(index=part(data)), data)
 
         elif evt_type == "response.reasoning_summary_text.delta":
             delta_text = data.get("delta", "")
             if delta_text:
                 yield with_raw(
                     PartDeltaEvent(
-                        index=data.get("output_index", current_item_index),
+                        index=part(data),
                         delta_type="reasoning",
                         text=delta_text,
                     ),
@@ -105,10 +112,10 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
                 )
 
         elif evt_type == "response.reasoning_summary_text.done":
-            yield with_raw(PartStopEvent(index=data.get("output_index", current_item_index)), data)
+            yield with_raw(PartStopEvent(index=part(data)), data)
 
         elif evt_type == "response.function_call_arguments.delta":
-            idx = data.get("output_index", current_item_index)
+            idx = part(data)
             delta_text = data.get("delta", "")
             if not delta_text:
                 continue
@@ -131,7 +138,7 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             "response.function_call_arguments.done",
             "response.output_item.done",
         ):
-            yield with_raw(PartStopEvent(index=data.get("output_index", current_item_index)), data)
+            yield with_raw(PartStopEvent(index=part(data)), data)
 
         elif evt_type in ("response.completed", "response.incomplete"):
             resp = data.get("response", {}) or {}
@@ -160,9 +167,7 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
                 ),
                 data,
             )
-            if not terminated:
-                terminated = True
-                yield MessageStopEvent()
+            yield MessageStopEvent()
 
         elif evt_type == "response.failed":
             err = (data.get("response", {}) or {}).get("error", {}) or {}

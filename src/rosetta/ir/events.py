@@ -8,6 +8,10 @@ from pydantic import BaseModel, PrivateAttr
 
 from rosetta.ir.response import StopInfo, Usage
 
+# The index a parser gives a delta or stop whose part never started (or already
+# stopped); no part has it, so `ensure_terminal` drops the event and counts it.
+UNSTARTED_PART = -1
+
 
 class MessageStartEvent(BaseModel):
     type: Literal["message_start"] = "message_start"

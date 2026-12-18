@@ -76,6 +76,8 @@ _COMPLETED_DEBUG_FIELDS = (
     "dropped_fields",
     "dropped_params",
 )
+# Counters of one translated stream, logged at debug when it ends.
+_STREAM_SUMMARY_FIELDS = ("dropped_events",)
 
 
 def ms_since(started: float) -> int:
@@ -164,6 +166,7 @@ class RequestLog:
     auto_mode_review: AutoModeReviewOutcome | None = None
     auto_mode_flagged: int | None = None
     auto_mode_review_ms: int | None = None
+    dropped_events: int = 0
     inbound_headers: Mapping[str, str] | None = None
     body_tap: _BodyTap | None = None
     started_logged: bool = False
@@ -183,6 +186,11 @@ class RequestLog:
         if self.log_bodies and self.body_tap is not None:
             event.update(body_fields(bytes(self.body_tap.prefix), self.body_tap.size))
         get_logger().info("request_started", **event)
+
+    def log_stream_summary(self) -> None:
+        """Emit `stream_summary` at debug once a translated stream ends."""
+        if self.debug:
+            get_logger().debug("stream_summary", **_present(self, _STREAM_SUMMARY_FIELDS))
 
     def log_completed(self) -> None:
         names = _COMPLETED_FIELDS + _COMPLETED_DEBUG_FIELDS if self.debug else _COMPLETED_FIELDS

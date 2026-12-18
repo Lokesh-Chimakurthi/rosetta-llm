@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -25,66 +26,50 @@ from rosetta.sse import sse_events
 from rosetta.stop_reasons import OPENAI_CHAT_STOP_IN as _STOP_IN
 from rosetta.stop_reasons import OPENAI_CHAT_STOP_OUT as _STOP_OUT
 
-_TEXT_BLOCK_INDEX = 0  # Conventional index for the assistant text block.
 
+def _usage(usage_data: dict[str, Any]) -> Usage:
+    """IR usage holding only the fields this chunk reports.
 
-def _merge_usage(accumulated: Usage, usage_data: dict[str, Any]) -> None:
-    """Fold one upstream usage payload into the accumulated state, last-wins per field.
-
-    Only fields the chunk actually reports are overwritten, so a later
-    usage-only chunk can add cache/reasoning detail to totals that arrived
-    inline on the finish chunk (and vice versa).
+    `ensure_terminal` merges usage per field, so a later usage-only chunk can
+    add cache or reasoning detail to totals the finish chunk carried.
     """
     prompt_details = usage_data.get("prompt_tokens_details") or {}
     completion_details = usage_data.get("completion_tokens_details") or {}
+    reported: dict[str, int] = {}
     if "prompt_tokens" in usage_data:
-        accumulated.input_tokens = int(usage_data["prompt_tokens"] or 0)
+        reported["input_tokens"] = int(usage_data["prompt_tokens"] or 0)
     if "completion_tokens" in usage_data:
-        accumulated.output_tokens = int(usage_data["completion_tokens"] or 0)
+        reported["output_tokens"] = int(usage_data["completion_tokens"] or 0)
     if "cached_tokens" in prompt_details:
-        accumulated.cache_read_input_tokens = int(prompt_details["cached_tokens"] or 0)
+        reported["cache_read_input_tokens"] = int(prompt_details["cached_tokens"] or 0)
     if "cache_write_tokens" in prompt_details:
-        accumulated.cache_creation_input_tokens = int(prompt_details["cache_write_tokens"] or 0)
+        reported["cache_creation_input_tokens"] = int(prompt_details["cache_write_tokens"] or 0)
     if "reasoning_tokens" in completion_details:
-        accumulated.reasoning_tokens = int(completion_details["reasoning_tokens"] or 0)
+        reported["reasoning_tokens"] = int(completion_details["reasoning_tokens"] or 0)
+    return Usage(**reported)
 
 
 async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEvent]:
     """Parse OpenAI Chat SSE byte stream into canonical IR events.
 
-    Emits exactly one MessageDeltaEvent per stream, at the terminal
-    ([DONE] sentinel or generator exhaustion) right before MessageStopEvent,
-    carrying the fully-accumulated usage and the captured stop reason. With
-    ``stream_options.include_usage`` the usage-only chunk arrives *after* the
-    finish_reason chunk, so emitting at finish_reason would report zeros.
+    Each part gets the next index of a per-stream counter: text and reasoning
+    alternate as separate parts, and each tool call is its own. The finish
+    chunk and each usage-bearing chunk become a MessageDeltaEvent and [DONE]
+    a MessageStopEvent; `ensure_terminal` merges and completes the terminal.
     """
+    indices = itertools.count()
     started = False
-    text_block_open = False
-    reasoning_block_open = False
-    tool_seen: set[int] = set()
-    usage = Usage()
-    stop: StopInfo | None = None
-    terminated = False
+    # The open text or reasoning part: (kind, IR index).
+    flowing: tuple[str, int] | None = None
+    # Upstream tool_calls[].index -> IR index, until the finish chunk closes them.
+    tools: dict[int, int] = {}
 
     async for sse in sse_events(chunks):
-        data_str = sse.data
-        if data_str == "[DONE]":
-            # Guard: a pathological upstream may send [DONE] twice;
-            # the terminal pair (delta + stop) is emitted exactly once.
-            if not terminated:
-                terminated = True
-                if text_block_open:
-                    yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                    text_block_open = False
-                if reasoning_block_open:
-                    yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                    reasoning_block_open = False
-                yield MessageDeltaEvent(stop=stop, usage=usage)
-                yield MessageStopEvent()
+        if sse.data == "[DONE]":
+            yield MessageStopEvent()
             continue
-
         try:
-            data = orjson.loads(data_str)
+            data = orjson.loads(sse.data)
         except orjson.JSONDecodeError:
             continue
         if not isinstance(data, dict):
@@ -94,7 +79,6 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             started = True
             yield with_raw(MessageStartEvent(model=data.get("model", "")), data)
 
-        # Top-level error envelope
         if "error" in data and not data.get("choices"):
             err = data["error"]
             yield with_raw(
@@ -107,62 +91,41 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             continue
 
         # Usage may ride any chunk: a choices-empty one (OpenAI with
-        # include_usage), the finish chunk, or one holding an empty
-        # delta (LiteLLM). The single terminal delta carries the total.
-        _merge_usage(usage, data.get("usage") or {})
+        # include_usage), the finish chunk, or one holding an empty delta (LiteLLM).
+        usage_data = data.get("usage")
+        if isinstance(usage_data, dict) and usage_data:
+            yield MessageDeltaEvent(usage=_usage(usage_data))
 
         choices = data.get("choices") or []
         if not choices:
             continue
-
         choice = choices[0]
         delta = choice.get("delta") or {}
 
-        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-        if reasoning:
-            if not reasoning_block_open:
-                reasoning_block_open = True
-                yield PartStartEvent(index=_TEXT_BLOCK_INDEX, part_type="reasoning")
-            yield with_raw(
-                PartDeltaEvent(
-                    index=_TEXT_BLOCK_INDEX,
-                    delta_type="reasoning",
-                    text=str(reasoning),
-                ),
-                data,
-            )
-
-        content = delta.get("content")
-        if content:
-            if reasoning_block_open:
-                yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                reasoning_block_open = False
-            if not text_block_open:
-                text_block_open = True
-                yield PartStartEvent(index=_TEXT_BLOCK_INDEX, part_type="text")
-            yield with_raw(
-                PartDeltaEvent(
-                    index=_TEXT_BLOCK_INDEX,
-                    delta_type="text",
-                    text=content,
-                ),
-                data,
-            )
+        for kind, text in (
+            ("reasoning", delta.get("reasoning_content") or delta.get("reasoning")),
+            ("text", delta.get("content")),
+        ):
+            if not text:
+                continue
+            if flowing is None or flowing[0] != kind:
+                if flowing is not None:
+                    yield PartStopEvent(index=flowing[1])
+                flowing = (kind, next(indices))
+                yield PartStartEvent(index=flowing[1], part_type=kind)
+            yield with_raw(PartDeltaEvent(index=flowing[1], delta_type=kind, text=str(text)), data)
 
         for tc in delta.get("tool_calls") or []:
-            idx = int(tc.get("index", 0)) + 1  # offset to avoid colliding with text block 0
+            upstream_index = int(tc.get("index", 0))
             func = tc.get("function") or {}
-            if idx not in tool_seen:
-                tool_seen.add(idx)
-                if text_block_open:
-                    yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                    text_block_open = False
-                if reasoning_block_open:
-                    yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                    reasoning_block_open = False
+            if upstream_index not in tools:
+                if flowing is not None:
+                    yield PartStopEvent(index=flowing[1])
+                    flowing = None
+                tools[upstream_index] = next(indices)
                 yield with_raw(
                     PartStartEvent(
-                        index=idx,
+                        index=tools[upstream_index],
                         part_type="tool_call",
                         call_id=tc.get("id", ""),
                         name=func.get("name", ""),
@@ -171,30 +134,22 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
                 )
             args = func.get("arguments")
             if args:
-                yield with_raw(PartDeltaEvent(index=idx, delta_type="json", text=args), data)
+                yield with_raw(
+                    PartDeltaEvent(index=tools[upstream_index], delta_type="json", text=args),
+                    data,
+                )
 
         finish = choice.get("finish_reason")
         if finish:
-            if text_block_open:
-                yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                text_block_open = False
-            if reasoning_block_open:
-                yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                reasoning_block_open = False
-            for idx in tool_seen:
-                yield PartStopEvent(index=idx)
-            tool_seen.clear()
-            stop = StopInfo(normalized=_STOP_IN.get(finish, finish), provider_raw=finish)
-
-    # Generator exhausted without [DONE]: still terminate well-formed so the
-    # stop reason and accumulated usage reach downstream renderers.
-    if started and not terminated:
-        if text_block_open:
-            yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-        if reasoning_block_open:
-            yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-        yield MessageDeltaEvent(stop=stop, usage=usage)
-        yield MessageStopEvent()
+            if flowing is not None:
+                yield PartStopEvent(index=flowing[1])
+                flowing = None
+            for index in tools.values():
+                yield PartStopEvent(index=index)
+            tools.clear()
+            yield MessageDeltaEvent(
+                stop=StopInfo(normalized=_STOP_IN.get(finish, finish), provider_raw=finish)
+            )
 
 
 def _sse(payload: dict[str, Any]) -> bytes:
@@ -202,7 +157,11 @@ def _sse(payload: dict[str, Any]) -> bytes:
 
 
 async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[bytes]:
-    """Render canonical IR events into OpenAI Chat SSE bytes."""
+    """Render canonical IR events into OpenAI Chat SSE bytes.
+
+    Expects the `ensure_terminal` contract. A stream that ends in error ends
+    with the error object, as OpenAI's do: no finish_reason, no [DONE].
+    """
     model = ""
     response_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -210,7 +169,6 @@ async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[b
     tool_index_map: dict[int, int] = {}  # IR index → OpenAI tool_calls[].index
     final_usage: Usage | None = None
     final_finish: str | None = None
-    sent_done = False
 
     def base_chunk() -> dict[str, Any]:
         return {
@@ -296,20 +254,6 @@ async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[b
                 }
             yield _sse(chunk)
             yield b"data: [DONE]\n\n"
-            sent_done = True
 
         elif isinstance(event, ErrorEvent):
             yield _sse({"error": {"message": event.message, "type": event.error_type}})
-
-    # Defensive: ensure [DONE] is sent even if upstream closed without message_stop.
-    if not sent_done:
-        chunk = base_chunk()
-        chunk["choices"][0]["finish_reason"] = final_finish or "stop"
-        if final_usage:
-            chunk["usage"] = {
-                "prompt_tokens": final_usage.input_tokens,
-                "completion_tokens": final_usage.output_tokens,
-                "total_tokens": final_usage.input_tokens + final_usage.output_tokens,
-            }
-        yield _sse(chunk)
-        yield b"data: [DONE]\n\n"

@@ -114,9 +114,10 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 
 ### Streaming
 - **Ping injection**: when outbound format is anthropic, `wrap_with_ping()` emits a `ping` event if 15s pass without an upstream event. Uses a producer-task + queue pattern so the source generator is never cancelled mid-await.
-- **Chat stream**: text blocks emit `PartStartEvent(index=0, part_type="text")` before deltas. `reasoning_content` opens a reasoning block with PartStart. Tool calls get unique indices offset from the text block.
+- **SSE**: `sse.py` is the one decoder (`sse_events`, WHATWG event-stream rules, CR/CRLF/LF) every parser reads through, and the one encoder (`OutboundEvent`, `encode_sse`).
+- **Part indices**: parsers give each part the next index of a per-stream counter, never reused; a delta or stop for a part that is not open carries `UNSTARTED_PART`. Chat text and reasoning alternate as separate parts; each tool call is its own.
+- **Terminal contract**: `stream_codecs/terminal.ensure_terminal` is the one home of the stream rules on translated streams: one MessageStart first (synthesized with the requested model when missing), reused-index starts and deltas/stops for parts not open dropped and counted (`dropped_events`, `stream_summary` at debug), then one merged MessageDelta (first non-null stop, last usage per field) and one MessageStop, or an ErrorEvent last. No stop information → ErrorEvent `api_error` "upstream stream ended before completion"; a stop reason is never fabricated. Renderers trust it and add no terminal of their own; a failed Chat stream ends with the error object (no finish_reason, no `[DONE]`).
 - **Responses stream**: whitespace runaway guard — if >20 consecutive whitespace chars in tool-call argument deltas, emits an error event.
-- **`[DONE]`**: Chat and Responses stream renderers are defensive — they emit a terminal `[DONE]` even if `MessageStopEvent` was never received.
 
 ### Models endpoint
 - Static models: listed in config, emitted immediately.
@@ -175,9 +176,11 @@ Model id format: `<provider_key>/<model_name>` (e.g., `anthropic/claude-opus-4-7
 ## Tests
 
 - `tests/codecs/test_roundtrip.py` — codec property tests: Anthropic round-trip, tool-use input as object, tool-result ordering, Chat→Anthropic tool-call ID preservation, reasoning lossless round-trip (encrypted_content+id via signature), response round-trip, unknown-param passthrough within a format and its absence across formats (shared Chat↔Responses fields excepted), streaming partial-JSON buffering, Chat `cache_control` reaching Anthropic.
+- `tests/stream_codecs/test_matrix.py` — every upstream fixture translated for every other client format through the app: the client format's validator, then text, reasoning, refusal, tool calls, stop and usage against hand-derived expectations. Failing pairs are strict xfails naming the task that fixes them (`0006` for every Responses client).
+- `tests/stream_codecs/test_terminal.py` — each `ensure_terminal` rule; `tests/stream_codecs/test_parse.py` — parser properties on every fixture (unique part indices); `tests/test_sse.py` — the decoder against the WHATWG examples, any chunking, and the validators' `parse_sse`.
 - `tests/support/upstream.py` — `FakeUpstream` (an httpx2 transport routing by provider key and path, recording every request; `add_json`, `add_sse` with fixture name or bytes plus `chunk_size`/`delay_s`, `add_error`, `streams_opened`/`streams_closed`), `build_client(config, fake)` and `load_fixture(fmt, name)`. Tests never patch the network.
-- `tests/support/contracts.py` — SDK-schema plus lifecycle validators for every wire format (`validate_anthropic_message/stream`, `validate_chat_completion/stream`, `validate_response/responses_stream`); each failure starts with `[<rule>]`.
-- `tests/fixtures/sse/<format>/` — upstream SSE fixtures (text, tool_call, reasoning, error_midstream; anthropic also tool_call_safeguards), each opening with a comment naming the documentation it follows.
+- `tests/support/contracts.py` — SDK-schema plus lifecycle validators for every wire format (`validate_anthropic_message/stream`, `validate_chat_completion/stream`, `validate_chat_error_stream`, `validate_response/responses_stream`); each failure starts with `[<rule>]`.
+- `tests/fixtures/sse/<format>/` — upstream SSE fixtures (text, tool_call, reasoning, error_midstream and the variants the matrix lists), each opening with a comment naming the documentation it follows.
 - `tests/test_harness.py` — the harness itself: fixtures pass, targeted mutations fail their named rule, passthrough stays byte-identical under any upstream chunking (hypothesis).
 - `tests/test_upstream.py` — `UpstreamClient` contract: error-status streams, capped error body, stream headers, credential header only with a key, configured timeouts on each request, `max_connections` and `pool` against a loopback server, transport-error kinds without host leakage.
 - `tests/test_routing.py` — the resolution order table (gateway prefix, aliases, default provider, slashes in model names) and unknown prefixes never rerouted.

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -17,6 +18,7 @@ import orjson
 
 from rosetta.codecs.anthropic import parse_usage, uncached_input_tokens
 from rosetta.ir.events import (
+    UNSTARTED_PART,
     CanonicalStreamEvent,
     ErrorEvent,
     MessageDeltaEvent,
@@ -28,7 +30,7 @@ from rosetta.ir.events import (
     PingEvent,
 )
 from rosetta.ir.helpers import with_raw
-from rosetta.ir.response import StopInfo
+from rosetta.ir.response import StopInfo, Usage
 from rosetta.sse import sse_events
 from rosetta.stop_reasons import ANTHROPIC_STOP as _STOP_NORM
 
@@ -40,7 +42,10 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
     output count and sometimes cumulative prompt counts; the delta's usage
     is their merge, a field the delta reports winning.
     """
-    current_block_index = -1
+    indices = itertools.count()
+    # Upstream block index -> IR part index, while that block is open.
+    open_blocks: dict[int, int] = {}
+    current_block = -1
     start_usage: dict[str, Any] = {}
 
     async for sse in sse_events(chunks):
@@ -58,12 +63,13 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             yield with_raw(MessageStartEvent(model=msg.get("model", "")), msg)
         elif evt == "content_block_start":
             block = data.get("content_block", {}) or {}
-            current_block_index = data.get("index", 0)
+            current_block = data.get("index", 0)
             btype = block.get("type", "")
             part_type_map = {"text": "text", "thinking": "reasoning", "tool_use": "tool_call"}
+            open_blocks[current_block] = next(indices)
             yield with_raw(
                 PartStartEvent(
-                    index=current_block_index,
+                    index=open_blocks[current_block],
                     part_type=part_type_map.get(btype, btype),
                     call_id=block.get("id") if btype == "tool_use" else None,
                     name=block.get("name") if btype == "tool_use" else None,
@@ -71,7 +77,7 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
                 block,
             )
         elif evt == "content_block_delta":
-            idx = data.get("index", current_block_index)
+            idx = open_blocks.get(data.get("index", current_block), UNSTARTED_PART)
             delta = data.get("delta", {}) or {}
             dtype = delta.get("type", "")
             if dtype == "text_delta":
@@ -89,19 +95,23 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
                     index=idx, delta_type="signature", text=delta.get("signature", "")
                 )
         elif evt == "content_block_stop":
-            yield PartStopEvent(index=data.get("index", current_block_index))
+            yield PartStopEvent(
+                index=open_blocks.pop(data.get("index", current_block), UNSTARTED_PART)
+            )
         elif evt == "message_delta":
             delta = data.get("delta", {}) or {}
             reported = {k: v for k, v in (data.get("usage") or {}).items() if v is not None}
-            stop_reason = delta.get("stop_reason", "") or ""
-            yield MessageDeltaEvent(
-                stop=StopInfo(
+            stop_reason = delta.get("stop_reason")
+            stop = (
+                StopInfo(
                     normalized=_STOP_NORM.get(stop_reason, stop_reason),
                     provider_raw=stop_reason,
                     stop_sequence=delta.get("stop_sequence"),
-                ),
-                usage=parse_usage({**start_usage, **reported}),
+                )
+                if isinstance(stop_reason, str) and stop_reason
+                else None
             )
+            yield MessageDeltaEvent(stop=stop, usage=parse_usage({**start_usage, **reported}))
         elif evt == "message_stop":
             yield MessageStopEvent()
         elif evt == "ping":
@@ -145,28 +155,26 @@ def _message_delta_payload(event: MessageDeltaEvent) -> dict[str, Any]:
     if event.stop:
         delta_data["stop_reason"] = _STOP_NORM.get(event.stop.normalized, event.stop.provider_raw)
         delta_data["stop_sequence"] = event.stop.stop_sequence
-    usage_data: dict[str, Any] = {"output_tokens": 0}
-    if event.usage:
-        u = event.usage
-        usage_data["input_tokens"] = uncached_input_tokens(u)
-        usage_data["output_tokens"] = u.output_tokens
-        if u.cache_read_input_tokens:
-            usage_data["cache_read_input_tokens"] = u.cache_read_input_tokens
-        if u.cache_creation_input_tokens:
-            usage_data["cache_creation_input_tokens"] = u.cache_creation_input_tokens
+    # An upstream that reported no usage still gets the counts Anthropic clients read.
+    u = event.usage or Usage()
+    usage_data: dict[str, Any] = {
+        "input_tokens": uncached_input_tokens(u),
+        "output_tokens": u.output_tokens,
+    }
+    if u.cache_read_input_tokens:
+        usage_data["cache_read_input_tokens"] = u.cache_read_input_tokens
+    if u.cache_creation_input_tokens:
+        usage_data["cache_creation_input_tokens"] = u.cache_creation_input_tokens
     return {"type": "message_delta", "delta": delta_data, "usage": usage_data}
 
 
 async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[bytes]:
     """Render canonical IR events into Anthropic SSE bytes.
 
-    A received MessageDeltaEvent is held rather than yielded: real Anthropic
-    sends exactly one usage-bearing message_delta at the end of the stream,
-    so the held delta (merged last-wins if several arrive) flushes right
-    before message_stop — or at generator end if the stream was truncated.
+    Expects the `ensure_terminal` contract: one MessageDelta right before
+    MessageStop, or an ErrorEvent last.
     """
     message_id = f"msg_{uuid.uuid4().hex[:24]}"
-    held_delta: MessageDeltaEvent | None = None
     # Anthropic block indices are dense from 0, one start and one stop each.
     # IR indices are the upstream's: Chat offsets tool calls by 1 and reuses 0
     # for reasoning then text, Responses uses output_index. So every start takes
@@ -258,18 +266,8 @@ async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[b
                 "content_block_stop", {"type": "content_block_stop", "index": open_index}
             )
         elif isinstance(event, MessageDeltaEvent):
-            # Hold until terminal; several deltas merge last-wins per field.
-            if held_delta is None:
-                held_delta = event
-            else:
-                held_delta = MessageDeltaEvent(
-                    stop=event.stop or held_delta.stop,
-                    usage=event.usage if event.usage is not None else held_delta.usage,
-                )
+            yield sse_event("message_delta", _message_delta_payload(event))
         elif isinstance(event, MessageStopEvent):
-            if held_delta is not None:
-                yield sse_event("message_delta", _message_delta_payload(held_delta))
-                held_delta = None
             yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
         elif isinstance(event, PingEvent):
             yield PING_EVENT
@@ -281,11 +279,6 @@ async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[b
                     "error": {"type": event.error_type, "message": event.message},
                 },
             )
-
-    # Defensive: upstream closed without message_stop — flush the held delta
-    # so a truncated stream still reports its stop reason and usage.
-    if held_delta is not None:
-        yield sse_event("message_delta", _message_delta_payload(held_delta))
 
 
 async def wrap_with_ping(

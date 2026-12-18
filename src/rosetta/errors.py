@@ -68,6 +68,54 @@ _TYPES: Mapping[Format, Mapping[int, str]] = {
     "openai_responses": _RESPONSES_TYPES,
 }
 
+# The status an upstream's error `type` or `code` stands for, whatever its format,
+# so a client gets its own format's type for it (`error_type_for`). Anthropic:
+# https://platform.claude.com/docs/en/api/errors; Chat types and codes:
+# https://platform.openai.com/docs/guides/error-codes; Responses `error.code`:
+# the openai SDK's `ResponseError`, and Open Responses' error types.
+_UPSTREAM_ERROR_STATUS: Mapping[str, int] = {
+    "invalid_request_error": 400,
+    "invalid_request": 400,
+    "context_length_exceeded": 400,
+    "invalid_prompt": 400,
+    "data_residency_mismatch": 400,
+    "bio_policy": 400,
+    "misalignment_policy_violation": 400,
+    "invalid_image": 400,
+    "invalid_image_format": 400,
+    "invalid_base64_image": 400,
+    "invalid_image_url": 400,
+    "image_too_large": 400,
+    "image_too_small": 400,
+    "image_parse_error": 400,
+    "image_content_policy_violation": 400,
+    "invalid_image_mode": 400,
+    "image_file_too_large": 400,
+    "unsupported_image_media_type": 400,
+    "empty_image_file": 400,
+    "failed_to_download_image": 400,
+    "image_file_not_found": 400,
+    "authentication_error": 401,
+    "invalid_api_key": 401,
+    "billing_error": 402,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "not_found": 404,
+    "model_not_found": 404,
+    "conflict_error": 409,
+    "request_too_large": 413,
+    "rate_limit_error": 429,
+    "rate_limit_exceeded": 429,
+    "too_many_requests": 429,
+    "insufficient_quota": 429,
+    "api_error": 500,
+    "server_error": 500,
+    "model_error": 500,
+    "timeout_error": 504,
+    "vector_store_timeout": 504,
+    "overloaded_error": 529,
+}
+
 _UPSTREAM_TEXT_LIMIT = 512
 # Claude Code compacts on this wording (or `capability_rejected: prompt_too_long`):
 # https://code.claude.com/docs/en/claude-apps-gateway-config#upstream-error-messages
@@ -116,6 +164,17 @@ def error_type_for(fmt: Format, status: int) -> str:
         return known
     client, server = _FALLBACK_TYPES[fmt]
     return server if status >= 500 else client
+
+
+def upstream_error_status(*codes: object, default: int = 502) -> int:
+    """The status the first recognized upstream error `type` or `code` in `codes` stands for.
+
+    `default` (502: the upstream failed, why unknown) when none is recognized.
+    """
+    for code in codes:
+        if isinstance(code, str) and (status := _UPSTREAM_ERROR_STATUS.get(code)) is not None:
+            return status
+    return default
 
 
 def error_body(

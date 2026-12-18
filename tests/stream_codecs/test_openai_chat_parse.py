@@ -1,30 +1,36 @@
-"""OpenAI Chat stream parse tests — usage accumulation and single terminal delta."""
+"""OpenAI Chat stream parse tests — usage accumulation and the single terminal delta.
+
+Events go through `ensure_terminal`, as in the pipeline: it owns the single
+terminal delta, the parser the per-chunk usage it merges.
+"""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 
 import orjson
 
 from rosetta.ir.events import (
+    ErrorEvent,
     MessageDeltaEvent,
     MessageStopEvent,
-    PartStopEvent,
 )
 from rosetta.stream_codecs import openai_chat as oc_stream
+from rosetta.stream_codecs.terminal import ensure_terminal
 
 
 def _chunk(payload: dict[str, object]) -> bytes:
     return b"data: " + orjson.dumps(payload) + b"\n\n"  # type: ignore[arg-type]
 
 
-async def _feed(*parts: bytes) -> AsyncIterator[bytes]:
+async def _feed(*parts: bytes) -> AsyncGenerator[bytes]:
     for p in parts:
         yield p
 
 
 async def _parse(*parts: bytes) -> list[object]:
-    return [ev async for ev in oc_stream.parse(_feed(*parts))]
+    events = ensure_terminal(oc_stream.parse(_feed(*parts)), requested_model="m")
+    return [ev async for ev in events]
 
 
 def _deltas(events: list[object]) -> list[MessageDeltaEvent]:
@@ -83,8 +89,8 @@ async def test_chat_stream_usage_after_finish_then_done_single_delta() -> None:
     assert delta.usage.output_tokens == 40
     assert delta.usage.cache_read_input_tokens == 7
     assert delta.stop is not None
-    assert delta.stop.normalized == "max_tokens"
-    assert delta.stop.provider_raw == "max_tokens"
+    assert delta.stop.reason == "max_tokens"
+    assert delta.stop.raw == "max_tokens"
 
 
 async def test_chat_stream_usage_inline_on_finish_chunk_single_delta() -> None:
@@ -125,7 +131,7 @@ async def test_chat_stream_usage_inline_on_finish_chunk_single_delta() -> None:
     assert delta.usage.output_tokens == 2
     assert delta.usage.cache_read_input_tokens == 3
     assert delta.stop is not None
-    assert delta.stop.normalized == "end_turn"
+    assert delta.stop.reason == "end_turn"
 
 
 async def test_chat_stream_usage_on_trailing_chunk_with_empty_choice_delta() -> None:
@@ -175,11 +181,11 @@ async def test_chat_stream_usage_on_trailing_chunk_with_empty_choice_delta() -> 
     assert delta.usage.output_tokens == 8
     assert delta.usage.cache_read_input_tokens == 25769
     assert delta.stop is not None
-    assert delta.stop.normalized == "max_tokens"
+    assert delta.stop.reason == "max_tokens"
 
 
-async def test_chat_stream_usage_zero_when_upstream_sends_none() -> None:
-    """Stream ending without any usage still gets one zero-usage delta before stop."""
+async def test_chat_stream_usage_absent_when_upstream_sends_none() -> None:
+    """Stream ending without any usage: one delta before stop, usage not reported."""
     events = await _parse(
         _chunk(
             {
@@ -206,14 +212,11 @@ async def test_chat_stream_usage_zero_when_upstream_sends_none() -> None:
     assert isinstance(events[-2], MessageDeltaEvent)
     assert isinstance(events[-1], MessageStopEvent)
 
-    delta = deltas[0]
-    assert delta.usage is not None
-    assert delta.usage.input_tokens == 0
-    assert delta.usage.output_tokens == 0
+    assert deltas[0].usage is None
 
 
-async def test_chat_stream_usage_stop_none_when_no_finish_reason() -> None:
-    """No finish_reason ever, [DONE] arrives: delta carries stop=None."""
+async def test_chat_stream_without_finish_reason_ends_in_error() -> None:
+    """No finish_reason ever, [DONE] arrives: an error, never a fabricated stop."""
     events = await _parse(
         _chunk(
             {
@@ -226,16 +229,8 @@ async def test_chat_stream_usage_stop_none_when_no_finish_reason() -> None:
         b"data: [DONE]\n\n",
     )
 
-    deltas = _deltas(events)
-    assert len(deltas) == 1
-    assert isinstance(events[-2], MessageDeltaEvent)
-    assert isinstance(events[-1], MessageStopEvent)
-
-    delta = deltas[0]
-    assert delta.stop is None
-    assert delta.usage is not None
-    # Open text block is closed before the terminal delta.
-    assert isinstance(events[-3], PartStopEvent)
+    assert _deltas(events) == []
+    assert events[-1] == ErrorEvent(status=502, message="upstream stream ended before completion")
 
 
 async def test_chat_stream_usage_flushed_on_exhaustion_without_done() -> None:
@@ -270,7 +265,7 @@ async def test_chat_stream_usage_flushed_on_exhaustion_without_done() -> None:
     assert delta.usage.input_tokens == 9
     assert delta.usage.output_tokens == 4
     assert delta.stop is not None
-    assert delta.stop.normalized == "max_tokens"
+    assert delta.stop.reason == "max_tokens"
 
 
 async def test_chat_stream_usage_double_done_emits_single_terminal_pair() -> None:
@@ -290,26 +285,3 @@ async def test_chat_stream_usage_double_done_emits_single_terminal_pair() -> Non
 
     assert len(_deltas(events)) == 1
     assert sum(isinstance(e, MessageStopEvent) for e in events) == 1
-
-
-async def test_chat_stream_usage_reasoning_block_closed_at_done_without_finish() -> None:
-    """Reasoning-only stream with no finish_reason: the block is closed at [DONE]."""
-    events = await _parse(
-        _chunk(
-            {
-                "id": "x",
-                "object": "chat.completion.chunk",
-                "model": "m1",
-                "choices": [
-                    {"index": 0, "delta": {"reasoning_content": "thinking"}, "finish_reason": None}
-                ],
-            }
-        ),
-        b"data: [DONE]\n\n",
-    )
-
-    stops = [e for e in events if isinstance(e, PartStopEvent)]
-    assert len(stops) == 1, "the open reasoning block must be closed at the terminal"
-    assert isinstance(events[-3], PartStopEvent)
-    assert isinstance(events[-2], MessageDeltaEvent)
-    assert isinstance(events[-1], MessageStopEvent)

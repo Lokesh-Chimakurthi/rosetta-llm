@@ -1,0 +1,16 @@
+: Reasoning in delta.reasoning_content (the convention documented at
+: https://api-docs.deepseek.com/guides/reasoning_model), then text, then a
+: tool call as in https://platform.openai.com/docs/api-reference/chat-streaming
+
+data: {"id":"chatcmpl-rtt","object":"chat.completion.chunk","created":1694268194,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":"The user wants the weather in Paris."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-rtt","object":"chat.completion.chunk","created":1694268194,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"Checking the weather.","reasoning_content":null},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-rtt","object":"chat.completion.chunk","created":1694268194,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_rtt1","type":"function","function":{"name":"get_weather","arguments":""}}]},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-rtt","object":"chat.completion.chunk","created":1694268194,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"location\": \"Paris\"}"}}]},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-rtt","object":"chat.completion.chunk","created":1694268194,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+

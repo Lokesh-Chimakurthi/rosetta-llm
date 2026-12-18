@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any
 
 import orjson
@@ -16,17 +16,20 @@ from rosetta.ir.events import (
     PartStartEvent,
     PartStopEvent,
 )
-from rosetta.ir.response import StopInfo, Usage
+from rosetta.ir.response import Usage
+from rosetta.stop_reasons import StopInfo, StopReason
+from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs import anthropic as ac_stream
 
 
-async def _feed(*events: CanonicalStreamEvent) -> AsyncIterator[CanonicalStreamEvent]:
+async def _feed(*events: CanonicalStreamEvent) -> AsyncGenerator[CanonicalStreamEvent]:
     for e in events:
         yield e
 
 
 async def _render(*events: CanonicalStreamEvent) -> bytes:
-    return b"".join([chunk async for chunk in ac_stream.render(_feed(*events))])
+    options = RenderOptions(include_usage=False)
+    return b"".join([chunk async for chunk in ac_stream.render(_feed(*events), options)])
 
 
 def _sse_events(rendered: bytes) -> list[tuple[str, dict[str, Any]]]:
@@ -51,7 +54,7 @@ def _full_sequence(stop_normalized: str = "end_turn") -> list[CanonicalStreamEve
         PartDeltaEvent(index=0, delta_type="text", text="hi"),
         PartStopEvent(index=0),
         MessageDeltaEvent(
-            stop=StopInfo(normalized=stop_normalized, provider_raw=stop_normalized),
+            stop=StopInfo(reason=StopReason(stop_normalized), raw=stop_normalized),
             usage=Usage(input_tokens=10, output_tokens=5, cache_read_input_tokens=7),
         ),
         MessageStopEvent(),
@@ -73,7 +76,7 @@ async def test_anthropic_render_single_terminal_delta_with_cache_fields() -> Non
     # Anthropic semantics: 10 - 7 cached = 3 non-cached input tokens.
     assert payload["usage"]["input_tokens"] == 3
     assert payload["usage"]["cache_read_input_tokens"] == 7
-    assert "cache_creation_input_tokens" not in payload["usage"]
+    assert payload["usage"]["cache_creation_input_tokens"] == 0
     assert payload["delta"]["stop_reason"] == "end_turn"
 
 
@@ -87,44 +90,3 @@ async def test_anthropic_render_message_start_has_four_zeroed_usage_fields() -> 
         "cache_read_input_tokens": 0,
         "cache_creation_input_tokens": 0,
     }
-
-
-async def test_anthropic_render_truncated_stream_flushes_held_delta() -> None:
-    """Delta held with no message_stop: still flushed at generator end."""
-    rendered = await _render(
-        MessageStartEvent(model="m1"),
-        MessageDeltaEvent(
-            stop=StopInfo(normalized="max_tokens", provider_raw="max_tokens"),
-            usage=Usage(input_tokens=10, output_tokens=5),
-        ),
-    )
-    events = _sse_events(rendered)
-    names = [name for name, _ in events]
-
-    assert names.count("message_delta") == 1
-    assert names[-1] == "message_delta"
-    _, payload = events[-1]
-    assert payload["usage"]["input_tokens"] == 10
-    assert payload["delta"]["stop_reason"] == "max_tokens"
-
-
-async def test_anthropic_render_multiple_deltas_merge_last_wins() -> None:
-    """Defensive: several deltas must not corrupt — merged, single emission."""
-    rendered = await _render(
-        MessageStartEvent(model="m1"),
-        MessageDeltaEvent(usage=Usage(input_tokens=10, output_tokens=1)),
-        MessageDeltaEvent(
-            stop=StopInfo(normalized="end_turn", provider_raw="end_turn"),
-            usage=Usage(input_tokens=4, output_tokens=2),
-        ),
-        MessageStopEvent(),
-    )
-    events = _sse_events(rendered)
-    names = [name for name, _ in events]
-
-    assert names.count("message_delta") == 1
-    assert names[-1] == "message_stop"
-    _, payload = events[names.index("message_delta")]
-    assert payload["usage"]["input_tokens"] == 4
-    assert payload["usage"]["output_tokens"] == 2
-    assert payload["delta"]["stop_reason"] == "end_turn"

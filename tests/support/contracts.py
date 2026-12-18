@@ -192,6 +192,30 @@ def validate_chat_stream(raw: bytes, *, include_usage: bool) -> None:
         _fail("chat.usage_last", "last chunk must have choices == [] and usage")
 
 
+def validate_chat_error_stream(raw: bytes) -> None:
+    """A Chat Completions stream that fails mid-way, as OpenAI ends one.
+
+    SDK chunks, then one `{"error": {...}}` object as the last event: no
+    finish_reason (the response did not finish) and no [DONE] after it, so
+    a client that waits for [DONE] never reads a failed stream as complete.
+    """
+    events = parse_sse(raw)
+    if not events or events[-1].data == "[DONE]":
+        _fail("chat.error_last", "stream does not end with an error object")
+    last = _json("chat.json", events[-1].data, "last event")
+    if not isinstance(last, dict) or not isinstance(last.get("error"), dict):
+        _fail("chat.error_last", f"last event is not an error object: {events[-1].data[:200]}")
+    for i, ev in enumerate(events[:-1]):
+        if ev.data == "[DONE]":
+            _fail("chat.error_last", f"event {i}: [DONE] in a failed stream")
+        chunk = _json("chat.json", ev.data, f"event {i}")
+        if isinstance(chunk, dict) and "error" in chunk:
+            _fail("chat.error_last", f"event {i}: error before the last event")
+        _model("chat.sdk_schema", ChatCompletionChunk, chunk, f"event {i}")
+        if any(choice.get("finish_reason") is not None for choice in chunk["choices"]):
+            _fail("chat.error_without_finish", f"event {i}: a failed stream carries finish_reason")
+
+
 def validate_response(body: Any) -> None:
     _model("responses.response_schema", Response, body, "response")
 

@@ -126,6 +126,7 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[proxy] trust_proxy_headers` | `false` | Honour `X-Forwarded-*` from `forwarded_allow_ips` |
 | `[proxy] forwarded_allow_ips` | `"127.0.0.1"` | Comma-separated IPs trusted for proxy headers |
 | `[proxy] max_request_bytes` | `33554432` (32 MiB, Anthropic's Messages limit) | Larger request bodies are refused with a 413 before parsing |
+| `[proxy] stream_keepalive_seconds` | `15.0` | Seconds without upstream output before a translated stream gets a keepalive; `0` sends none, at most `300` (see [Streaming](#streaming)) |
 | `[providers.<key>] format` | required | `openai_chat`, `openai_responses` or `anthropic` |
 | `[providers.<key>] base_url` | required | Provider root, an `http://` or `https://` URL (checked at load); Rosetta appends `/chat/completions`, `/responses` or `/messages` |
 | `[providers.<key>] api_key` / `api_key_env` | none | The key, or the variable holding it; at most one. With neither, no credential header is sent (local servers) |
@@ -245,7 +246,24 @@ Every error uses the envelope of the API the endpoint speaks: `{"type": "error",
 - **Streams**: a `stream: true` request opens the upstream before answering, so an upstream error status reaches the client as that status with a JSON error body (per the rules above), never as HTTP 200 followed by an error event. Only a failure after the stream has started is an in-stream error event.
 - **Response headers**: every response that had an upstream reply, success or error, streamed or not, carries the upstream's `request-id`, `x-should-retry`, `anthropic-ratelimit-*`, `anthropic-priority-*` and `x-ratelimit-*` headers unchanged, its `x-request-id` as `x-upstream-request-id` (Rosetta's own `x-request-id` stays), and `retry-after` as integer seconds, the form [Claude Code reads](https://code.claude.com/docs/en/llm-gateway-protocol#response-headers): an HTTP-date (any of RFC 9110's three forms) becomes the seconds left (at least 0), `retry-after-ms` is rounded up to seconds when `retry-after` is absent, and an unreadable value is dropped. Values above 60 pass through unchanged; Claude Code then stops retrying.
 - **Provider unreachable**: 502 when the connection fails or breaks, 504 when it times out; the message names the provider key, never its URL.
+- **Failed responses**: a translated Responses reply whose `status` is `failed` or `cancelled` carries the upstream's `error.message` with the status its `error.code` stands for (429 for `rate_limit_exceeded`, 400 for `invalid_prompt` and the image codes, 500 for `server_error`, 504 for `vector_store_timeout`, 502 for a code Rosetta does not know); in a stream it is an error event.
 - **Untranslatable**: a request Rosetta cannot express in the provider's format is a 400, and an upstream reply it cannot translate back is a 502. The message names the direction, or the field and its remedy (for example `previous_response_id`); it never carries exception text.
+
+## Streaming
+
+A streaming request gets the stream in its client's format. When the provider speaks that format, the upstream bytes pass through unchanged. Otherwise each upstream event is translated as it arrives, and the client's stream keeps its format's rules even when the upstream breaks them:
+
+- One start event comes first; each text, reasoning or tool-call block is started once and stopped once, under its own index.
+- A successful stream ends with one stop reason and its usage: Anthropic `message_delta` then `message_stop`, a Chat finish chunk then `data: [DONE]`, a Responses `response.completed` or `response.incomplete`.
+- Stop reasons map the same way on streams and whole responses: Chat `stop` (or a value Rosetta does not know) is `tool_use` when the reply holds tool calls and `end_turn` otherwise, `length` is `max_tokens`, `content_filter` is `refusal`; a Responses `completed` is `tool_use` or `end_turn` the same way, `incomplete` is `max_tokens` (`refusal` for `content_filter`). Towards OpenAI clients, `max_tokens` and `model_context_window_exceeded` are Chat `length` and Responses `incomplete` with `incomplete_details.reason` `max_output_tokens`, `refusal` is Chat `content_filter` and Responses `incomplete` with `content_filter`; every other reason is `completed`, and Chat `stop` or `tool_calls`.
+- Usage means the same in every format: OpenAI clients' `prompt_tokens` / `input_tokens` count cached prompt tokens too, Anthropic clients' `input_tokens` does not, and the cache counts (`cache_read_input_tokens` and `cache_creation_input_tokens`, or `cached_tokens` and `cache_write_tokens`) and the reasoning count are always present.
+- Reasoning travels with its signature: a Responses reasoning item's `encrypted_content` and `id` reach Anthropic clients as the thinking block's `signature_delta` (`<encrypted_content>@<id>`), and an Anthropic thinking block's signature (or a redacted block's data) reaches Responses clients as the reasoning item's `encrypted_content`, tagged `an1#t:` (or `an1#r:`), so the block goes back to Anthropic unchanged when the client sends the item back. A refusal reaches Anthropic clients as text with stop reason `refusal`, Chat clients as `refusal` deltas. Anthropic server tools (`server_tool_use`, `web_search_tool_result`, `mcp_tool_use`) ran upstream, so OpenAI clients get only the answer text, never a tool call to run.
+- A model that loops on whitespace in a tool call's arguments (more than 256 whitespace characters in a row between JSON tokens, far more than any pretty-printing; indentation inside a string value does not count) is cut off: the client gets an `api_error` error event, `upstream model produced runaway whitespace in tool arguments; stream aborted`, and Rosetta closes the upstream stream. Applies to `openai_chat` and `openai_responses` providers.
+- A quiet upstream (a model thinking before it writes) still sends bytes: after `proxy.stream_keepalive_seconds` (15 s) without output, the client gets an SSE comment, `: keepalive`, or, once `message_start` is out, an Anthropic `ping` event. Claude Code gives up on a stream silent for 300 s ([streaming idle watchdogs](https://code.claude.com/docs/en/network-config#streaming-idle-watchdogs)) and counts both. Passthrough streams are relayed unchanged, upstream pings included, except those whose auto mode review Rosetta answers, which get keepalives while the classifier works.
+- A client that disconnects closes the upstream stream at once; Rosetta never drains it.
+- Chat clients get usage only when they ask for it with `stream_options.include_usage`: a chunk with `choices: []` and `usage` after the finish chunk, as OpenAI sends it.
+- An upstream stream that ends without a stop reason (no `stop_reason`, `finish_reason` or `response.completed`) ends in an `api_error` error event, `upstream stream ended before completion`. Rosetta never reports a stop reason the upstream did not give.
+- An error is the last event, with the client format's own error type for the upstream's error (an OpenAI `rate_limit_exceeded` reaches Anthropic clients as `rate_limit_error`); a cause Rosetta does not recognize is `api_error` / `server_error`. On Chat it is the error object, with no `finish_reason` and no `data: [DONE]` after it, as OpenAI ends a failed stream.
 
 ## Claude Code Integration
 
@@ -323,7 +341,7 @@ In [auto mode](https://code.claude.com/docs/en/permission-modes#server-side-clas
 | Provider | Who reviews | What Rosetta does |
 | --- | --- | --- |
 | `anthropic` with `auto_mode_review = "upstream"` (the default) | The provider, as the Anthropic API does | Forwards `safeguards`, the beta value and `safeguard_results` byte for byte, and never rewrites tool-use ids |
-| `anthropic` with `auto_mode_review = "rosetta"` | `auto_mode.classifier_model` | Strips `safeguards` and its beta value before forwarding, then adds the verdicts; every other event passes through byte for byte |
+| `anthropic` with `auto_mode_review = "rosetta"` | `auto_mode.classifier_model` | Strips `safeguards` and its beta value before forwarding, then adds the verdicts; every other event passes through unchanged (re-framed with LF line ends) |
 | `openai_chat`, `openai_responses` | `auto_mode.classifier_model` | Translates as usual, then adds the verdicts |
 
 Set `auto_mode.classifier_model` to any model in your config:
@@ -377,7 +395,7 @@ Nothing is trimmed.
 
 Claude Code denies every `unavailable` call; nothing defaults to allowed. A response without tool calls gets an empty verdict set and costs no classifier call.
 
-**Cost and latency.** Each response that contains tool calls makes one classifier request, billed by the classifier's provider. A stream holds its final `message_delta` until the classifier answers, sending a `ping` every 15 s in the meantime.
+**Cost and latency.** Each response that contains tool calls makes one classifier request, billed by the classifier's provider. A stream holds its final `message_delta` until the classifier answers, sending a `ping` every `proxy.stream_keepalive_seconds` (15 s by default) in the meantime.
 
 **Data.** With `auto_mode` on, the transcript (your messages, CLAUDE.md and tool call inputs) and `classifier_context` (including your home directory, user identity and git remotes) go to the classifier's provider. Pick that provider as you would for the conversation itself.
 
@@ -467,7 +485,8 @@ With `log_completed`, each request also logs `request_completed` — at `info` f
 | `status`, `duration_ms` | Status sent and total time |
 | `ttft_ms` | Streams only: time to the first bytes sent |
 | `input_tokens`, `output_tokens`, `stop_reason` | Translated responses only, from the upstream usage and stop reason; `input_tokens` counts every prompt token, cached ones included |
-| `error` | `model_not_found`, `invalid_request`, `auto_mode_unreviewed`, `upstream_connect`, `upstream_timeout`, `upstream_protocol`, `upstream_status`, `translation_error`, `request_too_large`, or the exception class name |
+| `upstream_stop_reason` | The stop reason the upstream sent (for an incomplete Responses reply, its `incomplete_details.reason`), when Rosetta did not recognize it (mapped to `end_turn`, or `tool_use` when the reply holds tool calls); at debug, always |
+| `error` | `model_not_found`, `invalid_request`, `auto_mode_unreviewed`, `upstream_connect`, `upstream_timeout`, `upstream_protocol`, `upstream_status`, `upstream_failed` (a Responses reply with status `failed` or `cancelled`), `runaway_whitespace` (a stream cut off by the whitespace guard; see [Streaming](#streaming)), `upstream_event_too_large` (an upstream stream event over 16 MiB, which ends the stream with an error event), `translation_error`, `request_too_large`, or the exception class name |
 | `upstream_status` | With `error`, the status the provider returned |
 | `client_disconnected` | `true` when the client left before the response finished |
 | `auto_mode_review` | When Rosetta reviewed for auto mode: `reviewed`, `unavailable` (a call got no verdict) or `no_tool_calls` |
@@ -481,6 +500,8 @@ Adds `upstream_request` and `upstream_response`; with `log_completed`, `request_
 {"ts":"2026-09-30T13:31:17.664Z","level":"debug","event":"upstream_request","request_id":"b4f81a35294d4639","provider":"octo","path":"/v1/chat/completions","upstream_model":"deepseek-v4.1-flash","stream":true,"body_bytes":48211}
 {"ts":"2026-09-30T13:31:20.074Z","level":"debug","event":"upstream_response","request_id":"b4f81a35294d4639","status":200,"ttfb_ms":2410}
 ```
+
+`stream_summary` is logged once a translated stream, or a passthrough stream Rosetta reviews, ends: `dropped_events`, the upstream events Rosetta dropped because they broke the stream rules (a delta for a block that never started, a second stop for one block), and `keepalives`, the keepalives it sent.
 
 `upstream_response` carries `upstream_request_id` when the provider sends a `request-id` or `x-request-id` header. With `log_headers`, `request_started`, `upstream_request` and `upstream_response` gain `headers`; values of `authorization`, `proxy-authorization`, `x-api-key`, `api-key`, `cookie`, `set-cookie` and every header a provider sets from `extra_headers_env` are replaced by `***`. With `log_bodies` they gain `body` (the first 64 KiB), `body_bytes`, and `body_truncated: true` when cut; a successful streaming response body is never logged.
 

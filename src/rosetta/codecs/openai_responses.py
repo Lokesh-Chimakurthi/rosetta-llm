@@ -1,8 +1,8 @@
 """OpenAI Responses API codec — parse/render to/from canonical IR.
 
-Reasoning items: `(encrypted_content, id)` round-trip via Anthropic's
-`signature` (encoded as `<encrypted>@<id>`). Compaction items use a
-`cm1#<encrypted>@<id>` carrier prefix.
+Reasoning crossing to and from Anthropic uses the carriers in
+`codecs/reasoning_carrier.py`. Compaction items use a `cm1#<encrypted>@<id>`
+carrier prefix.
 """
 
 from __future__ import annotations
@@ -11,8 +11,11 @@ import time
 import uuid
 from typing import Any, Literal
 
+from rosetta import usage as usage_rules
+from rosetta.codecs import reasoning_carrier
 from rosetta.codecs.extras import extras_for
-from rosetta.ir.errors import UntranslatableRequest
+from rosetta.errors import upstream_error_status
+from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.request import (
     CanonicalRequest,
@@ -29,7 +32,8 @@ from rosetta.ir.request import (
     ToolCallPart,
     ToolResultPart,
 )
-from rosetta.ir.response import CanonicalResponse, StopInfo, Usage
+from rosetta.ir.response import CanonicalResponse
+from rosetta.stop_reasons import from_responses, to_responses
 
 _REQUEST_TOP_LEVEL_KEYS = frozenset(
     {
@@ -65,23 +69,22 @@ def _parse_reasoning_item(item: dict[str, Any]) -> Message:
         for s in item.get("summary", []) or []
         if isinstance(s, dict) and s.get("type") == "summary_text"
     )
-    return with_raw(
-        Message(
-            role="assistant",
-            parts=[
-                with_raw(
-                    ReasoningPart(
-                        visibility="redacted" if encrypted and not summary_text else "visible",
-                        text=summary_text,
-                        encrypted_content=encrypted,
-                        reasoning_id=rid,
-                    ),
-                    item,
-                ),
-            ],
-        ),
-        item,
-    )
+    if (anthropic := reasoning_carrier.from_responses(encrypted)) is not None:
+        # Anthropic reasoning a Responses client sends back: its block, signature intact.
+        signature, redacted = anthropic
+        part = ReasoningPart(
+            visibility="redacted" if redacted else "visible",
+            text="" if redacted else summary_text,
+            signature=signature,
+        )
+    else:
+        part = ReasoningPart(
+            visibility="redacted" if encrypted and not summary_text else "visible",
+            text=summary_text,
+            encrypted_content=encrypted,
+            reasoning_id=rid,
+        )
+    return with_raw(Message(role="assistant", parts=[with_raw(part, item)]), item)
 
 
 def _parse_input_item(item: dict[str, Any]) -> Message | None:
@@ -514,41 +517,50 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
             )
 
     status = payload.get("status", "completed") or "completed"
-    incomplete_reason = (payload.get("incomplete_details") or {}).get("reason", "")
-
-    if status == "completed":
-        normalized = (
-            "tool_use"
-            if any(isinstance(p, ToolCallPart) for m in output_messages for p in m.parts)
-            else "end_turn"
+    incomplete_reason = (payload.get("incomplete_details") or {}).get("reason")
+    stop = from_responses(
+        status,
+        incomplete_reason,
+        has_tool_calls=any(isinstance(p, ToolCallPart) for m in output_messages for p in m.parts),
+    )
+    if stop is None:
+        error = payload.get("error")
+        fields = error if isinstance(error, dict) else {}
+        raise UpstreamFailed(
+            str(fields.get("message") or f"upstream response {status}"),
+            upstream_error_status(fields.get("code")),
         )
-    elif status == "incomplete":
-        normalized = "max_tokens" if incomplete_reason == "max_output_tokens" else "end_turn"
-    elif status == "failed":
-        normalized = "refusal"
-    else:
-        normalized = status
 
-    usage_data = payload.get("usage", {}) or {}
-    in_details = usage_data.get("input_tokens_details", {}) or {}
-    out_details = usage_data.get("output_tokens_details", {}) or {}
+    usage_data = payload.get("usage")
 
     return with_raw(
         CanonicalResponse(
-            id=payload.get("id", ""),
-            model=payload.get("model", ""),
+            id=str(payload.get("id") or ""),
+            model=str(payload.get("model") or ""),
             output_messages=output_messages,
-            stop=StopInfo(normalized=normalized, provider_raw=status),
-            usage=Usage(
-                input_tokens=int(usage_data.get("input_tokens", 0) or 0),
-                output_tokens=int(usage_data.get("output_tokens", 0) or 0),
-                cache_read_input_tokens=int(in_details.get("cached_tokens", 0) or 0),
-                cache_creation_input_tokens=int(in_details.get("cache_write_tokens", 0) or 0),
-                reasoning_tokens=int(out_details.get("reasoning_tokens", 0) or 0),
-            ),
+            stop=stop,
+            usage=usage_rules.from_responses(usage_data if isinstance(usage_data, dict) else {}),
         ),
         payload,
     )
+
+
+def _reasoning_output_item(part: ReasoningPart) -> dict[str, Any]:
+    """A reasoning output item; Anthropic reasoning rides `encrypted_content` tagged."""
+    item: dict[str, Any] = {"type": "reasoning"}
+    if part.signature:
+        encrypted, reasoning_id = reasoning_carrier.to_responses(
+            part.signature, redacted=part.visibility == "redacted"
+        )
+        item["id"] = reasoning_id or reasoning_carrier.item_id(part.signature)
+        item["encrypted_content"] = encrypted
+    else:
+        if part.reasoning_id:
+            item["id"] = part.reasoning_id
+        if part.encrypted_content:
+            item["encrypted_content"] = part.encrypted_content
+    item["summary"] = [{"type": "summary_text", "text": part.text}] if part.text else []
+    return item
 
 
 def render_response(ir: CanonicalResponse) -> dict[str, Any]:
@@ -570,16 +582,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
                     }
                 )
             elif isinstance(part, ReasoningPart):
-                item: dict[str, Any] = {"type": "reasoning"}
-                if part.reasoning_id:
-                    item["id"] = part.reasoning_id
-                if part.encrypted_content:
-                    item["encrypted_content"] = part.encrypted_content
-                summary: list[dict[str, str]] = (
-                    [{"type": "summary_text", "text": part.text}] if part.text else []
-                )
-                item["summary"] = summary
-                output.append(item)
+                output.append(_reasoning_output_item(part))
             elif isinstance(part, RefusalPart):
                 text_parts.append({"type": "refusal", "refusal": part.text})
 
@@ -594,13 +597,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
                 }
             )
 
-    status_map = {
-        "end_turn": "completed",
-        "max_tokens": "incomplete",
-        "refusal": "failed",
-        "tool_use": "completed",
-    }
-    status = status_map.get(ir.stop.normalized, ir.stop.provider_raw or "completed")
+    status, incomplete_reason = to_responses(ir.stop.reason)
 
     return {
         "id": ir.id or f"resp_{uuid.uuid4().hex}",
@@ -608,33 +605,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
         "created_at": int(time.time()),
         "model": ir.model,
         "status": status,
+        **({"incomplete_details": {"reason": incomplete_reason}} if incomplete_reason else {}),
         "output": output,
-        "usage": {
-            "input_tokens": ir.usage.input_tokens,
-            "output_tokens": ir.usage.output_tokens,
-            "total_tokens": ir.usage.input_tokens + ir.usage.output_tokens,
-            **(
-                {
-                    "input_tokens_details": {
-                        **(
-                            {"cached_tokens": ir.usage.cache_read_input_tokens}
-                            if ir.usage.cache_read_input_tokens
-                            else {}
-                        ),
-                        **(
-                            {"cache_write_tokens": ir.usage.cache_creation_input_tokens}
-                            if ir.usage.cache_creation_input_tokens
-                            else {}
-                        ),
-                    }
-                }
-                if ir.usage.cache_read_input_tokens or ir.usage.cache_creation_input_tokens
-                else {}
-            ),
-            **(
-                {"output_tokens_details": {"reasoning_tokens": ir.usage.reasoning_tokens}}
-                if ir.usage.reasoning_tokens
-                else {}
-            ),
-        },
+        "usage": usage_rules.to_responses(ir.usage),
     }

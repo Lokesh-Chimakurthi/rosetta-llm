@@ -1,0 +1,12 @@
+: Usage on a chunk after the finish chunk whose choice holds an empty delta
+: (LiteLLM's shape) instead of choices == [] as documented at
+: https://platform.openai.com/docs/api-reference/chat-streaming
+
+data: {"id":"chatcmpl-uaf","object":"chat.completion.chunk","created":1694268197,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"Done."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-uaf","object":"chat.completion.chunk","created":1694268197,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-uaf","object":"chat.completion.chunk","created":1694268197,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{}}],"usage":{"prompt_tokens":20,"completion_tokens":6,"total_tokens":26,"prompt_tokens_details":{"cached_tokens":8}}}
+
+data: [DONE]
+

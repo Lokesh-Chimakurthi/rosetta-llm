@@ -58,17 +58,21 @@ class _BodyStream(httpx2.AsyncByteStream):
         chunk_size: int | None,
         delay_s: float,
         on_close: Callable[[], None] | None,
+        on_chunk: Callable[[], None] | None = None,
     ) -> None:
         self._body = body
         self._chunk_size = chunk_size or max(len(body), 1)
         self._delay_s = delay_s
         self._on_close = on_close
+        self._on_chunk = on_chunk
 
     @override
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for start in range(0, len(self._body), self._chunk_size):
             if self._delay_s:
                 await asyncio.sleep(self._delay_s)
+            if self._on_chunk is not None:
+                self._on_chunk()
             yield self._body[start : start + self._chunk_size]
 
     @override
@@ -90,6 +94,7 @@ class FakeUpstream(httpx2.AsyncBaseTransport):
         requests: Every request received, in order.
         streams_opened: SSE responses handed to the client.
         streams_closed: SSE responses the client closed (each counted once).
+        chunks_served: SSE body pieces the client read, across all streams.
     """
 
     # Every instance of the running test; `tests/conftest.py` checks each one
@@ -101,6 +106,7 @@ class FakeUpstream(httpx2.AsyncBaseTransport):
         self.requests: list[RecordedRequest] = []
         self.streams_opened = 0
         self.streams_closed = 0
+        self.chunks_served = 0
         self._routes: dict[tuple[str, str, str], _Canned | Exception] = {}
         self._bases: list[tuple[str, str]] = []
         self._formats: dict[str, Format] = {}
@@ -122,9 +128,15 @@ class FakeUpstream(httpx2.AsyncBaseTransport):
         status: int,
         body: Any,
         headers: Mapping[str, str] | None = None,
+        *,
+        delay_s: float = 0.0,
     ) -> None:
+        """Serve `body` as JSON; `delay_s` holds it back that long, as a slow upstream would."""
         self._routes[(provider_key, method.upper(), path)] = _Canned(
-            status, {"content-type": "application/json", **(headers or {})}, orjson.dumps(body)
+            status,
+            {"content-type": "application/json", **(headers or {})},
+            orjson.dumps(body),
+            delay_s=delay_s,
         )
 
     def add_sse(
@@ -170,6 +182,9 @@ class FakeUpstream(httpx2.AsyncBaseTransport):
     def _closed(self) -> None:
         self.streams_closed += 1
 
+    def _served(self) -> None:
+        self.chunks_served += 1
+
     @override
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         body = await request.aread()
@@ -196,17 +211,17 @@ class FakeUpstream(httpx2.AsyncBaseTransport):
         payload = canned.body
         if isinstance(payload, str):
             payload = load_fixture(self._formats[provider_key], payload)
-        on_close = None
+        on_close = on_chunk = None
         if canned.stream:
             self.streams_opened += 1
-            on_close = self._closed
+            on_close, on_chunk = self._closed, self._served
         return httpx2.Response(
             canned.status,
             headers=[
                 (k.encode(), v if isinstance(v, bytes) else v.encode())
                 for k, v in canned.headers.items()
             ],
-            stream=_BodyStream(payload, canned.chunk_size, canned.delay_s, on_close),
+            stream=_BodyStream(payload, canned.chunk_size, canned.delay_s, on_close, on_chunk),
         )
 
 

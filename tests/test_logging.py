@@ -16,7 +16,7 @@ import pytest
 
 from rosetta.config import LogLevel
 from rosetta.observability import BODY_LOG_LIMIT, setup_logging
-from tests.support.upstream import FakeUpstream, build_client
+from tests.support.upstream import FakeUpstream, build_client, load_fixture
 
 _PROVIDER_KEY = "sk-provider-secret"
 _PROVIDERS: dict[str, Any] = {
@@ -179,12 +179,52 @@ def test_debug_adds_upstream_events_without_headers_or_bodies(
         "request_started",
         "upstream_request",
         "upstream_response",
+        "stream_summary",
     ]
-    _, upstream_request, upstream_response = mine
+    _, upstream_request, upstream_response, summary = mine
+    assert summary["dropped_events"] == 0
     assert upstream_request["upstream_model"] == "m"
     assert upstream_response["status"] == 200
     assert isinstance(upstream_response["ttfb_ms"], int)
     assert not any({"headers", "body"} & set(line) for line in mine)
+
+
+def test_stream_summary_counts_events_dropped_from_the_upstream_stream(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stop = 'event: content_block_stop\ndata: {"type": "content_block_stop", "index": 0}\n\n'
+    upstream = load_fixture("anthropic", "text").decode().replace(stop, stop * 2).encode()
+    fake = FakeUpstream()
+    fake.add_sse("anth", "/messages", upstream)
+    providers = {
+        "anth": {"format": "anthropic", "base_url": "https://anth.test/v1", "api_key": "k"}
+    }
+    request = (
+        "POST",
+        "/v1/chat/completions",
+        {
+            "json": {
+                "model": "anth/m",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        },
+    )
+    _, mine, _ = _run("debug", capsys, fake, request, providers=providers)
+    assert [line["dropped_events"] for line in mine if line["event"] == "stream_summary"] == [1]
+    _, at_info, _ = _run("info", capsys, fake, request, providers=providers)
+    assert not any(line["event"] == "stream_summary" for line in at_info)
+
+
+def test_an_unrecognized_stop_reason_is_logged_at_info(capsys: pytest.CaptureFixture[str]) -> None:
+    fake = FakeUpstream()
+    choice = {**_COMPLETION["choices"][0], "finish_reason": "eos"}
+    fake.add_json("chat", "POST", "/chat/completions", 200, {**_COMPLETION, "choices": [choice]})
+    _, mine, _ = _run(
+        "info", capsys, fake, ("POST", "/v1/messages", {"json": _MESSAGES}), log_completed=True
+    )
+    completed = next(line for line in mine if line["event"] == "request_completed")
+    assert (completed["stop_reason"], completed["upstream_stop_reason"]) == ("end_turn", "eos")
 
 
 def test_debug_log_headers_adds_redacted_headers(capsys: pytest.CaptureFixture[str]) -> None:
@@ -196,7 +236,7 @@ def test_debug_log_headers_adds_redacted_headers(capsys: pytest.CaptureFixture[s
         (method, path, {**kwargs, "headers": _CLIENT_SECRETS}),
         log_headers=True,
     )
-    started, upstream_request, upstream_response = mine
+    started, upstream_request, upstream_response, _ = mine
     assert all(started["headers"][name] == "***" for name in _CLIENT_SECRETS)
     assert upstream_request["headers"]["authorization"] == "***"
     assert upstream_response["headers"]["content-type"] == "text/event-stream"

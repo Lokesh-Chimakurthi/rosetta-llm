@@ -6,29 +6,32 @@ Translation invariants:
     `model` field is rewritten on a copied dict; original payload untouched).
   - Otherwise we run inbound parser → IR → provider renderer → upstream call →
     provider parser → IR → inbound renderer.
-  - Streaming uses per-format state machines that emit IR events; outbound
-    state machine consumes IR events and emits target SSE.
-  - Ping injection is added only when outbound format == anthropic.
+  - A translated stream runs parse → runaway guard (OpenAI upstreams) →
+    ensure_terminal → usage tap → render → auto mode review → keepalive →
+    relay; each stage closes the one below it when it ends.
   - Streams open the upstream before the response starts, so an upstream
     error status is the client's status, never an event after HTTP 200.
-  - Cancellation: a client disconnect ends the streaming generator; its
-    `finally` and the response's background task both close the stream.
+  - Cancellation: a client disconnect ends the streaming generator (Starlette
+    cancels it, or the response closes it); its `finally` and the response's
+    background task both close the stream.
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
-from contextlib import AsyncExitStack
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import AsyncExitStack, aclosing
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, override
 
 import orjson
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.background import BackgroundTask
+from starlette.types import Receive, Scope, Send
 
 from rosetta.auto_mode.classifier import Classifier
 from rosetta.auto_mode.review import Review, requested_session, without_review_request
+from rosetta.codecs import openai_chat as oc_codec
 from rosetta.codecs.extras import extras_for
 from rosetta.codecs.registry import (
     PARSE_REQUEST,
@@ -53,13 +56,18 @@ from rosetta.errors import (
     transport_status,
     upstream_headers,
 )
-from rosetta.ir.errors import UntranslatableRequest
+from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
 from rosetta.ir.events import MessageDeltaEvent
-from rosetta.ir.response import StopInfo, Usage
+from rosetta.ir.response import Usage
 from rosetta.observability import RequestLog, log_translation_failed, request_log
 from rosetta.routes.health import record_provider_status
 from rosetta.routing import ModelNotFound, Route, resolve_model
-from rosetta.stream_codecs import anthropic as ac_stream
+from rosetta.sse import EventTooLarge
+from rosetta.stop_reasons import StopInfo
+from rosetta.stream_codecs import RenderOptions
+from rosetta.stream_codecs.keepalive import keepalive
+from rosetta.stream_codecs.runaway import abort_runaway_whitespace
+from rosetta.stream_codecs.terminal import ensure_terminal
 from rosetta.upstream import (
     UpstreamClient,
     UpstreamError,
@@ -217,9 +225,20 @@ async def _passthrough(
         try:
             chunks = stream.iter_bytes()
             if review is not None:
-                chunks = review.stamp_stream(chunks)
+                # The stream is rewritten anyway, so it gets keepalives while the classifier works.
+                chunks = keepalive(
+                    review.stamp_stream(chunks),
+                    interval_s=request.app.state.config.proxy.stream_keepalive_seconds,
+                    anthropic=True,
+                )
             relayed = _relay_stream(
-                chunks, request, stack, inbound_format, provider_key, status_dict, translated=False
+                chunks,
+                stack,
+                inbound_format,
+                provider_key,
+                status_dict,
+                translated=False,
+                summarize=review is not None,
             )
             return _stream_response(relayed, stack, stream.headers)
         except BaseException:
@@ -291,12 +310,33 @@ async def _open_stream(
     return stack, stream
 
 
+class _EventStreamResponse(StreamingResponse):
+    """A StreamingResponse that closes its body generator however the response ends.
+
+    Starlette leaves the body suspended when `send` fails (a client gone under
+    ASGI spec 2.4), so its `finally`, which closes the upstream, would wait
+    for garbage collection.
+    """
+
+    def __init__(self, body: AsyncGenerator[bytes], **kwargs: Any) -> None:
+        super().__init__(body, **kwargs)
+        self._body = body
+
+    @override
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._body.aclose()
+
+
 def _stream_response(
-    body: AsyncIterator[bytes], stack: AsyncExitStack, upstream: Mapping[str, str]
+    body: AsyncGenerator[bytes], stack: AsyncExitStack, upstream: Mapping[str, str]
 ) -> StreamingResponse:
-    # Two idempotent owners of teardown: the body's `finally` and, for a body
-    # Starlette never iterates or abandons on disconnect, this background task.
-    return StreamingResponse(
+    # Idempotent owners of teardown: the body's `finally` (reached by aclose
+    # however the response ends) and, for a cancelled body whose cleanup was
+    # cut short, this background task.
+    return _EventStreamResponse(
         body,
         media_type="text/event-stream",
         headers={**_STREAM_HEADERS, **_client_view(upstream)},
@@ -304,50 +344,62 @@ def _stream_response(
     )
 
 
-def _record_usage(rec: RequestLog, usage: Usage, stop: StopInfo | None) -> None:
+def _record_outcome(rec: RequestLog, usage: Usage | None, stop: StopInfo | None) -> None:
+    """Usage and stop reason on the request log; the one writer of `upstream_stop_reason`."""
+    if stop is not None:
+        rec.stop_reason = stop.reason
+        if stop.raw and (stop.unrecognized or rec.debug):
+            rec.upstream_stop_reason = stop.raw
+    if usage is None:
+        return
     rec.input_tokens = usage.input_tokens
     rec.output_tokens = usage.output_tokens
-    if stop is not None and stop.normalized:
-        rec.stop_reason = stop.normalized
     if rec.debug:
         rec.cache_read_tokens = usage.cache_read_input_tokens
         rec.cache_creation_tokens = usage.cache_creation_input_tokens
         rec.reasoning_tokens = usage.reasoning_tokens
-        if stop is not None and stop.provider_raw:
-            rec.upstream_stop_reason = stop.provider_raw
 
 
-async def _usage_tap(events: AsyncIterator[Any], rec: RequestLog) -> AsyncIterator[Any]:
-    async for event in events:
-        if isinstance(event, MessageDeltaEvent) and event.usage is not None:
-            _record_usage(rec, event.usage, event.stop)
-        yield event
+async def _usage_tap(events: AsyncGenerator[Any], rec: RequestLog) -> AsyncGenerator[Any]:
+    async with aclosing(events) as source:
+        async for event in source:
+            if isinstance(event, MessageDeltaEvent):
+                _record_outcome(rec, event.usage, event.stop)
+            yield event
 
 
 async def _relay_stream(
-    chunks: AsyncIterator[bytes],
-    request: Request,
+    chunks: AsyncGenerator[bytes],
     stack: AsyncExitStack,
     inbound_format: Format,
     provider_key: str,
     status_dict: dict[str, Any],
     *,
     translated: bool,
-) -> AsyncIterator[bytes]:
-    """Yield `chunks` until done or the client leaves; failures become an error event."""
+    summarize: bool,
+) -> AsyncGenerator[bytes]:
+    """Yield `chunks` until done; failures become an error event.
+
+    `summarize`: log `stream_summary` at the end (a stream Rosetta rewrote).
+
+    A client that leaves ends this generator (Starlette cancels it, or the
+    response closes it), and closing it closes the whole chain below it.
+    """
     rec = request_log()
     try:
-        async for chunk in chunks:
-            if await request.is_disconnected():
-                rec.client_disconnected = True
-                break
-            yield chunk
+        async with aclosing(chunks) as source:
+            async for chunk in source:
+                yield chunk
         record_provider_status(status_dict, provider_key, ok=True)
     except UpstreamError as e:
         rec.error = f"upstream_{e.kind}"
         record_provider_status(status_dict, provider_key, ok=False)
         kind = error_type_for(inbound_format, transport_status(e))
         yield format_stream_error(inbound_format, kind, str(e))
+    except EventTooLarge as e:
+        rec.error = "upstream_event_too_large"
+        record_provider_status(status_dict, provider_key, ok=False)
+        yield format_stream_error(inbound_format, error_type_for(inbound_format, 502), str(e))
     except Exception as e:
         if not translated:
             raise
@@ -355,6 +407,8 @@ async def _relay_stream(
         kind = error_type_for(inbound_format, 502)
         yield format_stream_error(inbound_format, kind, RESPONSE_UNTRANSLATABLE)
     finally:
+        if summarize:
+            rec.log_stream_summary()
         await stack.aclose()
 
 
@@ -407,22 +461,31 @@ async def _translate(
                 headers=_client_view(e.response.headers),
             )
         try:
+            parsed = STREAM_PARSE[provider_format](stream.iter_bytes())
+            if provider_format != "anthropic":
+                parsed = abort_runaway_whitespace(parsed)
             ir_events = _usage_tap(
-                STREAM_PARSE[provider_format](stream.iter_bytes()), request_log()
+                ensure_terminal(parsed, requested_model=route.requested_id), request_log()
             )
-            if inbound_format == "anthropic":
-                ir_events = ac_stream.wrap_with_ping(ir_events)
-            out_bytes = STREAM_RENDER[inbound_format](ir_events)
+            options = RenderOptions(
+                include_usage=inbound_format == "openai_chat" and oc_codec.wants_usage(payload)
+            )
+            out_bytes = STREAM_RENDER[inbound_format](ir_events, options)
             if review is not None:
                 out_bytes = review.stamp_stream(out_bytes)
+            out_bytes = keepalive(
+                out_bytes,
+                interval_s=request.app.state.config.proxy.stream_keepalive_seconds,
+                anthropic=inbound_format == "anthropic",
+            )
             relayed = _relay_stream(
                 out_bytes,
-                request,
                 stack,
                 inbound_format,
                 provider_key,
                 status_dict,
                 translated=True,
+                summarize=True,
             )
             return _stream_response(relayed, stack, stream.headers)
         except BaseException:
@@ -446,10 +509,13 @@ async def _translate(
         upstream_data = resp.json()
         ir_resp = PARSE_RESPONSE[provider_format](upstream_data)
         out = RENDER_RESPONSE[inbound_format](ir_resp)
+    except UpstreamFailed as e:
+        request_log().error = "upstream_failed"
+        return error_response(inbound_format, e.status, e.message, headers=view)
     except Exception as e:  # noqa: BLE001 - any codec failure on upstream output becomes a 502; logged
         log_translation_failed("response", e)
         return error_response(inbound_format, 502, RESPONSE_UNTRANSLATABLE, headers=view)
-    _record_usage(request_log(), ir_resp.usage, ir_resp.stop)
+    _record_outcome(request_log(), ir_resp.usage, ir_resp.stop)
     if review is not None:
         out = await review.stamp_message(out)
     return json_response(out, headers=view)

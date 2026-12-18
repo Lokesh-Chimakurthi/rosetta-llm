@@ -10,7 +10,9 @@ import orjson
 import pytest
 
 from rosetta.config import Format
-from rosetta.errors import error_type_for, upstream_headers
+from rosetta.errors import error_type_for, upstream_error_status, upstream_headers
+from rosetta.sse import MAX_EVENT_BYTES, EventTooLarge
+from tests.support.contracts import parse_sse
 from tests.support.upstream import FakeUpstream, build_client
 
 _CONFIG: dict[str, Any] = {
@@ -339,6 +341,87 @@ def test_untranslatable_upstream_response_is_a_502_naming_only_the_direction() -
 )
 def test_error_type_for_status(fmt: Format, status: int, expected: str) -> None:
     assert error_type_for(fmt, status) == expected
+
+
+@pytest.mark.parametrize(
+    ("codes", "status"),
+    [
+        (("rate_limit_exceeded",), 429),
+        # OpenAI's 429 body: code rate_limit_exceeded, type "requests" (not an error kind).
+        (("rate_limit_exceeded", "requests"), 429),
+        ((None, "overloaded_error"), 529),
+        (("brand_new_code", "invalid_prompt"), 400),
+        (("vector_store_timeout",), 504),
+        (("brand_new_code",), 502),
+        ((), 502),
+    ],
+)
+def test_upstream_error_status_is_the_first_recognized_code(
+    codes: tuple[object, ...], status: int
+) -> None:
+    assert upstream_error_status(*codes) == status
+
+
+def _responses_failure(code: str) -> bytes:
+    events = [
+        {"type": "response.created", "response": {"id": "resp_1", "model": "gpt"}},
+        {
+            "type": "response.failed",
+            "response": {"status": "failed", "error": {"code": code, "message": "Slow down."}},
+        },
+    ]
+    return b"".join(b"data: " + orjson.dumps(e) + b"\n\n" for e in events)
+
+
+@pytest.mark.parametrize(
+    ("inbound", "kind"),
+    [("anthropic", "rate_limit_error"), ("openai_chat", "rate_limit_error")],
+)
+def test_stream_failure_reaches_the_client_in_its_own_error_vocabulary(
+    inbound: Format, kind: str
+) -> None:
+    fake = FakeUpstream()
+    fake.add_sse("resp", "/responses", _responses_failure("rate_limit_exceeded"))
+    path, body = _INBOUND[inbound]
+    with (
+        build_client(_CONFIG, fake) as c,
+        c.stream("POST", path, json={**body, "model": "resp/m", "stream": True}) as r,
+    ):
+        raw = b"".join(r.iter_bytes())
+    error = orjson.loads(parse_sse(raw)[-1].data)["error"]
+    assert (error["type"], error["message"]) == (kind, "Slow down.")
+
+
+def test_chat_stream_error_given_as_a_string_keeps_its_message() -> None:
+    fake = FakeUpstream()
+    fake.add_sse(
+        "chat",
+        "/chat/completions",
+        b'data: {"id":"c","model":"m","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n'
+        b'data: {"error":"upstream overloaded"}\n\n',
+    )
+    path, body = _INBOUND["anthropic"]
+    with (
+        build_client(_CONFIG, fake) as c,
+        c.stream("POST", path, json={**body, "model": "chat/m", "stream": True}) as r,
+    ):
+        raw = b"".join(r.iter_bytes())
+    error = orjson.loads(parse_sse(raw)[-1].data)["error"]
+    assert (error["type"], error["message"]) == ("api_error", "upstream overloaded")
+
+
+def test_an_oversized_upstream_event_ends_the_stream_with_an_error() -> None:
+    fake = FakeUpstream()
+    fake.add_sse("chat", "/chat/completions", b"data: " + b"x" * MAX_EVENT_BYTES + b"\n\n")
+    path, body = _INBOUND["anthropic"]
+    with (
+        build_client(_CONFIG, fake) as c,
+        c.stream("POST", path, json={**body, "model": "chat/m", "stream": True}) as r,
+    ):
+        raw = b"".join(r.iter_bytes())
+    error = orjson.loads(parse_sse(raw)[-1].data)["error"]
+    assert (error["type"], error["message"]) == ("api_error", str(EventTooLarge()))
+    assert fake.streams_closed == 1
 
 
 _NOW = datetime(2026, 12, 13, 12, 0, 0, 700_000, tzinfo=UTC)

@@ -12,6 +12,8 @@ from typing import Any
 
 import orjson
 
+from rosetta import usage as usage_rules
+from rosetta.codecs import reasoning_carrier
 from rosetta.codecs.extras import extras_for
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.request import (
@@ -30,8 +32,8 @@ from rosetta.ir.request import (
     ToolCallPart,
     ToolResultPart,
 )
-from rosetta.ir.response import CanonicalResponse, StopInfo, Usage
-from rosetta.stop_reasons import ANTHROPIC_STOP as _STOP_REASON_MAP
+from rosetta.ir.response import CanonicalResponse
+from rosetta.stop_reasons import from_anthropic, to_anthropic
 
 # Anthropic requires max_tokens. `Route.request_body` adds this below the
 # configured defaults, so a `request_defaults` value replaces it.
@@ -55,41 +57,6 @@ _REQUEST_TOP_LEVEL_KEYS = frozenset(
         "metadata",
     }
 )
-
-
-def parse_usage(usage: Mapping[str, Any]) -> Usage:
-    """IR usage from an Anthropic `usage` object, whose `input_tokens` excludes the cache."""
-    read = int(usage.get("cache_read_input_tokens", 0) or 0)
-    creation = int(usage.get("cache_creation_input_tokens", 0) or 0)
-    return Usage(
-        input_tokens=int(usage.get("input_tokens", 0) or 0) + read + creation,
-        output_tokens=int(usage.get("output_tokens", 0) or 0),
-        cache_read_input_tokens=read,
-        cache_creation_input_tokens=creation,
-    )
-
-
-def uncached_input_tokens(usage: Usage) -> int:
-    """Anthropic's `input_tokens`: prompt tokens neither read from nor written to the cache."""
-    return max(
-        usage.input_tokens - usage.cache_read_input_tokens - usage.cache_creation_input_tokens, 0
-    )
-
-
-def _decode_signature(signature: str) -> tuple[str, str]:
-    """Split signature on the LAST '@' into (encrypted_content, reasoning_id)."""
-    if not signature:
-        return "", ""
-    idx = signature.rfind("@")
-    if idx <= 0 or idx == len(signature) - 1:
-        return signature, ""
-    return signature[:idx], signature[idx + 1 :]
-
-
-def _encode_signature(encrypted_content: str, reasoning_id: str) -> str:
-    if not reasoning_id:
-        return encrypted_content
-    return f"{encrypted_content}@{reasoning_id}"
 
 
 def _arguments_to_text(input_value: Any) -> str:
@@ -166,7 +133,7 @@ def _parse_content_block(block: dict[str, Any]) -> ContentPart:
         )
     if block_type == "thinking":
         signature = block.get("signature", "")
-        encrypted, rid = _decode_signature(signature)
+        encrypted, rid = reasoning_carrier.decode_signature(signature)
         return with_raw(
             ReasoningPart(
                 visibility="visible",
@@ -248,7 +215,9 @@ def _render_content_part(part: ContentPart) -> dict[str, Any]:
     if isinstance(part, ReasoningPart):
         if part.visibility == "redacted":
             return {"type": "redacted_thinking", "data": part.signature}
-        signature = part.signature or _encode_signature(part.encrypted_content, part.reasoning_id)
+        signature = part.signature or reasoning_carrier.encode_signature(
+            part.encrypted_content, part.reasoning_id
+        )
         block = {"type": "thinking", "thinking": part.text, "signature": signature}
         if cc:
             block["cache_control"] = cc
@@ -475,15 +444,11 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
 
     return with_raw(
         CanonicalResponse(
-            id=payload.get("id", ""),
-            model=payload.get("model", ""),
+            id=str(payload.get("id") or ""),
+            model=str(payload.get("model") or ""),
             output_messages=output_messages,
-            stop=StopInfo(
-                normalized=_STOP_REASON_MAP.get(stop_reason, stop_reason),
-                provider_raw=stop_reason,
-                stop_sequence=payload.get("stop_sequence"),
-            ),
-            usage=parse_usage(usage_data),
+            stop=from_anthropic(stop_reason, stop_sequence=payload.get("stop_sequence")),
+            usage=usage_rules.from_anthropic(usage_data),
         ),
         payload,
     )
@@ -498,12 +463,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
         "role": "assistant",
         "model": ir.model,
         "content": content,
-        "stop_reason": _STOP_REASON_MAP.get(ir.stop.normalized, ir.stop.provider_raw or None),
+        "stop_reason": to_anthropic(ir.stop.reason),
         "stop_sequence": ir.stop.stop_sequence,
-        "usage": {
-            "input_tokens": uncached_input_tokens(ir.usage),
-            "output_tokens": ir.usage.output_tokens,
-            "cache_read_input_tokens": ir.usage.cache_read_input_tokens,
-            "cache_creation_input_tokens": ir.usage.cache_creation_input_tokens,
-        },
+        "usage": usage_rules.to_anthropic(ir.usage),
     }

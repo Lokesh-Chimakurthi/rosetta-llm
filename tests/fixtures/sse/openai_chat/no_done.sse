@@ -1,0 +1,8 @@
+: A finish chunk and then the end of the body without data: [DONE], as some
+: OpenAI-compatible servers end; chunk shape per
+: https://platform.openai.com/docs/api-reference/chat-streaming
+
+data: {"id":"chatcmpl-nd","object":"chat.completion.chunk","created":1694268198,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"No sentinel."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-nd","object":"chat.completion.chunk","created":1694268198,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}]}
+

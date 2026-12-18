@@ -1,0 +1,16 @@
+: Tool-call deltas without tool_calls[].index, as some OpenAI-compatible
+: servers send them; id and name arrive only on a call's first delta.
+: Chunk shape otherwise per https://platform.openai.com/docs/api-reference/chat-streaming
+
+data: {"id":"chatcmpl-tni","object":"chat.completion.chunk","created":1694268199,"model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-tni","object":"chat.completion.chunk","created":1694268199,"model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"{\"location\": \"Paris\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-tni","object":"chat.completion.chunk","created":1694268199,"model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_b","type":"function","function":{"name":"get_time","arguments":""}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-tni","object":"chat.completion.chunk","created":1694268199,"model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"{\"tz\": \"CET\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-tni","object":"chat.completion.chunk","created":1694268199,"model":"gemini-2.5-flash","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+

@@ -1,0 +1,12 @@
+: Usage on the finish chunk itself rather than on a separate chunk, as some
+: OpenAI-compatible servers send it; chunk shape per
+: https://platform.openai.com/docs/api-reference/chat-streaming
+
+data: {"id":"chatcmpl-uof","object":"chat.completion.chunk","created":1694268196,"model":"llama-3.3-70b","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-uof","object":"chat.completion.chunk","created":1694268196,"model":"llama-3.3-70b","choices":[{"index":0,"delta":{"content":" there"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-uof","object":"chat.completion.chunk","created":1694268196,"model":"llama-3.3-70b","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}
+
+data: [DONE]
+

@@ -1,0 +1,16 @@
+: Reasoning in delta.reasoning, the field OpenRouter documents at
+: https://openrouter.ai/docs/use-cases/reasoning-tokens (vLLM uses it too),
+: with the include_usage chunk at the end.
+
+data: {"id":"gen-rf1","object":"chat.completion.chunk","created":1694268195,"model":"qwen/qwen3-32b","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"Two plus two"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"gen-rf1","object":"chat.completion.chunk","created":1694268195,"model":"qwen/qwen3-32b","choices":[{"index":0,"delta":{"content":"","reasoning":" is four."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"gen-rf1","object":"chat.completion.chunk","created":1694268195,"model":"qwen/qwen3-32b","choices":[{"index":0,"delta":{"content":"4"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"gen-rf1","object":"chat.completion.chunk","created":1694268195,"model":"qwen/qwen3-32b","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}]}
+
+data: {"id":"gen-rf1","object":"chat.completion.chunk","created":1694268195,"model":"qwen/qwen3-32b","choices":[],"usage":{"prompt_tokens":30,"completion_tokens":10,"total_tokens":40}}
+
+data: [DONE]
+

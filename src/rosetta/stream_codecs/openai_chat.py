@@ -30,25 +30,32 @@ from rosetta.stream_codecs import RenderOptions, encoded
 
 
 def _tool_key(
-    tc: dict[str, Any], last: int | str | None, by_id: dict[str, int | str]
+    tc: dict[str, Any],
+    last: int | str | None,
+    by_id: dict[str, int | str],
+    by_index: dict[int, int | str],
 ) -> int | str:
     """Which tool call a `tool_calls` delta belongs to.
 
-    Its `index` when it has one. Servers that omit it send the call's `id`
-    (and name) on its first delta only, so an id names a call and a delta
-    with neither continues the last one; an id seen before maps back to the
-    call it named.
+    OpenAI sends a call's `id` on its first delta and `index` on every delta;
+    other servers break one rule or the other. An id the stream has not seen
+    starts a new call even at an index another call holds (LiteLLM relays
+    Gemini's parallel calls all at index 0, BerriAI/litellm#54650), and an id
+    seen before maps back to its call. An index without an id continues the
+    call that index last named, and a delta with neither continues the last call.
     """
-    index = tc.get("index")
-    call_id = tc.get("id")
-    if isinstance(index, int) and not isinstance(index, bool):
-        key: int | str = index
-    elif isinstance(call_id, str) and call_id:
-        key = by_id.get(call_id, call_id)
+    raw_index = tc.get("index")
+    index = raw_index if isinstance(raw_index, int) and not isinstance(raw_index, bool) else None
+    raw_id = tc.get("id")
+    call_id = raw_id if isinstance(raw_id, str) and raw_id else None
+    if call_id is not None:
+        key = by_id.setdefault(call_id, call_id)
+    elif index is not None:
+        key = by_index.get(index, index)
     else:
         return last if last is not None else 0
-    if isinstance(call_id, str) and call_id:
-        by_id.setdefault(call_id, key)
+    if index is not None:
+        by_index[index] = key
     return key
 
 
@@ -68,6 +75,7 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
     tools: dict[int | str, int] = {}
     last_tool: int | str | None = None
     tool_ids: dict[str, int | str] = {}
+    tool_indices: dict[int, int | str] = {}
     saw_tool_call = False
 
     async with aclosing(sse_events(chunks)) as events:
@@ -130,7 +138,7 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
                 )
 
             for tc in delta.get("tool_calls") or []:
-                upstream_index = _tool_key(tc, last_tool, tool_ids)
+                upstream_index = _tool_key(tc, last_tool, tool_ids, tool_indices)
                 last_tool = upstream_index
                 func = tc.get("function") or {}
                 if upstream_index not in tools:

@@ -1,0 +1,14 @@
+: Parallel tool calls that share tool_calls[].index 0, each with its own id and
+: sent whole, ending with finish_reason "stop": LiteLLM's relay of Gemini's
+: OpenAI-compatible stream (https://github.com/BerriAI/litellm/pull/54650,
+: https://github.com/mlflow/mlflow/issues/26212).
+: Chunk shape otherwise per https://platform.openai.com/docs/api-reference/chat-streaming
+
+data: {"id":"chatcmpl-tsi","object":"chat.completion.chunk","created":1694268199,"model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_12111708884045705979","type":"function","function":{"name":"get_weather","arguments":"{\"location\": \"Paris\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-tsi","object":"chat.completion.chunk","created":1694268199,"model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_12111708884045708002","type":"function","function":{"name":"get_time","arguments":"{\"tz\": \"CET\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-tsi","object":"chat.completion.chunk","created":1694268199,"model":"gemini-2.5-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

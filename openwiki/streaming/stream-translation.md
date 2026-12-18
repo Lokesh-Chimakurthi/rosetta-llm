@@ -44,7 +44,7 @@ A translated stream is a chain of async generators, each closing the one below i
 
 ## Parsers
 
-- Each parser numbers parts from a per-stream counter. Chat alternates text, reasoning (`reasoning_content` or `reasoning`) and refusal as separate parts; tool calls are keyed by `index`, else `id`, else the last call.
+- Each parser numbers parts from a per-stream counter. Chat alternates text, reasoning (`reasoning_content` or `reasoning`) and refusal as separate parts; a tool-call delta with an unseen `id` starts a new call even at an index another call holds, an `index` without id continues the call it last named, and a delta with neither continues the last call.
 - The Responses parser maps each output item and content kind to a part, stopped only by `response.output_item.done`; a `.done` event's full text stands in when no delta carried it; a reasoning item's `encrypted_content` and `id` become a signature delta (`<encrypted>@<id>`).
 - The Anthropic parser seeds usage from `message_start`, skips blocks the client cannot act on (server tools and their results), and turns `redacted_thinking` into reasoning signed with its `data`.
 - Stop reasons go through `stop_reasons.py` and usage through `usage.py`, the same mappings the non-stream codecs use.

@@ -178,7 +178,7 @@ async def test_chat_refusal_is_its_own_part() -> None:
     ]
 
 
-async def test_chat_tool_deltas_find_their_call_by_index_id_or_position() -> None:
+async def test_chat_tool_deltas_find_their_call_by_id_index_or_position() -> None:
     def call(tc: dict[str, object]) -> dict[str, object]:
         return {"model": "m", "choices": [{"index": 0, "delta": {"tool_calls": [tc]}}]}
 
@@ -190,12 +190,14 @@ async def test_chat_tool_deltas_find_their_call_by_index_id_or_position() -> Non
         # Neither: the call last named.
         call({"function": {"arguments": "}"}}),
         call({"index": 0, "function": {"arguments": "}"}}),
+        # A new id at an index call_a holds: a new call (LiteLLM's relay of Gemini).
+        call({"index": 0, "id": "call_c", "function": {"name": "h", "arguments": "[]"}}),
     )
     events = await _parse("openai_chat", raw)
     starts = [(e.index, e.call_id) for e in events if isinstance(e, PartStartEvent)]
-    assert starts == [(0, "call_a"), (1, "call_b")]
+    assert starts == [(0, "call_a"), (1, "call_b"), (2, "call_c")]
     args: dict[int, str] = {}
     for e in events:
         if isinstance(e, PartDeltaEvent):
             args[e.index] = args.get(e.index, "") + e.text
-    assert args == {0: '{"x": 1}', 1: "{}"}
+    assert args == {0: '{"x": 1}', 1: "{}", 2: "[]"}

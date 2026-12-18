@@ -123,6 +123,9 @@ _CASES: dict[tuple[Format, str], Expected] = {
     ("openai_chat", "tool_call_no_index"): Expected(
         "tool_use", tools=(_WEATHER_PARIS, ("get_time", '{"tz": "CET"}'))
     ),
+    ("openai_chat", "tool_call_shared_index"): Expected(
+        "tool_use", tools=(_WEATHER_PARIS, ("get_time", '{"tz": "CET"}'))
+    ),
     ("openai_responses", "text"): Expected("end_turn", text="Hi there!", usage=(37, 11)),
     ("openai_responses", "tool_call"): Expected("tool_use", tools=(_WEATHER_SF,), usage=(60, 18)),
     ("openai_responses", "reasoning"): Expected(

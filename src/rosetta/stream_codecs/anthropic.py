@@ -29,6 +29,7 @@ from rosetta.ir.events import (
 )
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import StopInfo
+from rosetta.sse import sse_events
 from rosetta.stop_reasons import ANTHROPIC_STOP as _STOP_NORM
 
 
@@ -39,98 +40,81 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
     output count and sometimes cumulative prompt counts; the delta's usage
     is their merge, a field the delta reports winning.
     """
-    buffer = b""
     current_block_index = -1
     start_usage: dict[str, Any] = {}
 
-    async for chunk in chunks:
-        buffer += chunk
-        while b"\n\n" in buffer:
-            line_block, buffer = buffer.split(b"\n\n", 1)
-            text = line_block.decode("utf-8", errors="replace").strip()
-            if not text:
-                continue
+    async for sse in sse_events(chunks):
+        try:
+            data = orjson.loads(sse.data)
+        except orjson.JSONDecodeError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        evt = sse.event or data.get("type", "")
 
-            event_type = ""
-            data_str = ""
-            for line in text.split("\n"):
-                if line.startswith("event:"):
-                    event_type = line[6:].strip()
-                elif line.startswith("data:"):
-                    data_str = line[5:].lstrip()
-
-            if not data_str:
-                continue
-            try:
-                data = orjson.loads(data_str)
-            except orjson.JSONDecodeError:
-                continue
-
-            evt = event_type or data.get("type", "")
-
-            if evt == "message_start":
-                msg = data.get("message", {}) or {}
-                start_usage = msg.get("usage") or {}
-                yield with_raw(MessageStartEvent(model=msg.get("model", "")), msg)
-            elif evt == "content_block_start":
-                block = data.get("content_block", {}) or {}
-                current_block_index = data.get("index", 0)
-                btype = block.get("type", "")
-                part_type_map = {"text": "text", "thinking": "reasoning", "tool_use": "tool_call"}
-                yield with_raw(
-                    PartStartEvent(
-                        index=current_block_index,
-                        part_type=part_type_map.get(btype, btype),
-                        call_id=block.get("id") if btype == "tool_use" else None,
-                        name=block.get("name") if btype == "tool_use" else None,
-                    ),
-                    block,
+        if evt == "message_start":
+            msg = data.get("message", {}) or {}
+            start_usage = msg.get("usage") or {}
+            yield with_raw(MessageStartEvent(model=msg.get("model", "")), msg)
+        elif evt == "content_block_start":
+            block = data.get("content_block", {}) or {}
+            current_block_index = data.get("index", 0)
+            btype = block.get("type", "")
+            part_type_map = {"text": "text", "thinking": "reasoning", "tool_use": "tool_call"}
+            yield with_raw(
+                PartStartEvent(
+                    index=current_block_index,
+                    part_type=part_type_map.get(btype, btype),
+                    call_id=block.get("id") if btype == "tool_use" else None,
+                    name=block.get("name") if btype == "tool_use" else None,
+                ),
+                block,
+            )
+        elif evt == "content_block_delta":
+            idx = data.get("index", current_block_index)
+            delta = data.get("delta", {}) or {}
+            dtype = delta.get("type", "")
+            if dtype == "text_delta":
+                yield PartDeltaEvent(index=idx, delta_type="text", text=delta.get("text", ""))
+            elif dtype == "input_json_delta":
+                yield PartDeltaEvent(
+                    index=idx, delta_type="json", text=delta.get("partial_json", "")
                 )
-            elif evt == "content_block_delta":
-                idx = data.get("index", current_block_index)
-                delta = data.get("delta", {}) or {}
-                dtype = delta.get("type", "")
-                if dtype == "text_delta":
-                    yield PartDeltaEvent(index=idx, delta_type="text", text=delta.get("text", ""))
-                elif dtype == "input_json_delta":
-                    yield PartDeltaEvent(
-                        index=idx, delta_type="json", text=delta.get("partial_json", "")
-                    )
-                elif dtype == "thinking_delta":
-                    yield PartDeltaEvent(
-                        index=idx, delta_type="reasoning", text=delta.get("thinking", "")
-                    )
-                elif dtype == "signature_delta":
-                    yield PartDeltaEvent(
-                        index=idx, delta_type="signature", text=delta.get("signature", "")
-                    )
-            elif evt == "content_block_stop":
-                yield PartStopEvent(index=data.get("index", current_block_index))
-            elif evt == "message_delta":
-                delta = data.get("delta", {}) or {}
-                reported = {k: v for k, v in (data.get("usage") or {}).items() if v is not None}
-                stop_reason = delta.get("stop_reason", "") or ""
-                yield MessageDeltaEvent(
-                    stop=StopInfo(
-                        normalized=_STOP_NORM.get(stop_reason, stop_reason),
-                        provider_raw=stop_reason,
-                        stop_sequence=delta.get("stop_sequence"),
-                    ),
-                    usage=parse_usage({**start_usage, **reported}),
+            elif dtype == "thinking_delta":
+                yield PartDeltaEvent(
+                    index=idx, delta_type="reasoning", text=delta.get("thinking", "")
                 )
-            elif evt == "message_stop":
-                yield MessageStopEvent()
-            elif evt == "ping":
-                yield PingEvent()
-            elif evt == "error":
-                err = data.get("error", {}) or {}
-                yield with_raw(
-                    ErrorEvent(
-                        error_type=err.get("type", "error"),
-                        message=err.get("message", ""),
-                    ),
-                    err,
+            elif dtype == "signature_delta":
+                yield PartDeltaEvent(
+                    index=idx, delta_type="signature", text=delta.get("signature", "")
                 )
+        elif evt == "content_block_stop":
+            yield PartStopEvent(index=data.get("index", current_block_index))
+        elif evt == "message_delta":
+            delta = data.get("delta", {}) or {}
+            reported = {k: v for k, v in (data.get("usage") or {}).items() if v is not None}
+            stop_reason = delta.get("stop_reason", "") or ""
+            yield MessageDeltaEvent(
+                stop=StopInfo(
+                    normalized=_STOP_NORM.get(stop_reason, stop_reason),
+                    provider_raw=stop_reason,
+                    stop_sequence=delta.get("stop_sequence"),
+                ),
+                usage=parse_usage({**start_usage, **reported}),
+            )
+        elif evt == "message_stop":
+            yield MessageStopEvent()
+        elif evt == "ping":
+            yield PingEvent()
+        elif evt == "error":
+            err = data.get("error", {}) or {}
+            yield with_raw(
+                ErrorEvent(
+                    error_type=err.get("type", "error"),
+                    message=err.get("message", ""),
+                ),
+                err,
+            )
 
 
 # Anthropic SDK clients drop a stream that is silent for too long.

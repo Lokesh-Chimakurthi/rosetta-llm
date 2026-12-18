@@ -148,7 +148,6 @@ _CASES: dict[tuple[Format, str], Expected] = {
 
 # (upstream format, fixture, client format) -> the plan task whose change makes it pass.
 _XFAIL: dict[tuple[Format, str, Format], str] = {
-    ("openai_chat", "crlf", "anthropic"): "0004 Task 2",
     ("anthropic", "error_midstream", "openai_chat"): "0004 Task 3",
     ("openai_chat", "error_midstream", "anthropic"): "0004 Task 3",
     ("openai_responses", "error_midstream", "openai_chat"): "0004 Task 3",

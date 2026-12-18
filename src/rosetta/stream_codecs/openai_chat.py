@@ -21,6 +21,7 @@ from rosetta.ir.events import (
 )
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import StopInfo, Usage
+from rosetta.sse import sse_events
 from rosetta.stop_reasons import OPENAI_CHAT_STOP_IN as _STOP_IN
 from rosetta.stop_reasons import OPENAI_CHAT_STOP_OUT as _STOP_OUT
 
@@ -57,7 +58,6 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
     ``stream_options.include_usage`` the usage-only chunk arrives *after* the
     finish_reason chunk, so emitting at finish_reason would report zeros.
     """
-    buffer = b""
     started = False
     text_block_open = False
     reasoning_block_open = False
@@ -66,137 +66,125 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
     stop: StopInfo | None = None
     terminated = False
 
-    async for chunk in chunks:
-        buffer += chunk
-        while b"\n\n" in buffer:
-            line_block, buffer = buffer.split(b"\n\n", 1)
-            text = line_block.decode("utf-8", errors="replace").strip()
-            if not text:
-                continue
+    async for sse in sse_events(chunks):
+        data_str = sse.data
+        if data_str == "[DONE]":
+            # Guard: a pathological upstream may send [DONE] twice;
+            # the terminal pair (delta + stop) is emitted exactly once.
+            if not terminated:
+                terminated = True
+                if text_block_open:
+                    yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
+                    text_block_open = False
+                if reasoning_block_open:
+                    yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
+                    reasoning_block_open = False
+                yield MessageDeltaEvent(stop=stop, usage=usage)
+                yield MessageStopEvent()
+            continue
 
-            for line in text.split("\n"):
-                if not line.startswith("data:"):
-                    continue
-                data_str = line[5:].lstrip()
-                if data_str == "[DONE]":
-                    # Guard: a pathological upstream may send [DONE] twice;
-                    # the terminal pair (delta + stop) is emitted exactly once.
-                    if not terminated:
-                        terminated = True
-                        if text_block_open:
-                            yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                            text_block_open = False
-                        if reasoning_block_open:
-                            yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                            reasoning_block_open = False
-                        yield MessageDeltaEvent(stop=stop, usage=usage)
-                        yield MessageStopEvent()
-                    continue
+        try:
+            data = orjson.loads(data_str)
+        except orjson.JSONDecodeError:
+            continue
+        if not isinstance(data, dict):
+            continue
 
-                try:
-                    data = orjson.loads(data_str)
-                except orjson.JSONDecodeError:
-                    continue
+        if not started:
+            started = True
+            yield with_raw(MessageStartEvent(model=data.get("model", "")), data)
 
-                if not started:
-                    started = True
-                    yield with_raw(MessageStartEvent(model=data.get("model", "")), data)
+        # Top-level error envelope
+        if "error" in data and not data.get("choices"):
+            err = data["error"]
+            yield with_raw(
+                ErrorEvent(
+                    error_type=str(err.get("type", "error")),
+                    message=str(err.get("message", "")),
+                ),
+                data,
+            )
+            continue
 
-                # Top-level error envelope
-                if "error" in data and not data.get("choices"):
-                    err = data["error"]
-                    yield with_raw(
-                        ErrorEvent(
-                            error_type=str(err.get("type", "error")),
-                            message=str(err.get("message", "")),
-                        ),
-                        data,
-                    )
-                    continue
+        # Usage may ride any chunk: a choices-empty one (OpenAI with
+        # include_usage), the finish chunk, or one holding an empty
+        # delta (LiteLLM). The single terminal delta carries the total.
+        _merge_usage(usage, data.get("usage") or {})
 
-                # Usage may ride any chunk: a choices-empty one (OpenAI with
-                # include_usage), the finish chunk, or one holding an empty
-                # delta (LiteLLM). The single terminal delta carries the total.
-                _merge_usage(usage, data.get("usage") or {})
+        choices = data.get("choices") or []
+        if not choices:
+            continue
 
-                choices = data.get("choices") or []
-                if not choices:
-                    continue
+        choice = choices[0]
+        delta = choice.get("delta") or {}
 
-                choice = choices[0]
-                delta = choice.get("delta") or {}
+        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+        if reasoning:
+            if not reasoning_block_open:
+                reasoning_block_open = True
+                yield PartStartEvent(index=_TEXT_BLOCK_INDEX, part_type="reasoning")
+            yield with_raw(
+                PartDeltaEvent(
+                    index=_TEXT_BLOCK_INDEX,
+                    delta_type="reasoning",
+                    text=str(reasoning),
+                ),
+                data,
+            )
 
-                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                if reasoning:
-                    if not reasoning_block_open:
-                        reasoning_block_open = True
-                        yield PartStartEvent(index=_TEXT_BLOCK_INDEX, part_type="reasoning")
-                    yield with_raw(
-                        PartDeltaEvent(
-                            index=_TEXT_BLOCK_INDEX,
-                            delta_type="reasoning",
-                            text=str(reasoning),
-                        ),
-                        data,
-                    )
+        content = delta.get("content")
+        if content:
+            if reasoning_block_open:
+                yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
+                reasoning_block_open = False
+            if not text_block_open:
+                text_block_open = True
+                yield PartStartEvent(index=_TEXT_BLOCK_INDEX, part_type="text")
+            yield with_raw(
+                PartDeltaEvent(
+                    index=_TEXT_BLOCK_INDEX,
+                    delta_type="text",
+                    text=content,
+                ),
+                data,
+            )
 
-                content = delta.get("content")
-                if content:
-                    if reasoning_block_open:
-                        yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                        reasoning_block_open = False
-                    if not text_block_open:
-                        text_block_open = True
-                        yield PartStartEvent(index=_TEXT_BLOCK_INDEX, part_type="text")
-                    yield with_raw(
-                        PartDeltaEvent(
-                            index=_TEXT_BLOCK_INDEX,
-                            delta_type="text",
-                            text=content,
-                        ),
-                        data,
-                    )
+        for tc in delta.get("tool_calls") or []:
+            idx = int(tc.get("index", 0)) + 1  # offset to avoid colliding with text block 0
+            func = tc.get("function") or {}
+            if idx not in tool_seen:
+                tool_seen.add(idx)
+                if text_block_open:
+                    yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
+                    text_block_open = False
+                if reasoning_block_open:
+                    yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
+                    reasoning_block_open = False
+                yield with_raw(
+                    PartStartEvent(
+                        index=idx,
+                        part_type="tool_call",
+                        call_id=tc.get("id", ""),
+                        name=func.get("name", ""),
+                    ),
+                    data,
+                )
+            args = func.get("arguments")
+            if args:
+                yield with_raw(PartDeltaEvent(index=idx, delta_type="json", text=args), data)
 
-                for tc in delta.get("tool_calls") or []:
-                    idx = (
-                        int(tc.get("index", 0)) + 1
-                    )  # offset to avoid colliding with text block 0
-                    func = tc.get("function") or {}
-                    if idx not in tool_seen:
-                        tool_seen.add(idx)
-                        if text_block_open:
-                            yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                            text_block_open = False
-                        if reasoning_block_open:
-                            yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                            reasoning_block_open = False
-                        yield with_raw(
-                            PartStartEvent(
-                                index=idx,
-                                part_type="tool_call",
-                                call_id=tc.get("id", ""),
-                                name=func.get("name", ""),
-                            ),
-                            data,
-                        )
-                    args = func.get("arguments")
-                    if args:
-                        yield with_raw(
-                            PartDeltaEvent(index=idx, delta_type="json", text=args), data
-                        )
-
-                finish = choice.get("finish_reason")
-                if finish:
-                    if text_block_open:
-                        yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                        text_block_open = False
-                    if reasoning_block_open:
-                        yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
-                        reasoning_block_open = False
-                    for idx in tool_seen:
-                        yield PartStopEvent(index=idx)
-                    tool_seen.clear()
-                    stop = StopInfo(normalized=_STOP_IN.get(finish, finish), provider_raw=finish)
+        finish = choice.get("finish_reason")
+        if finish:
+            if text_block_open:
+                yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
+                text_block_open = False
+            if reasoning_block_open:
+                yield PartStopEvent(index=_TEXT_BLOCK_INDEX)
+                reasoning_block_open = False
+            for idx in tool_seen:
+                yield PartStopEvent(index=idx)
+            tool_seen.clear()
+            stop = StopInfo(normalized=_STOP_IN.get(finish, finish), provider_raw=finish)
 
     # Generator exhausted without [DONE]: still terminate well-formed so the
     # stop reason and accumulated usage reach downstream renderers.

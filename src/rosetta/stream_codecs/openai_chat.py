@@ -94,7 +94,9 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
             if not started:
                 started = True
                 yield with_raw(
-                    MessageStartEvent(id=str(data.get("id") or ""), model=data.get("model", "")),
+                    MessageStartEvent(
+                        id=str(data.get("id") or ""), model=str(data.get("model") or "")
+                    ),
                     data,
                 )
 

@@ -462,8 +462,8 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
 
     return with_raw(
         CanonicalResponse(
-            id=payload.get("id", ""),
-            model=payload.get("model", ""),
+            id=str(payload.get("id") or ""),
+            model=str(payload.get("model") or ""),
             output_messages=output_messages,
             stop=from_chat(finish, has_tool_calls=bool(msg.get("tool_calls"))),
             usage=usage_rules.from_chat(usage_data if isinstance(usage_data, dict) else {}),

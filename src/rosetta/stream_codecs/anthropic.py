@@ -68,7 +68,10 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
                 msg = data.get("message", {}) or {}
                 start_usage = msg.get("usage") or {}
                 yield with_raw(
-                    MessageStartEvent(id=str(msg.get("id") or ""), model=msg.get("model", "")), msg
+                    MessageStartEvent(
+                        id=str(msg.get("id") or ""), model=str(msg.get("model") or "")
+                    ),
+                    msg,
                 )
             elif evt == "content_block_start":
                 block = data.get("content_block", {}) or {}

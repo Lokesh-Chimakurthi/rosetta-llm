@@ -131,7 +131,9 @@ class _Parser:
         item_index = data.get("output_index", -1)
         if kind == "response.created":
             resp = data.get("response") or {}
-            start = MessageStartEvent(id=str(resp.get("id") or ""), model=resp.get("model", ""))
+            start = MessageStartEvent(
+                id=str(resp.get("id") or ""), model=str(resp.get("model") or "")
+            )
             return [with_raw(start, data)]
         if kind == "response.output_item.added":
             item = data.get("item") or {}

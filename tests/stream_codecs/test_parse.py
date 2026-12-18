@@ -8,11 +8,12 @@ from pathlib import Path
 import orjson
 import pytest
 
-from rosetta.codecs.registry import STREAM_PARSE
+from rosetta.codecs.registry import PARSE_RESPONSE, STREAM_PARSE
 from rosetta.config import Format
 from rosetta.ir.events import (
     CanonicalStreamEvent,
     ErrorEvent,
+    MessageStartEvent,
     PartDeltaEvent,
     PartStartEvent,
     PartStopEvent,
@@ -200,3 +201,28 @@ async def test_chat_tool_deltas_find_their_call_by_id_index_or_position() -> Non
         if isinstance(e, PartDeltaEvent):
             args[e.index] = args.get(e.index, "") + e.text
     assert args == {0: '{"x": 1}', 1: "{}", 2: "[]"}
+
+
+# An upstream whose start names no model or id says so with null.
+_NULL_STARTS: dict[Format, bytes] = {
+    "anthropic": b'event: message_start\ndata: {"type":"message_start","message":{"id":null,"model":null}}\n\n',
+    "openai_chat": b'data: {"id":null,"model":null,"choices":[]}\n\n',
+    "openai_responses": b'data: {"type":"response.created","response":{"id":null,"model":null}}\n\n',
+}
+_NULL_REPLIES: dict[Format, dict[str, object]] = {
+    "anthropic": {"id": None, "model": None, "content": [], "stop_reason": "end_turn"},
+    "openai_chat": {
+        "id": None,
+        "model": None,
+        "choices": [{"message": {}, "finish_reason": "stop"}],
+    },
+    "openai_responses": {"id": None, "model": None, "status": "completed", "output": []},
+}
+
+
+@pytest.mark.parametrize("fmt", list(_NULL_STARTS))
+async def test_a_null_model_or_id_parses_as_empty(fmt: Format) -> None:
+    [start] = [e for e in await _parse(fmt, _NULL_STARTS[fmt]) if isinstance(e, MessageStartEvent)]
+    assert (start.id, start.model) == ("", "")
+    reply = PARSE_RESPONSE[fmt](dict(_NULL_REPLIES[fmt]))
+    assert (reply.id, reply.model) == ("", "")

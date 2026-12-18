@@ -80,6 +80,6 @@ async def abort_runaway_whitespace(
                 and arguments.setdefault(event.index, _Arguments()).runs_away(event.text)
             ):
                 request_log().error = "runaway_whitespace"
-                yield ErrorEvent(error_type="api_error", message=RUNAWAY_MESSAGE)
+                yield ErrorEvent(status=502, message=RUNAWAY_MESSAGE)
                 return
             yield event

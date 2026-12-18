@@ -11,6 +11,7 @@ from typing import Any
 import orjson
 
 from rosetta import usage as usage_rules
+from rosetta.errors import error_body, upstream_error_status
 from rosetta.ir.events import (
     UNSTARTED_PART,
     CanonicalStreamEvent,
@@ -142,13 +143,14 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
             elif evt == "ping":
                 yield PingEvent()
             elif evt == "error":
-                err = data.get("error", {}) or {}
+                err = data.get("error")
+                fields = err if isinstance(err, dict) else {"message": err}
                 yield with_raw(
                     ErrorEvent(
-                        error_type=err.get("type", "error"),
-                        message=err.get("message", ""),
+                        status=upstream_error_status(fields.get("type")),
+                        message=str(fields.get("message") or ""),
                     ),
-                    err,
+                    data,
                 )
 
 
@@ -288,10 +290,4 @@ async def render_events(
             elif isinstance(event, PingEvent):
                 yield OutboundEvent("ping", {"type": "ping"})
             elif isinstance(event, ErrorEvent):
-                yield OutboundEvent(
-                    "error",
-                    {
-                        "type": "error",
-                        "error": {"type": event.error_type, "message": event.message},
-                    },
-                )
+                yield OutboundEvent("error", error_body("anthropic", event.status, event.message))

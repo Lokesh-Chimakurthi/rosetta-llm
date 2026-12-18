@@ -98,13 +98,24 @@ def test_anthropic_max_tokens_reaches_a_responses_client_as_incomplete() -> None
     assert _client_stop("openai_responses", rendered) == ("incomplete", "max_output_tokens")
 
 
-def test_a_failed_responses_reply_is_a_502_with_the_upstream_message() -> None:
+@pytest.mark.parametrize(
+    ("code", "status", "kind"),
+    [
+        ("server_error", 500, "api_error"),
+        ("rate_limit_exceeded", 429, "rate_limit_error"),
+        ("invalid_prompt", 400, "invalid_request_error"),
+        ("brand_new_code", 502, "api_error"),
+    ],
+)
+def test_a_failed_responses_reply_gets_the_status_of_its_code_and_the_upstream_message(
+    code: str, status: int, kind: str
+) -> None:
     fake = FakeUpstream()
     failed: dict[str, Any] = {
         **_RESPONSES_TOOL_CALL,
         "status": "failed",
         "output": [],
-        "error": {"code": "server_error", "message": "The model failed to generate a response."},
+        "error": {"code": code, "message": "The model failed to generate a response."},
     }
     fake.add_json("resp", "POST", "/responses", 200, failed)
     config = {
@@ -125,8 +136,8 @@ def test_a_failed_responses_reply_is_a_502_with_the_upstream_message() -> None:
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
-    assert r.status_code == 502
+    assert r.status_code == status
     assert r.json()["error"] == {
-        "type": "api_error",
+        "type": kind,
         "message": "The model failed to generate a response.",
     }

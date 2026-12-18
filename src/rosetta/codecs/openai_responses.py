@@ -14,6 +14,7 @@ from typing import Any, Literal
 from rosetta import usage as usage_rules
 from rosetta.codecs import reasoning_carrier
 from rosetta.codecs.extras import extras_for
+from rosetta.errors import upstream_error_status
 from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.request import (
@@ -523,8 +524,12 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
         has_tool_calls=any(isinstance(p, ToolCallPart) for m in output_messages for p in m.parts),
     )
     if reason is None:
-        error = payload.get("error") or {}
-        raise UpstreamFailed(str(error.get("message") or f"upstream response {status}"))
+        error = payload.get("error")
+        fields = error if isinstance(error, dict) else {}
+        raise UpstreamFailed(
+            str(fields.get("message") or f"upstream response {status}"),
+            upstream_error_status(fields.get("code")),
+        )
 
     usage_data = payload.get("usage")
 

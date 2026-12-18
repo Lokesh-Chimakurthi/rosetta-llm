@@ -510,7 +510,7 @@ async def _translate(
         out = RENDER_RESPONSE[inbound_format](ir_resp)
     except UpstreamFailed as e:
         request_log().error = "upstream_failed"
-        return error_response(inbound_format, 502, e.message, headers=view)
+        return error_response(inbound_format, e.status, e.message, headers=view)
     except Exception as e:  # noqa: BLE001 - any codec failure on upstream output becomes a 502; logged
         log_translation_failed("response", e)
         return error_response(inbound_format, 502, RESPONSE_UNTRANSLATABLE, headers=view)

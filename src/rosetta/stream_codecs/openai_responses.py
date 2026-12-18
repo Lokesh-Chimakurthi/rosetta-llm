@@ -13,6 +13,7 @@ import orjson
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import reasoning_carrier
+from rosetta.errors import error_type_for, upstream_error_status
 from rosetta.ir.events import (
     UNSTARTED_PART,
     CanonicalStreamEvent,
@@ -159,8 +160,9 @@ class _Parser:
         if kind in ("response.completed", "response.incomplete"):
             return self._terminal(data)
         if kind == "response.failed":
-            error = (data.get("response") or {}).get("error") or {}
-            return [_error(error.get("code"), error.get("message"), data)]
+            error = (data.get("response") or {}).get("error")
+            fields = error if isinstance(error, dict) else {}
+            return [_error(fields.get("code"), fields.get("message"), data)]
         if kind == "error":
             nested = data.get("error") if isinstance(data.get("error"), dict) else {}
             code = data.get("code") or nested.get("code") or nested.get("type")
@@ -176,7 +178,7 @@ class _Parser:
             has_tool_calls=self._saw_tool_call,
         )
         if reason is None:
-            return [ErrorEvent(error_type="api_error", message=f"upstream response {status}")]
+            return [ErrorEvent(status=502, message=f"upstream response {status}")]
         usage = resp.get("usage")
         delta = MessageDeltaEvent(
             stop=StopInfo(reason=reason, raw=status),
@@ -186,7 +188,7 @@ class _Parser:
 
 
 def _error(code: object, message: object, raw: dict[str, Any]) -> ErrorEvent:
-    error = ErrorEvent(error_type=str(code or "api_error"), message=str(message or ""))
+    error = ErrorEvent(status=upstream_error_status(code), message=str(message or ""))
     return with_raw(error, raw)
 
 
@@ -362,9 +364,5 @@ async def render_events(
             elif isinstance(event, MessageStopEvent):
                 yield OutboundEvent(None, "[DONE]")
             elif isinstance(event, ErrorEvent):
-                yield _event(
-                    {
-                        "type": "error",
-                        "error": {"type": event.error_type, "message": event.message},
-                    }
-                )
+                kind = error_type_for("openai_responses", event.status)
+                yield _event({"type": "error", "error": {"type": kind, "message": event.message}})

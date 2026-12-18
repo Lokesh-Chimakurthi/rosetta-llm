@@ -112,20 +112,19 @@ async def test_responses_reasoning_deltas_of_every_flavour(kind: str) -> None:
     [
         (
             "failed",
-            ErrorEvent(
-                error_type="server_error", message="The model failed to generate a response."
-            ),
+            ErrorEvent(status=500, message="The model failed to generate a response."),
         ),
         (
             "error_midstream",
             ErrorEvent(
-                error_type="server_error",
-                message="The server had an error while processing your request.",
+                status=500, message="The server had an error while processing your request."
             ),
         ),
     ],
 )
-async def test_responses_failures_carry_the_upstream_code(name: str, error: ErrorEvent) -> None:
+async def test_responses_failures_carry_the_status_of_the_upstream_code(
+    name: str, error: ErrorEvent
+) -> None:
     [got] = [
         e
         for e in await _parse("openai_responses", load_fixture("openai_responses", name))

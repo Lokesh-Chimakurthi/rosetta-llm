@@ -230,9 +230,7 @@ async def test_chat_stream_without_finish_reason_ends_in_error() -> None:
     )
 
     assert _deltas(events) == []
-    assert events[-1] == ErrorEvent(
-        error_type="api_error", message="upstream stream ended before completion"
-    )
+    assert events[-1] == ErrorEvent(status=502, message="upstream stream ended before completion")
 
 
 async def test_chat_stream_usage_flushed_on_exhaustion_without_done() -> None:

@@ -67,8 +67,11 @@ class PingEvent(BaseModel):
 
 
 class ErrorEvent(BaseModel):
+    """A stream that failed; `status` names the failure's kind (`errors.upstream_error_status`),
+    and each renderer turns it into its own format's error type."""
+
     type: Literal["error"] = "error"
-    error_type: str = ""
+    status: int
     message: str = ""
     _raw: dict[str, Any] | None = PrivateAttr(default=None)
 

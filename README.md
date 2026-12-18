@@ -246,7 +246,7 @@ Every error uses the envelope of the API the endpoint speaks: `{"type": "error",
 - **Streams**: a `stream: true` request opens the upstream before answering, so an upstream error status reaches the client as that status with a JSON error body (per the rules above), never as HTTP 200 followed by an error event. Only a failure after the stream has started is an in-stream error event.
 - **Response headers**: every response that had an upstream reply, success or error, streamed or not, carries the upstream's `request-id`, `x-should-retry`, `anthropic-ratelimit-*`, `anthropic-priority-*` and `x-ratelimit-*` headers unchanged, its `x-request-id` as `x-upstream-request-id` (Rosetta's own `x-request-id` stays), and `retry-after` as integer seconds, the form [Claude Code reads](https://code.claude.com/docs/en/llm-gateway-protocol#response-headers): an HTTP-date (any of RFC 9110's three forms) becomes the seconds left (at least 0), `retry-after-ms` is rounded up to seconds when `retry-after` is absent, and an unreadable value is dropped. Values above 60 pass through unchanged; Claude Code then stops retrying.
 - **Provider unreachable**: 502 when the connection fails or breaks, 504 when it times out; the message names the provider key, never its URL.
-- **Failed responses**: a translated Responses reply whose `status` is `failed` or `cancelled` is a 502 carrying the upstream's `error.message`; in a stream it is an error event.
+- **Failed responses**: a translated Responses reply whose `status` is `failed` or `cancelled` carries the upstream's `error.message` with the status its `error.code` stands for (429 for `rate_limit_exceeded`, 400 for `invalid_prompt` and the image codes, 500 for `server_error`, 504 for `vector_store_timeout`, 502 for a code Rosetta does not know); in a stream it is an error event.
 - **Untranslatable**: a request Rosetta cannot express in the provider's format is a 400, and an upstream reply it cannot translate back is a 502. The message names the direction, or the field and its remedy (for example `previous_response_id`); it never carries exception text.
 
 ## Streaming
@@ -263,7 +263,7 @@ A streaming request gets the stream in its client's format. When the provider sp
 - A client that disconnects closes the upstream stream at once; Rosetta never drains it.
 - Chat clients get usage only when they ask for it with `stream_options.include_usage`: a chunk with `choices: []` and `usage` after the finish chunk, as OpenAI sends it.
 - An upstream stream that ends without a stop reason (no `stop_reason`, `finish_reason` or `response.completed`) ends in an `api_error` error event, `upstream stream ended before completion`. Rosetta never reports a stop reason the upstream did not give.
-- An error is the last event. On Chat it is the error object, with no `finish_reason` and no `data: [DONE]` after it, as OpenAI ends a failed stream.
+- An error is the last event, with the client format's own error type for the upstream's error (an OpenAI `rate_limit_exceeded` reaches Anthropic clients as `rate_limit_error`); a cause Rosetta does not recognize is `api_error` / `server_error`. On Chat it is the error object, with no `finish_reason` and no `data: [DONE]` after it, as OpenAI ends a failed stream.
 
 ## Claude Code Integration
 

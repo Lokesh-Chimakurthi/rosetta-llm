@@ -112,7 +112,7 @@ async def ensure_terminal(
     if not started:
         yield MessageStartEvent(model=requested_model)
     if stop is None:
-        yield ErrorEvent(error_type="api_error", message=INCOMPLETE_MESSAGE)
+        yield ErrorEvent(status=502, message=INCOMPLETE_MESSAGE)
         return
     for index in open_parts:
         yield PartStopEvent(index=index)

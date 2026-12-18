@@ -21,7 +21,7 @@ from rosetta.stream_codecs.terminal import ensure_terminal
 
 _END = StopInfo(reason=StopReason("end_turn"), raw="end_turn")
 _TOOL = StopInfo(reason=StopReason("tool_use"), raw="tool_use")
-_INCOMPLETE = ErrorEvent(error_type="api_error", message="upstream stream ended before completion")
+_INCOMPLETE = ErrorEvent(status=502, message="upstream stream ended before completion")
 
 
 async def _run(*events: CanonicalStreamEvent) -> list[CanonicalStreamEvent]:
@@ -164,7 +164,7 @@ async def test_an_end_without_stop_information_is_an_error_not_end_turn() -> Non
 
 
 async def test_an_error_is_the_last_event() -> None:
-    error = ErrorEvent(error_type="overloaded_error", message="Overloaded")
+    error = ErrorEvent(status=529, message="Overloaded")
     out = await _run(
         PartStartEvent(index=0, part_type="text"),
         error,

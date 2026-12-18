@@ -12,6 +12,7 @@ from typing import Any, Literal
 import orjson
 
 from rosetta import usage as usage_rules
+from rosetta.errors import error_body, upstream_error_status
 from rosetta.ir.events import (
     CanonicalStreamEvent,
     ErrorEvent,
@@ -99,10 +100,11 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
 
             if "error" in data and not data.get("choices"):
                 err = data["error"]
+                fields = err if isinstance(err, dict) else {"message": err}
                 yield with_raw(
                     ErrorEvent(
-                        error_type=str(err.get("type", "error")),
-                        message=str(err.get("message", "")),
+                        status=upstream_error_status(fields.get("code"), fields.get("type")),
+                        message=str(fields.get("message") or ""),
                     ),
                     data,
                 )
@@ -267,6 +269,4 @@ async def render_events(
                     yield chunk([], usage=usage_rules.to_chat(usage))
                 yield OutboundEvent(None, "[DONE]")
             elif isinstance(event, ErrorEvent):
-                yield OutboundEvent(
-                    None, {"error": {"message": event.message, "type": event.error_type}}
-                )
+                yield OutboundEvent(None, error_body("openai_chat", event.status, event.message))

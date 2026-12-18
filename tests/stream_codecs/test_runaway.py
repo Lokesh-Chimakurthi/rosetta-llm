@@ -16,7 +16,7 @@ from rosetta.stream_codecs.runaway import RUNAWAY_MESSAGE, abort_runaway_whitesp
 from tests.support.contracts import parse_sse, validate_anthropic_stream
 from tests.support.upstream import FakeUpstream, build_client, load_fixture
 
-_RUNAWAY = ErrorEvent(error_type="api_error", message=RUNAWAY_MESSAGE)
+_RUNAWAY = ErrorEvent(status=502, message=RUNAWAY_MESSAGE)
 
 
 async def _guard(*deltas: tuple[int, str]) -> list[CanonicalStreamEvent]:
@@ -99,7 +99,11 @@ def test_a_runaway_upstream_is_cut_off_with_one_error(
     validate_anthropic_stream(raw)
     errors = [orjson.loads(e.data) for e in parse_sse(raw) if e.event == "error"]
     assert errors == [
-        {"type": "error", "error": {"type": "api_error", "message": RUNAWAY_MESSAGE}}
+        {
+            "type": "error",
+            "error": {"type": "api_error", "message": RUNAWAY_MESSAGE},
+            "request_id": r.headers["x-request-id"],
+        }
     ]
     assert closed == 1
     assert fake.chunks_served < total_chunks

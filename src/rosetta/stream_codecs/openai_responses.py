@@ -12,6 +12,7 @@ from typing import Any, Literal
 import orjson
 
 from rosetta import usage as usage_rules
+from rosetta.codecs import reasoning_carrier
 from rosetta.ir.events import (
     UNSTARTED_PART,
     CanonicalStreamEvent,
@@ -233,6 +234,7 @@ class _Reasoning:
     """A reasoning item while it streams: its summary, and the signature for its done event."""
 
     item_id: str
+    redacted: bool
     summary: str = ""
     signature: str = ""
 
@@ -243,10 +245,11 @@ class _Reasoning:
             "summary": [{"type": "summary_text", "text": self.summary}] if self.summary else [],
         }
         if self.signature:
-            # The <encrypted>@<id> carrier: the id after the last "@", when there is one.
-            encrypted, at, reasoning_id = self.signature.rpartition("@")
-            item["encrypted_content"] = encrypted if at else self.signature
-            if at and reasoning_id:
+            encrypted, reasoning_id = reasoning_carrier.to_responses(
+                self.signature, redacted=self.redacted
+            )
+            item["encrypted_content"] = encrypted
+            if reasoning_id:
                 item["id"] = reasoning_id
         return item
 
@@ -305,7 +308,7 @@ async def render_events(
                     }
                 else:
                     item = {"type": "reasoning", "id": item_id, "summary": []}
-                    reasoning[event.index] = _Reasoning(item_id)
+                    reasoning[event.index] = _Reasoning(item_id, redacted=event.redacted)
                 yield _event(
                     {
                         "type": "response.output_item.added",

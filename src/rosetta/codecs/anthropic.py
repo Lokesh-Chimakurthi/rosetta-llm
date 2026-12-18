@@ -13,6 +13,7 @@ from typing import Any
 import orjson
 
 from rosetta import usage as usage_rules
+from rosetta.codecs import reasoning_carrier
 from rosetta.codecs.extras import extras_for
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.request import (
@@ -56,22 +57,6 @@ _REQUEST_TOP_LEVEL_KEYS = frozenset(
         "metadata",
     }
 )
-
-
-def _decode_signature(signature: str) -> tuple[str, str]:
-    """Split signature on the LAST '@' into (encrypted_content, reasoning_id)."""
-    if not signature:
-        return "", ""
-    idx = signature.rfind("@")
-    if idx <= 0 or idx == len(signature) - 1:
-        return signature, ""
-    return signature[:idx], signature[idx + 1 :]
-
-
-def _encode_signature(encrypted_content: str, reasoning_id: str) -> str:
-    if not reasoning_id:
-        return encrypted_content
-    return f"{encrypted_content}@{reasoning_id}"
 
 
 def _arguments_to_text(input_value: Any) -> str:
@@ -148,7 +133,7 @@ def _parse_content_block(block: dict[str, Any]) -> ContentPart:
         )
     if block_type == "thinking":
         signature = block.get("signature", "")
-        encrypted, rid = _decode_signature(signature)
+        encrypted, rid = reasoning_carrier.decode_signature(signature)
         return with_raw(
             ReasoningPart(
                 visibility="visible",
@@ -230,7 +215,9 @@ def _render_content_part(part: ContentPart) -> dict[str, Any]:
     if isinstance(part, ReasoningPart):
         if part.visibility == "redacted":
             return {"type": "redacted_thinking", "data": part.signature}
-        signature = part.signature or _encode_signature(part.encrypted_content, part.reasoning_id)
+        signature = part.signature or reasoning_carrier.encode_signature(
+            part.encrypted_content, part.reasoning_id
+        )
         block = {"type": "thinking", "thinking": part.text, "signature": signature}
         if cc:
             block["cache_control"] = cc

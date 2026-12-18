@@ -1,8 +1,8 @@
 """OpenAI Responses API codec — parse/render to/from canonical IR.
 
-Reasoning items: `(encrypted_content, id)` round-trip via Anthropic's
-`signature` (encoded as `<encrypted>@<id>`). Compaction items use a
-`cm1#<encrypted>@<id>` carrier prefix.
+Reasoning crossing to and from Anthropic uses the carriers in
+`codecs/reasoning_carrier.py`. Compaction items use a `cm1#<encrypted>@<id>`
+carrier prefix.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import uuid
 from typing import Any, Literal
 
 from rosetta import usage as usage_rules
+from rosetta.codecs import reasoning_carrier
 from rosetta.codecs.extras import extras_for
 from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
 from rosetta.ir.helpers import with_raw
@@ -67,23 +68,22 @@ def _parse_reasoning_item(item: dict[str, Any]) -> Message:
         for s in item.get("summary", []) or []
         if isinstance(s, dict) and s.get("type") == "summary_text"
     )
-    return with_raw(
-        Message(
-            role="assistant",
-            parts=[
-                with_raw(
-                    ReasoningPart(
-                        visibility="redacted" if encrypted and not summary_text else "visible",
-                        text=summary_text,
-                        encrypted_content=encrypted,
-                        reasoning_id=rid,
-                    ),
-                    item,
-                ),
-            ],
-        ),
-        item,
-    )
+    if (anthropic := reasoning_carrier.from_responses(encrypted)) is not None:
+        # Anthropic reasoning a Responses client sends back: its block, signature intact.
+        signature, redacted = anthropic
+        part = ReasoningPart(
+            visibility="redacted" if redacted else "visible",
+            text="" if redacted else summary_text,
+            signature=signature,
+        )
+    else:
+        part = ReasoningPart(
+            visibility="redacted" if encrypted and not summary_text else "visible",
+            text=summary_text,
+            encrypted_content=encrypted,
+            reasoning_id=rid,
+        )
+    return with_raw(Message(role="assistant", parts=[with_raw(part, item)]), item)
 
 
 def _parse_input_item(item: dict[str, Any]) -> Message | None:
@@ -540,6 +540,24 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
     )
 
 
+def _reasoning_output_item(part: ReasoningPart) -> dict[str, Any]:
+    """A reasoning output item; Anthropic reasoning rides `encrypted_content` tagged."""
+    item: dict[str, Any] = {"type": "reasoning"}
+    if part.signature:
+        encrypted, reasoning_id = reasoning_carrier.to_responses(
+            part.signature, redacted=part.visibility == "redacted"
+        )
+        item["id"] = reasoning_id or reasoning_carrier.item_id(part.signature)
+        item["encrypted_content"] = encrypted
+    else:
+        if part.reasoning_id:
+            item["id"] = part.reasoning_id
+        if part.encrypted_content:
+            item["encrypted_content"] = part.encrypted_content
+    item["summary"] = [{"type": "summary_text", "text": part.text}] if part.text else []
+    return item
+
+
 def render_response(ir: CanonicalResponse) -> dict[str, Any]:
     output: list[dict[str, Any]] = []
     for msg in ir.output_messages:
@@ -559,16 +577,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
                     }
                 )
             elif isinstance(part, ReasoningPart):
-                item: dict[str, Any] = {"type": "reasoning"}
-                if part.reasoning_id:
-                    item["id"] = part.reasoning_id
-                if part.encrypted_content:
-                    item["encrypted_content"] = part.encrypted_content
-                summary: list[dict[str, str]] = (
-                    [{"type": "summary_text", "text": part.text}] if part.text else []
-                )
-                item["summary"] = summary
-                output.append(item)
+                output.append(_reasoning_output_item(part))
             elif isinstance(part, RefusalPart):
                 text_parts.append({"type": "refusal", "refusal": part.text})
 

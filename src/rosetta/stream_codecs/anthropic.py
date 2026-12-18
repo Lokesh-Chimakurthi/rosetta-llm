@@ -87,6 +87,7 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
                         part_type=part_type,
                         call_id=block.get("id") if btype == "tool_use" else None,
                         name=block.get("name") if btype == "tool_use" else None,
+                        redacted=btype == "redacted_thinking",
                     ),
                     block,
                 )

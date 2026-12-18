@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncGenerator
+from typing import Any
 
+import orjson
 import pytest
 
 from rosetta.codecs import anthropic as ac
 from rosetta.codecs import openai_chat as oc
 from rosetta.codecs import openai_responses as orc
 from rosetta.ir.request import ReasoningPart
+from rosetta.stream_codecs import RenderOptions
+from rosetta.stream_codecs import anthropic as ac_stream
+from rosetta.stream_codecs import openai_responses as or_stream
+from rosetta.stream_codecs.terminal import ensure_terminal
 
 
 def test_anthropic_request_roundtrip_simple() -> None:
@@ -141,6 +148,85 @@ def test_responses_reasoning_lossless_via_anthropic_signature() -> None:
     assert rs_item["type"] == "reasoning"
     assert rs_item["id"] == "rs_abc"
     assert rs_item["encrypted_content"] == "ENCRYPTED_BLOB"
+
+
+# Anthropic's own reasoning blocks, as a Claude reply holds them.
+_THINKING = {"type": "thinking", "thinking": "Weigh both.", "signature": "EqoBCkgIARABGAIiQL2Sig"}
+_REDACTED = {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzixRedacted"}
+
+
+def _anthropic_blocks_after_responses_turn(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The reasoning blocks sent to Anthropic when a Responses client sends `items` back."""
+    history = [{"role": "user", "content": "q"}, *items, {"role": "user", "content": "next"}]
+    body = ac.render_request(orc.parse_request({"model": "m", "input": history}))
+    return [
+        block
+        for message in body["messages"]
+        if isinstance(message["content"], list)
+        for block in message["content"]
+        if block["type"] in ("thinking", "redacted_thinking")
+    ]
+
+
+def test_anthropic_reasoning_survives_a_responses_client_turn() -> None:
+    reply = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude",
+        "content": [_THINKING, _REDACTED, {"type": "text", "text": "Done."}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 2},
+    }
+    output = orc.render_response(ac.parse_response(reply))["output"]
+    items = [item for item in output if item["type"] == "reasoning"]
+    assert _anthropic_blocks_after_responses_turn(items) == [_THINKING, _REDACTED]
+
+
+async def test_streamed_anthropic_reasoning_survives_a_responses_client_turn() -> None:
+    events: list[tuple[str, dict[str, Any]]] = [
+        ("message_start", {"message": {"id": "msg_1", "model": "claude", "usage": {}}}),
+        (
+            "content_block_start",
+            {"index": 0, "content_block": {**_THINKING, "thinking": "", "signature": ""}},
+        ),
+        (
+            "content_block_delta",
+            {"index": 0, "delta": {"type": "thinking_delta", "thinking": _THINKING["thinking"]}},
+        ),
+        (
+            "content_block_delta",
+            {
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": _THINKING["signature"]},
+            },
+        ),
+        ("content_block_stop", {"index": 0}),
+        ("content_block_start", {"index": 1, "content_block": _REDACTED}),
+        ("content_block_stop", {"index": 1}),
+        ("message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+        ("message_stop", {}),
+    ]
+    raw = b"".join(
+        b"event: " + name.encode() + b"\ndata: " + orjson.dumps({"type": name, **data}) + b"\n\n"
+        for name, data in events
+    )
+
+    async def upstream() -> AsyncGenerator[bytes]:
+        yield raw
+
+    rendered = or_stream.render_events(
+        ensure_terminal(ac_stream.parse(upstream()), requested_model="m"),
+        RenderOptions(include_usage=False, requested_model="m"),
+    )
+    items = [
+        event.data["item"]
+        async for event in rendered
+        if isinstance(event.data, dict)
+        and event.data["type"] == "response.output_item.done"
+        and event.data["item"]["type"] == "reasoning"
+    ]
+    assert _anthropic_blocks_after_responses_turn(items) == [_THINKING, _REDACTED]
 
 
 def test_openai_chat_breakpoints_reach_anthropic() -> None:

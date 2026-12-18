@@ -126,12 +126,14 @@ async def test_responses_terminal_follows_the_stop_reason(
     assert end["response"].get("incomplete_details") == details
 
 
-def _reasoning_with_signature(signature: str, *, early: bool) -> list[CanonicalStreamEvent]:
+def _reasoning_with_signature(
+    signature: str, *, early: bool, redacted: bool = False
+) -> list[CanonicalStreamEvent]:
     sig = PartDeltaEvent(index=0, delta_type="signature", text=signature)
     think = PartDeltaEvent(index=0, delta_type="reasoning", text="hmm")
     return [
         MessageStartEvent(),
-        PartStartEvent(index=0, part_type="reasoning"),
+        PartStartEvent(index=0, part_type="reasoning", redacted=redacted),
         *([sig, think] if early else [think, sig]),
         PartStopEvent(index=0),
         MessageDeltaEvent(stop=StopInfo(reason=StopReason.END_TURN, raw="stop")),
@@ -154,16 +156,19 @@ async def test_anthropic_signature_is_the_last_delta_before_its_block_stops() ->
 
 
 @pytest.mark.parametrize(
-    ("signature", "encrypted", "item_id"),
-    [("gAAAenc@rs_upstream", "gAAAenc", "rs_upstream"), ("ErUBCkYIBRgC", "ErUBCkYIBRgC", None)],
-    ids=["responses-carrier", "anthropic-signature"],
+    ("signature", "redacted", "encrypted", "item_id"),
+    [
+        ("gAAAenc@rs_upstream", False, "gAAAenc", "rs_upstream"),
+        ("ErUBCkYIBRgC", False, "an1#t:ErUBCkYIBRgC", None),
+        ("EmwKAhgBEgy3", True, "an1#r:EmwKAhgBEgy3", None),
+    ],
+    ids=["responses-carrier", "anthropic-thinking", "anthropic-redacted"],
 )
 async def test_responses_reasoning_item_done_carries_the_signature(
-    signature: str, encrypted: str, item_id: str | None
+    signature: str, redacted: bool, encrypted: str, item_id: str | None
 ) -> None:
-    out = _payloads(
-        await _collect(or_stream.render_events, _reasoning_with_signature(signature, early=False))
-    )
+    events = _reasoning_with_signature(signature, early=False, redacted=redacted)
+    out = _payloads(await _collect(or_stream.render_events, events))
     added = next(e for e in out if e["type"] == "response.output_item.added")
     done = next(e for e in out if e["type"] == "response.output_item.done")
     assert done["item"] == {

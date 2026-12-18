@@ -30,6 +30,9 @@ class PartStartEvent(BaseModel):
     part_type: PartType = "text"
     call_id: str | None = None
     name: str | None = None
+    # A reasoning part whose content is opaque: Anthropic's redacted_thinking,
+    # its `data` sent as the part's signature.
+    redacted: bool = False
     _raw: dict[str, Any] | None = PrivateAttr(default=None)
 
 

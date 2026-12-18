@@ -154,14 +154,14 @@ async def test_responses_reasoning_signature_precedes_its_stop() -> None:
     ]
 
 
-async def test_anthropic_redacted_thinking_is_reasoning_signed_with_its_data() -> None:
+async def test_anthropic_redacted_thinking_is_redacted_reasoning_signed_with_its_data() -> None:
     raw = (
         b'event: content_block_start\ndata: {"type":"content_block_start","index":0,'
         b'"content_block":{"type":"redacted_thinking","data":"EmwKAhgBEgy3va3pzix"}}\n\n'
         b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
     )
     assert await _parse("anthropic", raw) == [
-        PartStartEvent(index=0, part_type="reasoning"),
+        PartStartEvent(index=0, part_type="reasoning", redacted=True),
         PartDeltaEvent(index=0, delta_type="signature", text="EmwKAhgBEgy3va3pzix"),
         PartStopEvent(index=0),
     ]

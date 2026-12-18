@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import itertools
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -188,28 +189,29 @@ def _error(code: object, message: object, raw: dict[str, Any]) -> ErrorEvent:
     return with_raw(error, raw)
 
 
-async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEvent]:
+async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStreamEvent]:
     """Parse an OpenAI Responses event stream into canonical IR events.
 
     `[DONE]` is ignored: OpenAI's API ends after its terminal event without
     one, and `ensure_terminal` ends the stream at the terminal either way.
     """
     parser = _Parser()
-    async for sse in sse_events(chunks):
-        if sse.data == "[DONE]":
-            continue
-        try:
-            data = orjson.loads(sse.data)
-        except orjson.JSONDecodeError:
-            continue
-        if isinstance(data, dict):
-            for event in parser.feed(data):
-                yield event
+    async with aclosing(sse_events(chunks)) as events:
+        async for sse in events:
+            if sse.data == "[DONE]":
+                continue
+            try:
+                data = orjson.loads(sse.data)
+            except orjson.JSONDecodeError:
+                continue
+            if isinstance(data, dict):
+                for event in parser.feed(data):
+                    yield event
 
 
 def render(
-    events: AsyncIterator[CanonicalStreamEvent], options: RenderOptions
-) -> AsyncIterator[bytes]:
+    events: AsyncGenerator[CanonicalStreamEvent], options: RenderOptions
+) -> AsyncGenerator[bytes]:
     return encoded(render_events(events, options))
 
 
@@ -250,8 +252,8 @@ class _Reasoning:
 
 
 async def render_events(
-    events: AsyncIterator[CanonicalStreamEvent], options: RenderOptions
-) -> AsyncIterator[OutboundEvent]:
+    events: AsyncGenerator[CanonicalStreamEvent], options: RenderOptions
+) -> AsyncGenerator[OutboundEvent]:
     """Render canonical IR events as Responses stream events.
 
     `output_index` is this renderer's own, 0, 1, 2… per item, and each item
@@ -263,99 +265,103 @@ async def render_events(
     output_index: dict[int, int] = {}
     reasoning: dict[int, _Reasoning] = {}
 
-    async for event in events:
-        if isinstance(event, MessageStartEvent):
-            model = event.model or options.requested_model
-            response_id = event.id or response_id
-            yield _event(
-                {
-                    "type": "response.created",
-                    "response": {
-                        "id": response_id,
-                        "object": "response",
-                        "model": model,
+    async with aclosing(events) as source:
+        async for event in source:
+            if isinstance(event, MessageStartEvent):
+                model = event.model or options.requested_model
+                response_id = event.id or response_id
+                yield _event(
+                    {
+                        "type": "response.created",
+                        "response": {
+                            "id": response_id,
+                            "object": "response",
+                            "model": model,
+                            "status": "in_progress",
+                            "output": [],
+                        },
+                    }
+                )
+            elif isinstance(event, PartStartEvent):
+                output_index[event.index] = len(output_index)
+                item_id = f"{_ITEM_PREFIX[event.part_type]}_{uuid.uuid4().hex}"
+                item: dict[str, Any]
+                if event.part_type in ("text", "refusal"):
+                    item = {
+                        "type": "message",
+                        "id": item_id,
                         "status": "in_progress",
-                        "output": [],
-                    },
-                }
-            )
-        elif isinstance(event, PartStartEvent):
-            output_index[event.index] = len(output_index)
-            item_id = f"{_ITEM_PREFIX[event.part_type]}_{uuid.uuid4().hex}"
-            item: dict[str, Any]
-            if event.part_type in ("text", "refusal"):
-                item = {
-                    "type": "message",
-                    "id": item_id,
-                    "status": "in_progress",
-                    "role": "assistant",
-                    "content": [],
-                }
-            elif event.part_type == "tool_call":
-                item = {
-                    "type": "function_call",
-                    "id": item_id,
-                    "call_id": event.call_id or "",
-                    "name": event.name or "",
-                    "arguments": "",
-                    "status": "in_progress",
-                }
-            else:
-                item = {"type": "reasoning", "id": item_id, "summary": []}
-                reasoning[event.index] = _Reasoning(item_id)
-            yield _event(
-                {
-                    "type": "response.output_item.added",
+                        "role": "assistant",
+                        "content": [],
+                    }
+                elif event.part_type == "tool_call":
+                    item = {
+                        "type": "function_call",
+                        "id": item_id,
+                        "call_id": event.call_id or "",
+                        "name": event.name or "",
+                        "arguments": "",
+                        "status": "in_progress",
+                    }
+                else:
+                    item = {"type": "reasoning", "id": item_id, "summary": []}
+                    reasoning[event.index] = _Reasoning(item_id)
+                yield _event(
+                    {
+                        "type": "response.output_item.added",
+                        "output_index": output_index[event.index],
+                        "item": item,
+                    }
+                )
+            elif isinstance(event, PartDeltaEvent):
+                if event.delta_type == "signature":
+                    if event.index in reasoning:
+                        reasoning[event.index].signature += event.text
+                    continue
+                if event.delta_type == "reasoning" and event.index in reasoning:
+                    reasoning[event.index].summary += event.text
+                yield _event(
+                    {
+                        "type": _DELTA_EVENTS[event.delta_type],
+                        "output_index": output_index[event.index],
+                        "delta": event.text,
+                    }
+                )
+            elif isinstance(event, PartStopEvent):
+                done: dict[str, Any] = {
+                    "type": "response.output_item.done",
                     "output_index": output_index[event.index],
-                    "item": item,
                 }
-            )
-        elif isinstance(event, PartDeltaEvent):
-            if event.delta_type == "signature":
-                if event.index in reasoning:
-                    reasoning[event.index].signature += event.text
-                continue
-            if event.delta_type == "reasoning" and event.index in reasoning:
-                reasoning[event.index].summary += event.text
-            yield _event(
-                {
-                    "type": _DELTA_EVENTS[event.delta_type],
-                    "output_index": output_index[event.index],
-                    "delta": event.text,
-                }
-            )
-        elif isinstance(event, PartStopEvent):
-            done: dict[str, Any] = {
-                "type": "response.output_item.done",
-                "output_index": output_index[event.index],
-            }
-            if (state := reasoning.pop(event.index, None)) is not None:
-                done["item"] = state.item()
-            yield _event(done)
-        elif isinstance(event, MessageDeltaEvent):
-            if event.stop is None:
-                continue
-            status, incomplete_reason = to_responses(event.stop.reason)
-            yield _event(
-                {
-                    "type": f"response.{status}",
-                    "response": {
-                        "id": response_id,
-                        "object": "response",
-                        "model": model,
-                        "status": status,
-                        **(
-                            {"incomplete_details": {"reason": incomplete_reason}}
-                            if incomplete_reason
-                            else {}
-                        ),
-                        "usage": usage_rules.to_responses(event.usage or Usage()),
-                    },
-                }
-            )
-        elif isinstance(event, MessageStopEvent):
-            yield OutboundEvent(None, "[DONE]")
-        elif isinstance(event, ErrorEvent):
-            yield _event(
-                {"type": "error", "error": {"type": event.error_type, "message": event.message}}
-            )
+                if (state := reasoning.pop(event.index, None)) is not None:
+                    done["item"] = state.item()
+                yield _event(done)
+            elif isinstance(event, MessageDeltaEvent):
+                if event.stop is None:
+                    continue
+                status, incomplete_reason = to_responses(event.stop.reason)
+                yield _event(
+                    {
+                        "type": f"response.{status}",
+                        "response": {
+                            "id": response_id,
+                            "object": "response",
+                            "model": model,
+                            "status": status,
+                            **(
+                                {"incomplete_details": {"reason": incomplete_reason}}
+                                if incomplete_reason
+                                else {}
+                            ),
+                            "usage": usage_rules.to_responses(event.usage or Usage()),
+                        },
+                    }
+                )
+            elif isinstance(event, MessageStopEvent):
+                yield OutboundEvent(None, "[DONE]")
+            elif isinstance(event, ErrorEvent):
+                yield _event(
+                    {
+                        "type": "error",
+                        "error": {"type": event.error_type, "message": event.message},
+                    }
+                )

@@ -126,6 +126,7 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[proxy] trust_proxy_headers` | `false` | Honour `X-Forwarded-*` from `forwarded_allow_ips` |
 | `[proxy] forwarded_allow_ips` | `"127.0.0.1"` | Comma-separated IPs trusted for proxy headers |
 | `[proxy] max_request_bytes` | `33554432` (32 MiB, Anthropic's Messages limit) | Larger request bodies are refused with a 413 before parsing |
+| `[proxy] stream_keepalive_seconds` | `15.0` | Seconds without upstream output before a translated stream gets a keepalive; `0` sends none, at most `300` (see [Streaming](#streaming)) |
 | `[providers.<key>] format` | required | `openai_chat`, `openai_responses` or `anthropic` |
 | `[providers.<key>] base_url` | required | Provider root, an `http://` or `https://` URL (checked at load); Rosetta appends `/chat/completions`, `/responses` or `/messages` |
 | `[providers.<key>] api_key` / `api_key_env` | none | The key, or the variable holding it; at most one. With neither, no credential header is sent (local servers) |
@@ -258,6 +259,8 @@ A streaming request gets the stream in its client's format. When the provider sp
 - Usage means the same in every format: OpenAI clients' `prompt_tokens` / `input_tokens` count cached prompt tokens too, Anthropic clients' `input_tokens` does not, and the cache counts (`cache_read_input_tokens` and `cache_creation_input_tokens`, or `cached_tokens` and `cache_write_tokens`) and the reasoning count are always present.
 - Reasoning travels with its signature: a Responses reasoning item's `encrypted_content` and `id` reach Anthropic clients as the thinking block's `signature_delta` (`<encrypted_content>@<id>`), and an Anthropic signature reaches Responses clients as the reasoning item's `encrypted_content`. A refusal reaches Anthropic clients as text with stop reason `refusal`, Chat clients as `refusal` deltas. Anthropic server tools (`server_tool_use`, `web_search_tool_result`, `mcp_tool_use`) ran upstream, so OpenAI clients get only the answer text, never a tool call to run.
 - A model that loops on whitespace in a tool call's arguments (more than 20 whitespace characters in a row between JSON tokens; indentation inside a string value does not count) is cut off: the client gets an `api_error` error event, `upstream model produced runaway whitespace in tool arguments; stream aborted`, and Rosetta closes the upstream stream. Applies to `openai_chat` and `openai_responses` providers.
+- A quiet upstream (a model thinking before it writes) still sends bytes: after `proxy.stream_keepalive_seconds` (15 s) without output, the client gets an SSE comment, `: keepalive`, or, once `message_start` is out, an Anthropic `ping` event. Claude Code gives up on a stream silent for 300 s ([streaming idle watchdogs](https://code.claude.com/docs/en/network-config#streaming-idle-watchdogs)) and counts both. Passthrough streams are relayed unchanged, upstream pings included.
+- A client that disconnects closes the upstream stream at once; Rosetta never drains it.
 - Chat clients get usage only when they ask for it with `stream_options.include_usage`: a chunk with `choices: []` and `usage` after the finish chunk, as OpenAI sends it.
 - An upstream stream that ends without a stop reason (no `stop_reason`, `finish_reason` or `response.completed`) ends in an `api_error` error event, `upstream stream ended before completion`. Rosetta never reports a stop reason the upstream did not give.
 - An error is the last event. On Chat it is the error object, with no `finish_reason` and no `data: [DONE]` after it, as OpenAI ends a failed stream.
@@ -392,7 +395,7 @@ Nothing is trimmed.
 
 Claude Code denies every `unavailable` call; nothing defaults to allowed. A response without tool calls gets an empty verdict set and costs no classifier call.
 
-**Cost and latency.** Each response that contains tool calls makes one classifier request, billed by the classifier's provider. A stream holds its final `message_delta` until the classifier answers, sending a `ping` every 15 s in the meantime.
+**Cost and latency.** Each response that contains tool calls makes one classifier request, billed by the classifier's provider. A stream holds its final `message_delta` until the classifier answers, sending a `ping` every `proxy.stream_keepalive_seconds` (15 s by default) in the meantime.
 
 **Data.** With `auto_mode` on, the transcript (your messages, CLAUDE.md and tool call inputs) and `classifier_context` (including your home directory, user identity and git remotes) go to the classifier's provider. Pick that provider as you would for the conversation itself.
 
@@ -498,7 +501,7 @@ Adds `upstream_request` and `upstream_response`; with `log_completed`, `request_
 {"ts":"2026-09-30T13:31:20.074Z","level":"debug","event":"upstream_response","request_id":"b4f81a35294d4639","status":200,"ttfb_ms":2410}
 ```
 
-`stream_summary` is logged once a translated stream ends: `dropped_events`, the upstream events Rosetta dropped because they broke the stream rules (a delta for a block that never started, a second stop for one block).
+`stream_summary` is logged once a translated stream ends: `dropped_events`, the upstream events Rosetta dropped because they broke the stream rules (a delta for a block that never started, a second stop for one block), and `keepalives`, the keepalives it sent.
 
 `upstream_response` carries `upstream_request_id` when the provider sends a `request-id` or `x-request-id` header. With `log_headers`, `request_started`, `upstream_request` and `upstream_response` gain `headers`; values of `authorization`, `proxy-authorization`, `x-api-key`, `api-key`, `cookie`, `set-cookie` and every header a provider sets from `extra_headers_env` are replaced by `***`. With `log_bodies` they gain `body` (the first 64 KiB), `body_bytes`, and `body_truncated: true` when cut; a successful streaming response body is never logged.
 

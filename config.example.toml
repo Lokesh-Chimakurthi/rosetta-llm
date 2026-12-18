@@ -26,6 +26,9 @@ trust_proxy_headers = false
 forwarded_allow_ips = "127.0.0.1"
 # Request bodies above this many bytes get a 413 (default: 32 MiB, Anthropic's limit).
 max_request_bytes = 33554432
+# Seconds without upstream output before a translated stream gets a keepalive
+# (an SSE comment, or an Anthropic ping); 0 sends none, at most 300.
+stream_keepalive_seconds = 15.0
 
 # --- Providers: the key is the prefix of model ids, "<provider>/<model>". ---
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 
 from rosetta.ir.events import (
     CanonicalStreamEvent,
@@ -25,7 +25,7 @@ _INCOMPLETE = ErrorEvent(error_type="api_error", message="upstream stream ended 
 
 
 async def _run(*events: CanonicalStreamEvent) -> list[CanonicalStreamEvent]:
-    async def source() -> AsyncIterator[CanonicalStreamEvent]:
+    async def source() -> AsyncGenerator[CanonicalStreamEvent]:
         for event in events:
             yield event
 

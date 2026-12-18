@@ -6,7 +6,7 @@ terminal delta, the parser the per-chunk usage it merges.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 
 import orjson
 
@@ -23,7 +23,7 @@ def _chunk(payload: dict[str, object]) -> bytes:
     return b"data: " + orjson.dumps(payload) + b"\n\n"  # type: ignore[arg-type]
 
 
-async def _feed(*parts: bytes) -> AsyncIterator[bytes]:
+async def _feed(*parts: bytes) -> AsyncGenerator[bytes]:
     for p in parts:
         yield p
 

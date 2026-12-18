@@ -9,7 +9,8 @@ run is counted outside JSON strings only: whitespace inside a string value
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from dataclasses import dataclass
 
 from rosetta.ir.events import CanonicalStreamEvent, ErrorEvent, PartDeltaEvent
@@ -63,21 +64,22 @@ class _Arguments:
 
 
 async def abort_runaway_whitespace(
-    events: AsyncIterator[CanonicalStreamEvent],
-) -> AsyncIterator[CanonicalStreamEvent]:
+    events: AsyncGenerator[CanonicalStreamEvent],
+) -> AsyncGenerator[CanonicalStreamEvent]:
     """`events` until more than MAX_WHITESPACE_RUN whitespace characters run outside
     a string in one tool call's arguments; then one ErrorEvent, and the end.
 
     Ending here stops reading the upstream, whose stream the pipeline closes.
     """
     arguments: dict[int, _Arguments] = {}
-    async for event in events:
-        if (
-            isinstance(event, PartDeltaEvent)
-            and event.delta_type == "json"
-            and arguments.setdefault(event.index, _Arguments()).runs_away(event.text)
-        ):
-            request_log().error = "runaway_whitespace"
-            yield ErrorEvent(error_type="api_error", message=RUNAWAY_MESSAGE)
-            return
-        yield event
+    async with aclosing(events) as source:
+        async for event in source:
+            if (
+                isinstance(event, PartDeltaEvent)
+                and event.delta_type == "json"
+                and arguments.setdefault(event.index, _Arguments()).runs_away(event.text)
+            ):
+                request_log().error = "runaway_whitespace"
+                yield ErrorEvent(error_type="api_error", message=RUNAWAY_MESSAGE)
+                return
+            yield event

@@ -77,7 +77,7 @@ _COMPLETED_DEBUG_FIELDS = (
     "dropped_params",
 )
 # Counters of one translated stream, logged at debug when it ends.
-_STREAM_SUMMARY_FIELDS = ("dropped_events",)
+_STREAM_SUMMARY_FIELDS = ("dropped_events", "keepalives")
 
 
 def ms_since(started: float) -> int:
@@ -167,6 +167,7 @@ class RequestLog:
     auto_mode_flagged: int | None = None
     auto_mode_review_ms: int | None = None
     dropped_events: int = 0
+    keepalives: int = 0
     inbound_headers: Mapping[str, str] | None = None
     body_tap: _BodyTap | None = None
     started_logged: bool = False

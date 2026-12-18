@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from pathlib import Path
 
 import orjson
@@ -28,7 +28,7 @@ _ALL = [
 
 
 async def _parse(fmt: Format, raw: bytes) -> list[CanonicalStreamEvent]:
-    async def chunks() -> AsyncIterator[bytes]:
+    async def chunks() -> AsyncGenerator[bytes]:
         yield raw
 
     return [e async for e in STREAM_PARSE[fmt](chunks())]

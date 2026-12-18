@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any
 
 import orjson
@@ -22,7 +22,7 @@ from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs import anthropic as ac_stream
 
 
-async def _feed(*events: CanonicalStreamEvent) -> AsyncIterator[CanonicalStreamEvent]:
+async def _feed(*events: CanonicalStreamEvent) -> AsyncGenerator[CanonicalStreamEvent]:
     for e in events:
         yield e
 

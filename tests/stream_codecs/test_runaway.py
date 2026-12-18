@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, Iterator
 from typing import Any
 
 import orjson
@@ -20,7 +20,7 @@ _RUNAWAY = ErrorEvent(error_type="api_error", message=RUNAWAY_MESSAGE)
 
 
 async def _guard(*deltas: tuple[int, str]) -> list[CanonicalStreamEvent]:
-    async def source() -> AsyncIterator[CanonicalStreamEvent]:
+    async def source() -> AsyncGenerator[CanonicalStreamEvent]:
         for index in sorted({i for i, _ in deltas}):
             yield PartStartEvent(index=index, part_type="tool_call", call_id=f"c{index}", name="f")
         for index, text in deltas:

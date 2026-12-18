@@ -9,7 +9,8 @@ after it, where the spec discards it, because some upstreams end that way.
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any
 
@@ -105,12 +106,13 @@ class SSEDecoder:
         self._data = None
 
 
-async def sse_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[SSEEvent]:
+async def sse_events(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[SSEEvent]:
     """The events of an upstream byte stream, in order, ending with the flushed tail."""
     decoder = SSEDecoder()
-    async for chunk in chunks:
-        for event in decoder.feed(chunk):
-            yield event
+    async with aclosing(chunks) as source:
+        async for chunk in source:
+            for event in decoder.feed(chunk):
+                yield event
     for event in decoder.flush():
         yield event
 

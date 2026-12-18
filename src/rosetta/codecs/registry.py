@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from typing import Any
 
 from rosetta.codecs import anthropic as ac_codec
@@ -20,8 +20,8 @@ type ParseRequest = Callable[[dict[str, Any]], CanonicalRequest]
 type RenderRequest = Callable[[CanonicalRequest], dict[str, Any]]
 type ParseResponse = Callable[[dict[str, Any]], CanonicalResponse]
 type RenderResponse = Callable[[CanonicalResponse], dict[str, Any]]
-type StreamParse = Callable[[AsyncIterator[bytes]], AsyncIterator[Any]]
-type StreamRender = Callable[[AsyncIterator[Any], RenderOptions], AsyncIterator[bytes]]
+type StreamParse = Callable[[AsyncGenerator[bytes]], AsyncGenerator[Any]]
+type StreamRender = Callable[[AsyncGenerator[Any], RenderOptions], AsyncGenerator[bytes]]
 
 PARSE_REQUEST: Mapping[Format, ParseRequest] = {
     "anthropic": ac_codec.parse_request,

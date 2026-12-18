@@ -340,6 +340,13 @@
           "title": "Max Request Bytes",
           "type": "integer"
         },
+        "stream_keepalive_seconds": {
+          "default": 15.0,
+          "maximum": 300,
+          "minimum": 0,
+          "title": "Stream Keepalive Seconds",
+          "type": "number"
+        },
         "trust_proxy_headers": {
           "default": false,
           "title": "Trust Proxy Headers",

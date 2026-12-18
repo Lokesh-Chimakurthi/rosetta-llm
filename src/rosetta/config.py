@@ -321,6 +321,9 @@ class ProxyConfig(_Table):
     forwarded_allow_ips: str = "127.0.0.1"
     # Anthropic's Messages ceiling is 32 MB; larger bodies are a 413 before parsing.
     max_request_bytes: int = Field(default=33_554_432, gt=0)
+    # Seconds of silence on a translated stream before a keepalive is sent; 0 sends none.
+    # Claude Code gives up on a stream silent for 300 s, so a longer interval never helps.
+    stream_keepalive_seconds: float = Field(default=15.0, ge=0, le=300)
 
     _resolved: frozenset[str] = PrivateAttr(default=frozenset())
 

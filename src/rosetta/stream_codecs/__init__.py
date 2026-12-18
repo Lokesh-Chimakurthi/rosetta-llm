@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from dataclasses import dataclass
 
 from rosetta.sse import OutboundEvent, encode_sse
@@ -21,7 +22,8 @@ class RenderOptions:
     requested_model: str
 
 
-async def encoded(events: AsyncIterator[OutboundEvent]) -> AsyncIterator[bytes]:
+async def encoded(events: AsyncGenerator[OutboundEvent]) -> AsyncGenerator[bytes]:
     """`events` framed as event-stream bytes, one event per chunk."""
-    async for event in events:
-        yield encode_sse(event)
+    async with aclosing(events) as source:
+        async for event in source:
+            yield encode_sse(event)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any
 
 import pytest
@@ -49,7 +49,7 @@ def _two_tools_after_reasoning(start: MessageStartEvent) -> list[CanonicalStream
 async def _collect(
     render: Any, events: list[CanonicalStreamEvent], options: RenderOptions = _OPTIONS
 ) -> list[OutboundEvent]:
-    async def source() -> AsyncIterator[CanonicalStreamEvent]:
+    async def source() -> AsyncGenerator[CanonicalStreamEvent]:
         for event in events:
             yield event
 

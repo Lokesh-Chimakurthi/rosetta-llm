@@ -6,26 +6,28 @@ Translation invariants:
     `model` field is rewritten on a copied dict; original payload untouched).
   - Otherwise we run inbound parser → IR → provider renderer → upstream call →
     provider parser → IR → inbound renderer.
-  - Streaming uses per-format state machines that emit IR events; outbound
-    state machine consumes IR events and emits target SSE.
-  - Ping injection is added only when outbound format == anthropic.
+  - A translated stream runs parse → runaway guard (OpenAI upstreams) →
+    ensure_terminal → usage tap → render → auto mode review → keepalive →
+    relay; each stage closes the one below it when it ends.
   - Streams open the upstream before the response starts, so an upstream
     error status is the client's status, never an event after HTTP 200.
-  - Cancellation: a client disconnect ends the streaming generator; its
-    `finally` and the response's background task both close the stream.
+  - Cancellation: a client disconnect ends the streaming generator (Starlette
+    cancels it, or the response closes it); its `finally` and the response's
+    background task both close the stream.
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
-from contextlib import AsyncExitStack
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import AsyncExitStack, aclosing
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, override
 
 import orjson
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.background import BackgroundTask
+from starlette.types import Receive, Scope, Send
 
 from rosetta.auto_mode.classifier import Classifier
 from rosetta.auto_mode.review import Review, requested_session, without_review_request
@@ -60,7 +62,7 @@ from rosetta.observability import RequestLog, log_translation_failed, request_lo
 from rosetta.routes.health import record_provider_status
 from rosetta.routing import ModelNotFound, Route, resolve_model
 from rosetta.stream_codecs import RenderOptions
-from rosetta.stream_codecs import anthropic as ac_stream
+from rosetta.stream_codecs.keepalive import keepalive
 from rosetta.stream_codecs.runaway import abort_runaway_whitespace
 from rosetta.stream_codecs.terminal import ensure_terminal
 from rosetta.upstream import (
@@ -135,7 +137,7 @@ async def handle(
             if classifier is None:
                 rec.error = "auto_mode_unreviewed"
                 return error_response(inbound_format, 400, _unreviewed_message(model_id))
-            review = Review(classifier, session)
+            review = Review(classifier, session, keepalive_s=config.proxy.stream_keepalive_seconds)
             upstream_body, client_headers = without_review_request(upstream_body, client_headers)
 
     if inbound_format == provider.format:
@@ -222,7 +224,7 @@ async def _passthrough(
             if review is not None:
                 chunks = review.stamp_stream(chunks)
             relayed = _relay_stream(
-                chunks, request, stack, inbound_format, provider_key, status_dict, translated=False
+                chunks, stack, inbound_format, provider_key, status_dict, translated=False
             )
             return _stream_response(relayed, stack, stream.headers)
         except BaseException:
@@ -294,12 +296,33 @@ async def _open_stream(
     return stack, stream
 
 
+class _EventStreamResponse(StreamingResponse):
+    """A StreamingResponse that closes its body generator however the response ends.
+
+    Starlette leaves the body suspended when `send` fails (a client gone under
+    ASGI spec 2.4), so its `finally`, which closes the upstream, would wait
+    for garbage collection.
+    """
+
+    def __init__(self, body: AsyncGenerator[bytes], **kwargs: Any) -> None:
+        super().__init__(body, **kwargs)
+        self._body = body
+
+    @override
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._body.aclose()
+
+
 def _stream_response(
-    body: AsyncIterator[bytes], stack: AsyncExitStack, upstream: Mapping[str, str]
+    body: AsyncGenerator[bytes], stack: AsyncExitStack, upstream: Mapping[str, str]
 ) -> StreamingResponse:
-    # Two idempotent owners of teardown: the body's `finally` and, for a body
-    # Starlette never iterates or abandons on disconnect, this background task.
-    return StreamingResponse(
+    # Idempotent owners of teardown: the body's `finally` (reached by aclose
+    # however the response ends) and, for a cancelled body whose cleanup was
+    # cut short, this background task.
+    return _EventStreamResponse(
         body,
         media_type="text/event-stream",
         headers={**_STREAM_HEADERS, **_client_view(upstream)},
@@ -328,31 +351,33 @@ def _record_usage(rec: RequestLog, usage: Usage, stop: StopInfo | None) -> None:
             rec.upstream_stop_reason = stop.raw
 
 
-async def _usage_tap(events: AsyncIterator[Any], rec: RequestLog) -> AsyncIterator[Any]:
-    async for event in events:
-        if isinstance(event, MessageDeltaEvent) and event.usage is not None:
-            _record_usage(rec, event.usage, event.stop)
-        yield event
+async def _usage_tap(events: AsyncGenerator[Any], rec: RequestLog) -> AsyncGenerator[Any]:
+    async with aclosing(events) as source:
+        async for event in source:
+            if isinstance(event, MessageDeltaEvent) and event.usage is not None:
+                _record_usage(rec, event.usage, event.stop)
+            yield event
 
 
 async def _relay_stream(
-    chunks: AsyncIterator[bytes],
-    request: Request,
+    chunks: AsyncGenerator[bytes],
     stack: AsyncExitStack,
     inbound_format: Format,
     provider_key: str,
     status_dict: dict[str, Any],
     *,
     translated: bool,
-) -> AsyncIterator[bytes]:
-    """Yield `chunks` until done or the client leaves; failures become an error event."""
+) -> AsyncGenerator[bytes]:
+    """Yield `chunks` until done; failures become an error event.
+
+    A client that leaves ends this generator (Starlette cancels it, or the
+    response closes it), and closing it closes the whole chain below it.
+    """
     rec = request_log()
     try:
-        async for chunk in chunks:
-            if await request.is_disconnected():
-                rec.client_disconnected = True
-                break
-            yield chunk
+        async with aclosing(chunks) as source:
+            async for chunk in source:
+                yield chunk
         record_provider_status(status_dict, provider_key, ok=True)
     except UpstreamError as e:
         rec.error = f"upstream_{e.kind}"
@@ -366,9 +391,9 @@ async def _relay_stream(
         kind = error_type_for(inbound_format, 502)
         yield format_stream_error(inbound_format, kind, RESPONSE_UNTRANSLATABLE)
     finally:
-        await stack.aclose()
         if translated:
             rec.log_stream_summary()
+        await stack.aclose()
 
 
 async def _translate(
@@ -426,8 +451,6 @@ async def _translate(
             ir_events = _usage_tap(
                 ensure_terminal(parsed, requested_model=route.requested_id), request_log()
             )
-            if inbound_format == "anthropic":
-                ir_events = ac_stream.wrap_with_ping(ir_events)
             options = RenderOptions(
                 include_usage=_wants_usage(inbound_format, payload),
                 requested_model=route.requested_id,
@@ -435,9 +458,13 @@ async def _translate(
             out_bytes = STREAM_RENDER[inbound_format](ir_events, options)
             if review is not None:
                 out_bytes = review.stamp_stream(out_bytes)
+            out_bytes = keepalive(
+                out_bytes,
+                interval_s=request.app.state.config.proxy.stream_keepalive_seconds,
+                anthropic=inbound_format == "anthropic",
+            )
             relayed = _relay_stream(
                 out_bytes,
-                request,
                 stack,
                 inbound_format,
                 provider_key,

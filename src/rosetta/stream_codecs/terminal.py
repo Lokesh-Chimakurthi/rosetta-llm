@@ -7,7 +7,8 @@ MessageStop at the end of a successful stream, or an ErrorEvent last.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 
 from rosetta.ir.events import (
     CanonicalStreamEvent,
@@ -34,8 +35,8 @@ def merge_usage(held: Usage | None, reported: Usage) -> Usage:
 
 
 async def ensure_terminal(
-    events: AsyncIterator[CanonicalStreamEvent], *, requested_model: str
-) -> AsyncIterator[CanonicalStreamEvent]:
+    events: AsyncGenerator[CanonicalStreamEvent], *, requested_model: str
+) -> AsyncGenerator[CanonicalStreamEvent]:
     """Enforce the stream contract on `events`.
 
     - MessageStart is first: when the upstream's first event is something
@@ -61,51 +62,52 @@ async def ensure_terminal(
     stop: StopInfo | None = None
     usage: Usage | None = None
 
-    async for event in events:
-        if isinstance(event, MessageStartEvent):
-            if started:
-                rec.dropped_events += 1
+    async with aclosing(events) as source:
+        async for event in source:
+            if isinstance(event, MessageStartEvent):
+                if started:
+                    rec.dropped_events += 1
+                    continue
+                started = True
+                yield event
                 continue
-            started = True
-            yield event
-            continue
-        if not started:
-            if isinstance(event, PingEvent):
-                rec.dropped_events += 1
-                continue
-            started = True
-            yield MessageStartEvent(model=requested_model)
+            if not started:
+                if isinstance(event, PingEvent):
+                    rec.dropped_events += 1
+                    continue
+                started = True
+                yield MessageStartEvent(model=requested_model)
 
-        if isinstance(event, PartStartEvent):
-            if event.index in used:
-                rec.dropped_events += 1
-                continue
-            used.add(event.index)
-            open_parts[event.index] = None
-            yield event
-        elif isinstance(event, PartDeltaEvent):
-            if event.index not in open_parts:
-                rec.dropped_events += 1
-                continue
-            yield event
-        elif isinstance(event, PartStopEvent):
-            if event.index not in open_parts:
-                rec.dropped_events += 1
-                continue
-            del open_parts[event.index]
-            yield event
-        elif isinstance(event, MessageDeltaEvent):
-            if stop is None:
-                stop = event.stop
-            if event.usage is not None:
-                usage = merge_usage(usage, event.usage)
-        elif isinstance(event, MessageStopEvent):
-            break
-        elif isinstance(event, ErrorEvent):
-            yield event
-            return
-        else:
-            yield event
+            if isinstance(event, PartStartEvent):
+                if event.index in used:
+                    rec.dropped_events += 1
+                    continue
+                used.add(event.index)
+                open_parts[event.index] = None
+                yield event
+            elif isinstance(event, PartDeltaEvent):
+                if event.index not in open_parts:
+                    rec.dropped_events += 1
+                    continue
+                yield event
+            elif isinstance(event, PartStopEvent):
+                if event.index not in open_parts:
+                    rec.dropped_events += 1
+                    continue
+                del open_parts[event.index]
+                yield event
+            elif isinstance(event, MessageDeltaEvent):
+                if stop is None:
+                    stop = event.stop
+                if event.usage is not None:
+                    usage = merge_usage(usage, event.usage)
+            elif isinstance(event, MessageStopEvent):
+                break
+            elif isinstance(event, ErrorEvent):
+                yield event
+                return
+            else:
+                yield event
 
     if not started:
         yield MessageStartEvent(model=requested_model)

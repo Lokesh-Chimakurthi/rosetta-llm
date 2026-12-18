@@ -5,7 +5,8 @@ from __future__ import annotations
 import itertools
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any, Literal
 
 import orjson
@@ -51,7 +52,7 @@ def _tool_key(
     return key
 
 
-async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEvent]:
+async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStreamEvent]:
     """Parse OpenAI Chat SSE byte stream into canonical IR events.
 
     Each part gets the next index of a per-stream counter: text and reasoning
@@ -69,110 +70,115 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
     tool_ids: dict[str, int | str] = {}
     saw_tool_call = False
 
-    async for sse in sse_events(chunks):
-        if sse.data == "[DONE]":
-            yield MessageStopEvent()
-            continue
-        try:
-            data = orjson.loads(sse.data)
-        except orjson.JSONDecodeError:
-            continue
-        if not isinstance(data, dict):
-            continue
-
-        if not started:
-            started = True
-            yield with_raw(
-                MessageStartEvent(id=str(data.get("id") or ""), model=data.get("model", "")),
-                data,
-            )
-
-        if "error" in data and not data.get("choices"):
-            err = data["error"]
-            yield with_raw(
-                ErrorEvent(
-                    error_type=str(err.get("type", "error")),
-                    message=str(err.get("message", "")),
-                ),
-                data,
-            )
-            continue
-
-        # Usage may ride any chunk: a choices-empty one (OpenAI with
-        # include_usage), the finish chunk, or one holding an empty delta (LiteLLM).
-        usage_data = data.get("usage")
-        if isinstance(usage_data, dict) and usage_data:
-            yield MessageDeltaEvent(usage=usage_rules.from_chat(usage_data))
-
-        choices = data.get("choices") or []
-        if not choices:
-            continue
-        choice = choices[0]
-        delta = choice.get("delta") or {}
-
-        flows: tuple[tuple[Literal["reasoning", "text", "refusal"], object], ...] = (
-            ("reasoning", delta.get("reasoning_content") or delta.get("reasoning")),
-            ("text", delta.get("content")),
-            ("refusal", delta.get("refusal")),
-        )
-        for kind, text in flows:
-            if not text:
+    async with aclosing(sse_events(chunks)) as events:
+        async for sse in events:
+            if sse.data == "[DONE]":
+                yield MessageStopEvent()
                 continue
-            if flowing is None or flowing[0] != kind:
-                if flowing is not None:
-                    yield PartStopEvent(index=flowing[1])
-                flowing = (kind, next(indices))
-                yield PartStartEvent(index=flowing[1], part_type=kind)
-            yield with_raw(PartDeltaEvent(index=flowing[1], delta_type=kind, text=str(text)), data)
+            try:
+                data = orjson.loads(sse.data)
+            except orjson.JSONDecodeError:
+                continue
+            if not isinstance(data, dict):
+                continue
 
-        for tc in delta.get("tool_calls") or []:
-            upstream_index = _tool_key(tc, last_tool, tool_ids)
-            last_tool = upstream_index
-            func = tc.get("function") or {}
-            if upstream_index not in tools:
-                if flowing is not None:
-                    yield PartStopEvent(index=flowing[1])
-                    flowing = None
-                tools[upstream_index] = next(indices)
-                saw_tool_call = True
+            if not started:
+                started = True
                 yield with_raw(
-                    PartStartEvent(
-                        index=tools[upstream_index],
-                        part_type="tool_call",
-                        call_id=tc.get("id", ""),
-                        name=func.get("name", ""),
+                    MessageStartEvent(id=str(data.get("id") or ""), model=data.get("model", "")),
+                    data,
+                )
+
+            if "error" in data and not data.get("choices"):
+                err = data["error"]
+                yield with_raw(
+                    ErrorEvent(
+                        error_type=str(err.get("type", "error")),
+                        message=str(err.get("message", "")),
                     ),
                     data,
                 )
-            args = func.get("arguments")
-            if args:
+                continue
+
+            # Usage may ride any chunk: a choices-empty one (OpenAI with
+            # include_usage), the finish chunk, or one holding an empty delta (LiteLLM).
+            usage_data = data.get("usage")
+            if isinstance(usage_data, dict) and usage_data:
+                yield MessageDeltaEvent(usage=usage_rules.from_chat(usage_data))
+
+            choices = data.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0]
+            delta = choice.get("delta") or {}
+
+            flows: tuple[tuple[Literal["reasoning", "text", "refusal"], object], ...] = (
+                ("reasoning", delta.get("reasoning_content") or delta.get("reasoning")),
+                ("text", delta.get("content")),
+                ("refusal", delta.get("refusal")),
+            )
+            for kind, text in flows:
+                if not text:
+                    continue
+                if flowing is None or flowing[0] != kind:
+                    if flowing is not None:
+                        yield PartStopEvent(index=flowing[1])
+                    flowing = (kind, next(indices))
+                    yield PartStartEvent(index=flowing[1], part_type=kind)
                 yield with_raw(
-                    PartDeltaEvent(index=tools[upstream_index], delta_type="json", text=args),
-                    data,
+                    PartDeltaEvent(index=flowing[1], delta_type=kind, text=str(text)), data
                 )
 
-        finish = choice.get("finish_reason")
-        if finish:
-            if flowing is not None:
-                yield PartStopEvent(index=flowing[1])
-                flowing = None
-            for index in tools.values():
-                yield PartStopEvent(index=index)
-            tools.clear()
-            yield MessageDeltaEvent(
-                stop=StopInfo(reason=from_chat(finish, has_tool_calls=saw_tool_call), raw=finish)
-            )
+            for tc in delta.get("tool_calls") or []:
+                upstream_index = _tool_key(tc, last_tool, tool_ids)
+                last_tool = upstream_index
+                func = tc.get("function") or {}
+                if upstream_index not in tools:
+                    if flowing is not None:
+                        yield PartStopEvent(index=flowing[1])
+                        flowing = None
+                    tools[upstream_index] = next(indices)
+                    saw_tool_call = True
+                    yield with_raw(
+                        PartStartEvent(
+                            index=tools[upstream_index],
+                            part_type="tool_call",
+                            call_id=tc.get("id", ""),
+                            name=func.get("name", ""),
+                        ),
+                        data,
+                    )
+                args = func.get("arguments")
+                if args:
+                    yield with_raw(
+                        PartDeltaEvent(index=tools[upstream_index], delta_type="json", text=args),
+                        data,
+                    )
+
+            finish = choice.get("finish_reason")
+            if finish:
+                if flowing is not None:
+                    yield PartStopEvent(index=flowing[1])
+                    flowing = None
+                for index in tools.values():
+                    yield PartStopEvent(index=index)
+                tools.clear()
+                yield MessageDeltaEvent(
+                    stop=StopInfo(
+                        reason=from_chat(finish, has_tool_calls=saw_tool_call), raw=finish
+                    )
+                )
 
 
 def render(
-    events: AsyncIterator[CanonicalStreamEvent], options: RenderOptions
-) -> AsyncIterator[bytes]:
+    events: AsyncGenerator[CanonicalStreamEvent], options: RenderOptions
+) -> AsyncGenerator[bytes]:
     return encoded(render_events(events, options))
 
 
 async def render_events(
-    events: AsyncIterator[CanonicalStreamEvent], options: RenderOptions
-) -> AsyncIterator[OutboundEvent]:
+    events: AsyncGenerator[CanonicalStreamEvent], options: RenderOptions
+) -> AsyncGenerator[OutboundEvent]:
     """Render canonical IR events as Chat Completions chunks.
 
     Expects the `ensure_terminal` contract. `tool_calls[].index` is this
@@ -212,43 +218,47 @@ async def render_events(
         sent_role = True
         return {"role": "assistant", **delta}
 
-    async for event in events:
-        if isinstance(event, MessageStartEvent):
-            model = event.model or options.requested_model
-        elif isinstance(event, PartStartEvent):
-            if event.part_type == "tool_call":
-                tool_index[event.index] = len(tool_index)
-                call = {
-                    "index": tool_index[event.index],
-                    "id": event.call_id or "",
-                    "type": "function",
-                    "function": {"name": event.name or "", "arguments": ""},
-                }
-                yield delta_chunk(with_role({"tool_calls": [call]}))
-            elif event.part_type == "text" and not sent_role:
-                # A role-only chunk first, for clients that expect it.
-                yield delta_chunk(with_role({"content": ""}))
-        elif isinstance(event, PartDeltaEvent):
-            if event.delta_type == "text":
-                yield delta_chunk(with_role({"content": event.text}))
-            elif event.delta_type == "json":
-                call = {"index": tool_index[event.index], "function": {"arguments": event.text}}
-                yield delta_chunk({"tool_calls": [call]})
-            elif event.delta_type == "reasoning":
-                yield delta_chunk(with_role({"reasoning_content": event.text}))
-            elif event.delta_type == "refusal":
-                yield delta_chunk(with_role({"refusal": event.text}))
-        elif isinstance(event, MessageDeltaEvent):
-            if event.usage is not None:
-                usage = event.usage
-            if event.stop is not None:
-                finish = to_chat(event.stop.reason)
-        elif isinstance(event, MessageStopEvent):
-            yield chunk([{"index": 0, "delta": {}, "finish_reason": finish}])
-            if options.include_usage:
-                yield chunk([], usage=usage_rules.to_chat(usage))
-            yield OutboundEvent(None, "[DONE]")
-        elif isinstance(event, ErrorEvent):
-            yield OutboundEvent(
-                None, {"error": {"message": event.message, "type": event.error_type}}
-            )
+    async with aclosing(events) as source:
+        async for event in source:
+            if isinstance(event, MessageStartEvent):
+                model = event.model or options.requested_model
+            elif isinstance(event, PartStartEvent):
+                if event.part_type == "tool_call":
+                    tool_index[event.index] = len(tool_index)
+                    call = {
+                        "index": tool_index[event.index],
+                        "id": event.call_id or "",
+                        "type": "function",
+                        "function": {"name": event.name or "", "arguments": ""},
+                    }
+                    yield delta_chunk(with_role({"tool_calls": [call]}))
+                elif event.part_type == "text" and not sent_role:
+                    # A role-only chunk first, for clients that expect it.
+                    yield delta_chunk(with_role({"content": ""}))
+            elif isinstance(event, PartDeltaEvent):
+                if event.delta_type == "text":
+                    yield delta_chunk(with_role({"content": event.text}))
+                elif event.delta_type == "json":
+                    call = {
+                        "index": tool_index[event.index],
+                        "function": {"arguments": event.text},
+                    }
+                    yield delta_chunk({"tool_calls": [call]})
+                elif event.delta_type == "reasoning":
+                    yield delta_chunk(with_role({"reasoning_content": event.text}))
+                elif event.delta_type == "refusal":
+                    yield delta_chunk(with_role({"refusal": event.text}))
+            elif isinstance(event, MessageDeltaEvent):
+                if event.usage is not None:
+                    usage = event.usage
+                if event.stop is not None:
+                    finish = to_chat(event.stop.reason)
+            elif isinstance(event, MessageStopEvent):
+                yield chunk([{"index": 0, "delta": {}, "finish_reason": finish}])
+                if options.include_usage:
+                    yield chunk([], usage=usage_rules.to_chat(usage))
+                yield OutboundEvent(None, "[DONE]")
+            elif isinstance(event, ErrorEvent):
+                yield OutboundEvent(
+                    None, {"error": {"message": event.message, "type": event.error_type}}
+                )

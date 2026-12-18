@@ -15,7 +15,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,7 +25,7 @@ import orjson
 from rosetta.auto_mode.classifier import Classifier, Session, ToolCall, Unavailable, Verdict
 from rosetta.observability import ms_since, request_log
 from rosetta.sse import OutboundEvent, encode_sse
-from rosetta.stream_codecs.anthropic import PING_EVENT, PING_INTERVAL_S
+from rosetta.stream_codecs.keepalive import ANTHROPIC_PING
 
 _REVIEW_TYPE = "dangerous_tool_use"
 # Pairs with the `safeguards` field; dropped with it when Rosetta reviews instead.
@@ -72,9 +73,12 @@ type _Pending = ToolCall | _Truncated
 class Review:
     """Reviews the tool calls of one response; one instance per request."""
 
-    def __init__(self, classifier: Classifier, session: Session) -> None:
+    def __init__(self, classifier: Classifier, session: Session, *, keepalive_s: float) -> None:
+        """`keepalive_s`: `proxy.stream_keepalive_seconds`, the ping interval while a
+        stream waits for verdicts (0 sends none)."""
         self._classifier = classifier
         self._session = session
+        self._keepalive_s = keepalive_s or None
 
     async def stamp_message(self, message: dict[str, Any]) -> dict[str, Any]:
         """`message` with `safeguard_results` for its tool_use blocks."""
@@ -92,52 +96,55 @@ class Review:
         ]
         return {**message, "safeguard_results": await self._results(pending)}
 
-    async def stamp_stream(self, chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    async def stamp_stream(self, chunks: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
         """Relay an Anthropic SSE stream, adding `safeguard_results` to its final `message_delta`.
 
         Every other event passes through byte for byte. The final
         `message_delta` is held until the classifier answers, with a `ping`
-        every PING_INTERVAL_S meanwhile; the classifier call is cancelled if
+        every `keepalive_s` meanwhile; the classifier call is cancelled if
         the consumer stops reading.
         """
         tracker = _StreamTracker()
         held: dict[str, Any] | None = None
         buffer = b""
-        async for chunk in chunks:
-            buffer += chunk
-            while (end := buffer.find(b"\n\n")) >= 0:
-                raw, buffer = buffer[: end + 2], buffer[end + 2 :]
-                data = _event_data(raw)
-                kind = data.get("type") if data is not None else None
-                if data is not None and kind == "message_delta":
-                    if held is not None:
-                        yield encode_sse(OutboundEvent("message_delta", held))
-                    held = data
-                    continue
-                if kind == "message_stop" and held is not None:
-                    async for out in self._stamped_delta(held, tracker):
-                        yield out
-                    held = None
-                elif data is not None:
-                    tracker.observe(data)
-                yield raw
+        async with aclosing(chunks) as source:
+            async for chunk in source:
+                buffer += chunk
+                while (end := buffer.find(b"\n\n")) >= 0:
+                    raw, buffer = buffer[: end + 2], buffer[end + 2 :]
+                    data = _event_data(raw)
+                    kind = data.get("type") if data is not None else None
+                    if data is not None and kind == "message_delta":
+                        if held is not None:
+                            yield encode_sse(OutboundEvent("message_delta", held))
+                        held = data
+                        continue
+                    if kind == "message_stop" and held is not None:
+                        async with aclosing(self._stamped_delta(held, tracker)) as stamped:
+                            async for out in stamped:
+                                yield out
+                        held = None
+                    elif data is not None:
+                        tracker.observe(data)
+                    yield raw
         if buffer:
             yield buffer
         if held is not None:
-            async for out in self._stamped_delta(held, tracker):
-                yield out
+            async with aclosing(self._stamped_delta(held, tracker)) as stamped:
+                async for out in stamped:
+                    yield out
 
     async def _stamped_delta(
         self, delta_event: dict[str, Any], tracker: _StreamTracker
-    ) -> AsyncIterator[bytes]:
+    ) -> AsyncGenerator[bytes]:
         delta = delta_event.get("delta")
         stop_reason = delta.get("stop_reason") if isinstance(delta, dict) else None
         task = asyncio.create_task(self._results(tracker.pending(stop_reason == "max_tokens")))
         try:
             while not task.done():
-                done, _ = await asyncio.wait({task}, timeout=PING_INTERVAL_S)
+                done, _ = await asyncio.wait({task}, timeout=self._keepalive_s)
                 if not done:
-                    yield PING_EVENT
+                    yield ANTHROPIC_PING
             results = task.result()
         finally:
             if not task.done():

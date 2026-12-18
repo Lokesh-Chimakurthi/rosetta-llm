@@ -137,7 +137,7 @@ async def handle(
             if classifier is None:
                 rec.error = "auto_mode_unreviewed"
                 return error_response(inbound_format, 400, _unreviewed_message(model_id))
-            review = Review(classifier, session, keepalive_s=config.proxy.stream_keepalive_seconds)
+            review = Review(classifier, session)
             upstream_body, client_headers = without_review_request(upstream_body, client_headers)
 
     if inbound_format == provider.format:
@@ -222,9 +222,20 @@ async def _passthrough(
         try:
             chunks = stream.iter_bytes()
             if review is not None:
-                chunks = review.stamp_stream(chunks)
+                # The stream is rewritten anyway, so it gets keepalives while the classifier works.
+                chunks = keepalive(
+                    review.stamp_stream(chunks),
+                    interval_s=request.app.state.config.proxy.stream_keepalive_seconds,
+                    anthropic=True,
+                )
             relayed = _relay_stream(
-                chunks, stack, inbound_format, provider_key, status_dict, translated=False
+                chunks,
+                stack,
+                inbound_format,
+                provider_key,
+                status_dict,
+                translated=False,
+                summarize=review is not None,
             )
             return _stream_response(relayed, stack, stream.headers)
         except BaseException:
@@ -367,8 +378,11 @@ async def _relay_stream(
     status_dict: dict[str, Any],
     *,
     translated: bool,
+    summarize: bool,
 ) -> AsyncGenerator[bytes]:
     """Yield `chunks` until done; failures become an error event.
+
+    `summarize`: log `stream_summary` at the end (a stream Rosetta rewrote).
 
     A client that leaves ends this generator (Starlette cancels it, or the
     response closes it), and closing it closes the whole chain below it.
@@ -391,7 +405,7 @@ async def _relay_stream(
         kind = error_type_for(inbound_format, 502)
         yield format_stream_error(inbound_format, kind, RESPONSE_UNTRANSLATABLE)
     finally:
-        if translated:
+        if summarize:
             rec.log_stream_summary()
         await stack.aclose()
 
@@ -470,6 +484,7 @@ async def _translate(
                 provider_key,
                 status_dict,
                 translated=True,
+                summarize=True,
             )
             return _stream_response(relayed, stack, stream.headers)
         except BaseException:

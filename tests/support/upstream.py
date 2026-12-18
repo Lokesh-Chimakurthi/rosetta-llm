@@ -128,9 +128,15 @@ class FakeUpstream(httpx2.AsyncBaseTransport):
         status: int,
         body: Any,
         headers: Mapping[str, str] | None = None,
+        *,
+        delay_s: float = 0.0,
     ) -> None:
+        """Serve `body` as JSON; `delay_s` holds it back that long, as a slow upstream would."""
         self._routes[(provider_key, method.upper(), path)] = _Canned(
-            status, {"content-type": "application/json", **(headers or {})}, orjson.dumps(body)
+            status,
+            {"content-type": "application/json", **(headers or {})},
+            orjson.dumps(body),
+            delay_s=delay_s,
         )
 
     def add_sse(

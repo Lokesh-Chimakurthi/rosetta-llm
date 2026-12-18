@@ -266,6 +266,77 @@ def test_translated_stream_stamps_final_message_delta(fake: FakeUpstream) -> Non
     assert '"location":"San Francisco, CA"' in user.replace(": ", ":")
 
 
+_PING = b'event: ping\ndata: {"type":"ping"}\n\n'
+_ANTHROPIC_TOOL_ID = "toolu_01T1x1fJ34qAmk2tNTrN7Up6"
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "path", "upstream_sse", "tool_id"),
+    [
+        (
+            "mirror/glm",
+            "mirror",
+            "/messages",
+            load_fixture("anthropic", "tool_call"),
+            _ANTHROPIC_TOOL_ID,
+        ),
+        ("abc/m1", "abc", "/chat/completions", load_fixture("openai_chat", "tool_call"), _TOOL_ID),
+    ],
+    ids=["passthrough", "translated"],
+)
+def test_stream_waiting_for_verdicts_gets_pings(
+    fake: FakeUpstream, model: str, provider: str, path: str, upstream_sse: bytes, tool_id: str
+) -> None:
+    # The classifier answers after 20 keepalive intervals.
+    fake.add_sse(provider, path, upstream_sse)
+    fake.add_json(
+        "cls",
+        "POST",
+        "/chat/completions",
+        200,
+        _classifier_reply(_verdicts(**{tool_id: {"flagged": False}})),
+        delay_s=0.2,
+    )
+    config = {**_CONFIG, "proxy": {"stream_keepalive_seconds": 0.01}}
+    with (
+        _client(fake, config) as c,
+        c.stream("POST", "/v1/messages", json=_messages(model, stream=True)) as r,
+    ):
+        body = b"".join(r.iter_bytes())
+
+    validate_anthropic_stream(body)
+    before_delta = body.partition(b"event: message_delta")[0]
+    waiting = before_delta.rpartition(b"event: content_block_stop")[2]
+    assert _PING in waiting
+    [delta] = [json.loads(ev.data) for ev in parse_sse(body) if ev.event == "message_delta"]
+    assert _results(delta["delta"]) == {tool_id: {"type": "evaluated", "outcome": "not_flagged"}}
+
+
+def test_rosetta_review_reads_a_crlf_anthropic_stream(fake: FakeUpstream) -> None:
+    upstream_sse = load_fixture("anthropic", "tool_call")
+    fake.add_sse("mirror", "/messages", upstream_sse.replace(b"\n", b"\r\n"), chunk_size=53)
+    fake.add_json(
+        "cls",
+        "POST",
+        "/chat/completions",
+        200,
+        _classifier_reply(_verdicts(**{_ANTHROPIC_TOOL_ID: {"flagged": False}})),
+    )
+    with (
+        _client(fake) as c,
+        c.stream("POST", "/v1/messages", json=_messages("mirror/glm", stream=True)) as r,
+    ):
+        body = b"".join(r.iter_bytes())
+
+    validate_anthropic_stream(body)
+    relayed = [ev for ev in parse_sse(body) if ev.event != "message_delta"]
+    assert relayed == [ev for ev in parse_sse(upstream_sse) if ev.event != "message_delta"]
+    [delta] = [json.loads(ev.data) for ev in parse_sse(body) if ev.event == "message_delta"]
+    assert _results(delta["delta"]) == {
+        _ANTHROPIC_TOOL_ID: {"type": "evaluated", "outcome": "not_flagged"}
+    }
+
+
 def test_reply_without_tool_calls_is_reviewed_without_calling_the_classifier(
     fake: FakeUpstream,
 ) -> None:
@@ -396,7 +467,7 @@ def test_rosetta_reviewed_anthropic_provider_gets_no_review_request_and_relays_o
 ) -> None:
     upstream_sse = load_fixture("anthropic", "tool_call")
     fake.add_sse("mirror", "/messages", upstream_sse, chunk_size=53)
-    tool_id = "toolu_01T1x1fJ34qAmk2tNTrN7Up6"
+    tool_id = _ANTHROPIC_TOOL_ID
     fake.add_json(
         "cls",
         "POST",

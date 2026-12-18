@@ -55,7 +55,7 @@ Renderers own outbound identity: Anthropic content-block indices, Chat `tool_cal
 
 ## Keepalive and teardown
 
-- After `proxy.stream_keepalive_seconds` (15 s) without a chunk, the client gets `: keepalive`, or an Anthropic `ping` once `message_start` is out. A producer task fills a queue bounded at 64 entries; it is cancelled and awaited when the stream ends.
+- After `proxy.stream_keepalive_seconds` (15 s) without a chunk, the client gets `: keepalive`, or an Anthropic `ping` once `message_start` is out. The same stage wraps a passthrough stream whose auto mode review Rosetta answers, so the wait for verdicts gets keepalives too; the review reads events through `sse_events` and adds no pings of its own. A producer task fills a queue bounded at 64 entries; it is cancelled and awaited when the stream ends.
 - There is no per-chunk disconnect polling. Under ASGI spec 2.3 Starlette cancels the relay when the client leaves; under 2.4 the response closes the relay when `send` fails. The relay's `finally` and the response's background task both close the upstream, idempotently.
 
 ## Representative tests

@@ -12,8 +12,6 @@ verdict is denied by Claude Code, so a stream cut before its final
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import time
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
@@ -24,8 +22,7 @@ import orjson
 
 from rosetta.auto_mode.classifier import Classifier, Session, ToolCall, Unavailable, Verdict
 from rosetta.observability import ms_since, request_log
-from rosetta.sse import OutboundEvent, encode_sse
-from rosetta.stream_codecs.keepalive import ANTHROPIC_PING
+from rosetta.sse import OutboundEvent, encode_sse, sse_events
 
 _REVIEW_TYPE = "dangerous_tool_use"
 # Pairs with the `safeguards` field; dropped with it when Rosetta reviews instead.
@@ -73,12 +70,9 @@ type _Pending = ToolCall | _Truncated
 class Review:
     """Reviews the tool calls of one response; one instance per request."""
 
-    def __init__(self, classifier: Classifier, session: Session, *, keepalive_s: float) -> None:
-        """`keepalive_s`: `proxy.stream_keepalive_seconds`, the ping interval while a
-        stream waits for verdicts (0 sends none)."""
+    def __init__(self, classifier: Classifier, session: Session) -> None:
         self._classifier = classifier
         self._session = session
-        self._keepalive_s = keepalive_s or None
 
     async def stamp_message(self, message: dict[str, Any]) -> dict[str, Any]:
         """`message` with `safeguard_results` for its tool_use blocks."""
@@ -99,60 +93,37 @@ class Review:
     async def stamp_stream(self, chunks: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
         """Relay an Anthropic SSE stream, adding `safeguard_results` to its final `message_delta`.
 
-        Every other event passes through byte for byte. The final
-        `message_delta` is held until the classifier answers, with a `ping`
-        every `keepalive_s` meanwhile; the classifier call is cancelled if
-        the consumer stops reading.
+        Every other event goes out as it came, re-framed with `encode_sse`
+        (an LF stream byte for byte). The final `message_delta` is held until
+        the classifier answers; the pipeline's keepalive stage covers the
+        wait, and closing this stream cancels the classifier call.
         """
         tracker = _StreamTracker()
         held: dict[str, Any] | None = None
-        buffer = b""
-        async with aclosing(chunks) as source:
-            async for chunk in source:
-                buffer += chunk
-                while (end := buffer.find(b"\n\n")) >= 0:
-                    raw, buffer = buffer[: end + 2], buffer[end + 2 :]
-                    data = _event_data(raw)
-                    kind = data.get("type") if data is not None else None
-                    if data is not None and kind == "message_delta":
-                        if held is not None:
-                            yield encode_sse(OutboundEvent("message_delta", held))
-                        held = data
-                        continue
-                    if kind == "message_stop" and held is not None:
-                        async with aclosing(self._stamped_delta(held, tracker)) as stamped:
-                            async for out in stamped:
-                                yield out
-                        held = None
-                    elif data is not None:
-                        tracker.observe(data)
-                    yield raw
-        if buffer:
-            yield buffer
+        async with aclosing(sse_events(chunks)) as events:
+            async for event in events:
+                data = _json_object(event.data)
+                kind = data.get("type") if data is not None else None
+                if data is not None and kind == "message_delta":
+                    if held is not None:
+                        yield encode_sse(OutboundEvent("message_delta", held))
+                    held = data
+                    continue
+                if kind == "message_stop" and held is not None:
+                    yield await self._stamped_delta(held, tracker)
+                    held = None
+                elif data is not None:
+                    tracker.observe(data)
+                yield encode_sse(OutboundEvent(event.event, event.data))
         if held is not None:
-            async with aclosing(self._stamped_delta(held, tracker)) as stamped:
-                async for out in stamped:
-                    yield out
+            yield await self._stamped_delta(held, tracker)
 
-    async def _stamped_delta(
-        self, delta_event: dict[str, Any], tracker: _StreamTracker
-    ) -> AsyncGenerator[bytes]:
+    async def _stamped_delta(self, delta_event: dict[str, Any], tracker: _StreamTracker) -> bytes:
         delta = delta_event.get("delta")
         stop_reason = delta.get("stop_reason") if isinstance(delta, dict) else None
-        task = asyncio.create_task(self._results(tracker.pending(stop_reason == "max_tokens")))
-        try:
-            while not task.done():
-                done, _ = await asyncio.wait({task}, timeout=self._keepalive_s)
-                if not done:
-                    yield ANTHROPIC_PING
-            results = task.result()
-        finally:
-            if not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+        results = await self._results(tracker.pending(stop_reason == "max_tokens"))
         stamped = {**(delta if isinstance(delta, dict) else {}), "safeguard_results": results}
-        yield encode_sse(OutboundEvent("message_delta", {**delta_event, "delta": stamped}))
+        return encode_sse(OutboundEvent("message_delta", {**delta_event, "delta": stamped}))
 
     async def _results(self, pending: Sequence[_Pending]) -> list[dict[str, Any]]:
         rec = request_log()
@@ -233,12 +204,9 @@ class _StreamTracker:
         return [t.pending(i == cut_at) for i, t in sorted(self._tool_uses.items())]
 
 
-def _event_data(raw: bytes) -> dict[str, Any] | None:
-    for line in raw.split(b"\n"):
-        if line.startswith(b"data:"):
-            try:
-                data = orjson.loads(line[5:])
-            except orjson.JSONDecodeError:
-                return None
-            return data if isinstance(data, dict) else None
-    return None
+def _json_object(data: str) -> dict[str, Any] | None:
+    try:
+        parsed = orjson.loads(data)
+    except orjson.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None

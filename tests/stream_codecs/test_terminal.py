@@ -16,6 +16,7 @@ from rosetta.ir.events import (
     PingEvent,
 )
 from rosetta.ir.response import Usage
+from rosetta.observability import sub_request_log
 from rosetta.stop_reasons import StopInfo, StopReason
 from rosetta.stream_codecs.terminal import ensure_terminal
 
@@ -67,6 +68,18 @@ async def test_an_upstream_start_without_a_model_names_the_requested_one() -> No
         MessageStartEvent(id="msg_1"), MessageDeltaEvent(stop=_END), MessageStopEvent()
     )
     assert out[0] == MessageStartEvent(id="msg_1", model="client/model")
+
+
+async def test_only_events_that_break_a_rule_count_as_dropped() -> None:
+    with sub_request_log("m") as rec:
+        await _run(
+            PingEvent(),
+            MessageStartEvent(model="up"),
+            PartDeltaEvent(index=3, text="never started"),
+            MessageDeltaEvent(stop=_END),
+            MessageStopEvent(),
+        )
+    assert rec.dropped_events == 1
 
 
 async def test_reused_unstarted_and_stopped_parts_are_dropped() -> None:

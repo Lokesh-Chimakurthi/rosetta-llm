@@ -76,7 +76,7 @@ async def ensure_terminal(
                 continue
             if not started:
                 if isinstance(event, PingEvent):
-                    rec.dropped_events += 1
+                    # A ping before the start breaks no rule: no client needs it.
                     continue
                 started = True
                 yield MessageStartEvent(model=requested_model)

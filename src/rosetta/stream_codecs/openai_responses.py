@@ -28,8 +28,6 @@ from rosetta.sse import OutboundEvent, sse_events
 from rosetta.stop_reasons import from_responses, to_responses
 from rosetta.stream_codecs import RenderOptions, encoded
 
-MAX_WHITESPACE_RUN = 20
-
 type _Kind = Literal["text", "refusal", "reasoning", "tool_call"]
 
 _DELTAS: dict[str, _Kind] = {
@@ -70,7 +68,6 @@ class _Parser:
         self._indices = itertools.count()
         self._parts: dict[tuple[int, _Kind], int] = {}
         self._with_delta: set[int] = set()
-        self._ws_runs: dict[int, int] = {}
         self._saw_tool_call = False
 
     def _open(
@@ -86,17 +83,6 @@ class _Parser:
     def _delta(self, item: int, kind: _Kind, text: str) -> list[CanonicalStreamEvent]:
         events = [] if kind == "tool_call" else self._open(item, kind)
         index = self._parts.get((item, kind), UNSTARTED_PART)
-        if kind == "tool_call" and text.strip() == "":
-            self._ws_runs[index] = self._ws_runs.get(index, 0) + len(text)
-            if self._ws_runs[index] > MAX_WHITESPACE_RUN:
-                return [
-                    ErrorEvent(
-                        error_type="invalid_request_error",
-                        message="Runaway whitespace in tool call arguments",
-                    )
-                ]
-        elif kind == "tool_call":
-            self._ws_runs[index] = 0
         self._with_delta.add(index)
         return [*events, PartDeltaEvent(index=index, delta_type=_DELTA_TYPE[kind], text=text)]
 

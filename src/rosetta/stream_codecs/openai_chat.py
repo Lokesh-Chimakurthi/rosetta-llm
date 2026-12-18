@@ -28,6 +28,29 @@ from rosetta.stop_reasons import from_chat, to_chat
 from rosetta.stream_codecs import RenderOptions, encoded
 
 
+def _tool_key(
+    tc: dict[str, Any], last: int | str | None, by_id: dict[str, int | str]
+) -> int | str:
+    """Which tool call a `tool_calls` delta belongs to.
+
+    Its `index` when it has one. Servers that omit it send the call's `id`
+    (and name) on its first delta only, so an id names a call and a delta
+    with neither continues the last one; an id seen before maps back to the
+    call it named.
+    """
+    index = tc.get("index")
+    call_id = tc.get("id")
+    if isinstance(index, int) and not isinstance(index, bool):
+        key: int | str = index
+    elif isinstance(call_id, str) and call_id:
+        key = by_id.get(call_id, call_id)
+    else:
+        return last if last is not None else 0
+    if isinstance(call_id, str) and call_id:
+        by_id.setdefault(call_id, key)
+    return key
+
+
 async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEvent]:
     """Parse OpenAI Chat SSE byte stream into canonical IR events.
 
@@ -40,8 +63,10 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
     started = False
     # The open text or reasoning part: (kind, IR index).
     flowing: tuple[str, int] | None = None
-    # Upstream tool_calls[].index -> IR index, until the finish chunk closes them.
-    tools: dict[int, int] = {}
+    # Upstream tool call (see `_tool_key`) -> IR index, until the finish chunk closes them.
+    tools: dict[int | str, int] = {}
+    last_tool: int | str | None = None
+    tool_ids: dict[str, int | str] = {}
     saw_tool_call = False
 
     async for sse in sse_events(chunks):
@@ -101,7 +126,8 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             yield with_raw(PartDeltaEvent(index=flowing[1], delta_type=kind, text=str(text)), data)
 
         for tc in delta.get("tool_calls") or []:
-            upstream_index = int(tc.get("index", 0))
+            upstream_index = _tool_key(tc, last_tool, tool_ids)
+            last_tool = upstream_index
             func = tc.get("function") or {}
             if upstream_index not in tools:
                 if flowing is not None:

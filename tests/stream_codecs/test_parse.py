@@ -176,3 +176,26 @@ async def test_chat_refusal_is_its_own_part() -> None:
         PartStartEvent(index=0, part_type="refusal"),
         PartDeltaEvent(index=0, delta_type="refusal", text="I can't."),
     ]
+
+
+async def test_chat_tool_deltas_find_their_call_by_index_id_or_position() -> None:
+    def call(tc: dict[str, object]) -> dict[str, object]:
+        return {"model": "m", "choices": [{"index": 0, "delta": {"tool_calls": [tc]}}]}
+
+    raw = _sse(
+        call({"index": 0, "id": "call_a", "function": {"name": "f", "arguments": '{"x":'}}),
+        # The id again without the index: still call_a.
+        call({"id": "call_a", "function": {"arguments": " 1"}}),
+        call({"id": "call_b", "function": {"name": "g", "arguments": "{"}}),
+        # Neither: the call last named.
+        call({"function": {"arguments": "}"}}),
+        call({"index": 0, "function": {"arguments": "}"}}),
+    )
+    events = await _parse("openai_chat", raw)
+    starts = [(e.index, e.call_id) for e in events if isinstance(e, PartStartEvent)]
+    assert starts == [(0, "call_a"), (1, "call_b")]
+    args: dict[int, str] = {}
+    for e in events:
+        if isinstance(e, PartDeltaEvent):
+            args[e.index] = args.get(e.index, "") + e.text
+    assert args == {0: '{"x": 1}', 1: "{}"}

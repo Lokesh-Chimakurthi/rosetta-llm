@@ -61,6 +61,7 @@ from rosetta.routes.health import record_provider_status
 from rosetta.routing import ModelNotFound, Route, resolve_model
 from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs import anthropic as ac_stream
+from rosetta.stream_codecs.runaway import abort_runaway_whitespace
 from rosetta.stream_codecs.terminal import ensure_terminal
 from rosetta.upstream import (
     UpstreamClient,
@@ -419,12 +420,11 @@ async def _translate(
                 headers=_client_view(e.response.headers),
             )
         try:
+            parsed = STREAM_PARSE[provider_format](stream.iter_bytes())
+            if provider_format != "anthropic":
+                parsed = abort_runaway_whitespace(parsed)
             ir_events = _usage_tap(
-                ensure_terminal(
-                    STREAM_PARSE[provider_format](stream.iter_bytes()),
-                    requested_model=route.requested_id,
-                ),
-                request_log(),
+                ensure_terminal(parsed, requested_model=route.requested_id), request_log()
             )
             if inbound_format == "anthropic":
                 ir_events = ac_stream.wrap_with_ping(ir_events)

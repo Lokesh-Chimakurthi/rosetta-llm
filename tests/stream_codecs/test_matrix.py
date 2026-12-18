@@ -4,8 +4,9 @@ Each case streams a fixture from FakeUpstream through the app, checks the
 client's stream against that format's wire contract (`tests/support/contracts`),
 then reads it back with a small independent reader and compares what the
 client got (text, reasoning, refusal, tool calls, stop) with what the fixture
-says, worked out by hand below. A pair failing today is a strict xfail naming
-the plan task that fixes it, so a fixed pair fails until its marker goes.
+says, worked out by hand below. Responses-client pairs are strict xfails
+until plan 0006 builds that renderer's event lifecycle, so a fixed pair fails
+until its marker goes.
 """
 
 from __future__ import annotations
@@ -144,11 +145,6 @@ _CASES: dict[tuple[Format, str], Expected] = {
         "max_tokens", text="The answer is", usage=(15, 16)
     ),
     ("openai_responses", "failed"): Expected("error", text="Hel"),
-}
-
-# (upstream format, fixture, client format) -> the plan task whose change makes it pass.
-_XFAIL: dict[tuple[Format, str, Format], str] = {
-    ("openai_chat", "tool_call_no_index", "anthropic"): "0004 Task 8",
 }
 
 
@@ -313,12 +309,12 @@ def _params() -> list[Any]:
         for inbound in _PROVIDERS:
             if inbound == upstream:
                 continue
-            reason = (
-                "0006"
+            # The Responses renderer's event lifecycle (sequence_number and the rest) is plan 0006.
+            marks = (
+                [pytest.mark.xfail(strict=True, reason="0006")]
                 if inbound == "openai_responses"
-                else _XFAIL.get((upstream, fixture, inbound))
+                else []
             )
-            marks = [pytest.mark.xfail(strict=True, reason=reason)] if reason else []
             params.append(
                 pytest.param(
                     upstream,

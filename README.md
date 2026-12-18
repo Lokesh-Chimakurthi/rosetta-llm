@@ -253,6 +253,7 @@ A streaming request gets the stream in its client's format. When the provider sp
 
 - One start event comes first; each text, reasoning or tool-call block is started once and stopped once, under its own index.
 - A successful stream ends with one stop reason and its usage: Anthropic `message_delta` then `message_stop`, a Chat finish chunk then `data: [DONE]`, a Responses `response.completed` or `response.incomplete`.
+- Chat clients get usage only when they ask for it with `stream_options.include_usage`: a chunk with `choices: []` and `usage` after the finish chunk, as OpenAI sends it.
 - An upstream stream that ends without a stop reason (no `stop_reason`, `finish_reason` or `response.completed`) ends in an `api_error` error event, `upstream stream ended before completion`. Rosetta never reports a stop reason the upstream did not give.
 - An error is the last event. On Chat it is the error object, with no `finish_reason` and no `data: [DONE]` after it, as OpenAI ends a failed stream.
 

@@ -15,6 +15,8 @@ UNSTARTED_PART = -1
 
 class MessageStartEvent(BaseModel):
     type: Literal["message_start"] = "message_start"
+    # The upstream's message or response id; renderers mint their own when empty.
+    id: str = ""
     model: str = ""
     _raw: dict[str, Any] | None = PrivateAttr(default=None)
 

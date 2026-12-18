@@ -17,6 +17,7 @@ from rosetta.ir.events import (
     PartStopEvent,
 )
 from rosetta.ir.response import StopInfo, Usage
+from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs import anthropic as ac_stream
 
 
@@ -26,7 +27,8 @@ async def _feed(*events: CanonicalStreamEvent) -> AsyncIterator[CanonicalStreamE
 
 
 async def _render(*events: CanonicalStreamEvent) -> bytes:
-    return b"".join([chunk async for chunk in ac_stream.render(_feed(*events))])
+    options = RenderOptions(include_usage=False, requested_model="m")
+    return b"".join([chunk async for chunk in ac_stream.render(_feed(*events), options)])
 
 
 def _sse_events(rendered: bytes) -> list[tuple[str, dict[str, Any]]]:

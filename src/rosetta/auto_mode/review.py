@@ -23,7 +23,8 @@ import orjson
 
 from rosetta.auto_mode.classifier import Classifier, Session, ToolCall, Unavailable, Verdict
 from rosetta.observability import ms_since, request_log
-from rosetta.stream_codecs.anthropic import PING_EVENT, PING_INTERVAL_S, sse_event
+from rosetta.sse import OutboundEvent, encode_sse
+from rosetta.stream_codecs.anthropic import PING_EVENT, PING_INTERVAL_S
 
 _REVIEW_TYPE = "dangerous_tool_use"
 # Pairs with the `safeguards` field; dropped with it when Rosetta reviews instead.
@@ -110,7 +111,7 @@ class Review:
                 kind = data.get("type") if data is not None else None
                 if data is not None and kind == "message_delta":
                     if held is not None:
-                        yield sse_event("message_delta", held)
+                        yield encode_sse(OutboundEvent("message_delta", held))
                     held = data
                     continue
                 if kind == "message_stop" and held is not None:
@@ -144,7 +145,7 @@ class Review:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
         stamped = {**(delta if isinstance(delta, dict) else {}), "safeguard_results": results}
-        yield sse_event("message_delta", {**delta_event, "delta": stamped})
+        yield encode_sse(OutboundEvent("message_delta", {**delta_event, "delta": stamped}))
 
     async def _results(self, pending: Sequence[_Pending]) -> list[dict[str, Any]]:
         rec = request_log()

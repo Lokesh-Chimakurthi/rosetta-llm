@@ -31,8 +31,9 @@ from rosetta.ir.events import (
 )
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import StopInfo, Usage
-from rosetta.sse import sse_events
+from rosetta.sse import OutboundEvent, encode_sse, sse_events
 from rosetta.stop_reasons import ANTHROPIC_STOP as _STOP_NORM
+from rosetta.stream_codecs import RenderOptions, encoded
 
 
 async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEvent]:
@@ -60,7 +61,9 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
         if evt == "message_start":
             msg = data.get("message", {}) or {}
             start_usage = msg.get("usage") or {}
-            yield with_raw(MessageStartEvent(model=msg.get("model", "")), msg)
+            yield with_raw(
+                MessageStartEvent(id=str(msg.get("id") or ""), model=msg.get("model", "")), msg
+            )
         elif evt == "content_block_start":
             block = data.get("content_block", {}) or {}
             current_block = data.get("index", 0)
@@ -129,11 +132,7 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
 
 # Anthropic SDK clients drop a stream that is silent for too long.
 PING_INTERVAL_S = 15.0
-PING_EVENT = b'event: ping\ndata: {"type":"ping"}\n\n'
-
-
-def sse_event(event_name: str, payload: dict[str, Any]) -> bytes:
-    return f"event: {event_name}\ndata: ".encode() + orjson.dumps(payload) + b"\n\n"
+PING_EVENT = encode_sse(OutboundEvent("ping", {"type": "ping"}))
 
 
 _DELTA_TYPE_MAP = {
@@ -168,37 +167,37 @@ def _message_delta_payload(event: MessageDeltaEvent) -> dict[str, Any]:
     return {"type": "message_delta", "delta": delta_data, "usage": usage_data}
 
 
-async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[bytes]:
-    """Render canonical IR events into Anthropic SSE bytes.
+def render(
+    events: AsyncIterator[CanonicalStreamEvent], options: RenderOptions
+) -> AsyncIterator[bytes]:
+    return encoded(render_events(events, options))
+
+
+async def render_events(
+    events: AsyncIterator[CanonicalStreamEvent], options: RenderOptions
+) -> AsyncIterator[OutboundEvent]:
+    """Render canonical IR events as Anthropic Messages stream events.
 
     Expects the `ensure_terminal` contract: one MessageDelta right before
-    MessageStop, or an ErrorEvent last.
+    MessageStop, or an ErrorEvent last. Content-block indices are this
+    renderer's own, 0, 1, 2… in PartStart order.
     """
-    message_id = f"msg_{uuid.uuid4().hex[:24]}"
-    # Anthropic block indices are dense from 0, one start and one stop each.
-    # IR indices are the upstream's: Chat offsets tool calls by 1 and reuses 0
-    # for reasoning then text, Responses uses output_index. So every start takes
-    # the next wire index, and deltas and stops follow the open block's mapping;
-    # one for a block that is not open has no valid wire form and is dropped.
     wire_index: dict[int, int] = {}
     next_wire_index = 0
 
     async for event in events:
         if isinstance(event, MessageStartEvent):
-            raw_id = event._raw.get("id") if isinstance(event._raw, dict) else None
-            if isinstance(raw_id, str) and raw_id:
-                message_id = raw_id
             # All four usage fields zeroed: signals prompt-caching support to
             # clients (LiteLLM precedent) without buffering content.
-            yield sse_event(
+            yield OutboundEvent(
                 "message_start",
                 {
                     "type": "message_start",
                     "message": {
-                        "id": message_id,
+                        "id": event.id or f"msg_{uuid.uuid4().hex[:24]}",
                         "type": "message",
                         "role": "assistant",
-                        "model": event.model,
+                        "model": event.model or options.requested_model,
                         "content": [],
                         "stop_reason": None,
                         "stop_sequence": None,
@@ -228,7 +227,7 @@ async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[b
                 block = {"type": event.part_type}
             wire_index[event.index] = next_wire_index
             next_wire_index += 1
-            yield sse_event(
+            yield OutboundEvent(
                 "content_block_start",
                 {
                     "type": "content_block_start",
@@ -237,9 +236,6 @@ async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[b
                 },
             )
         elif isinstance(event, PartDeltaEvent):
-            open_index = wire_index.get(event.index)
-            if open_index is None:
-                continue
             dt = _DELTA_TYPE_MAP.get(event.delta_type, "text_delta")
             delta: dict[str, Any] = {"type": dt}
             if dt == "text_delta":
@@ -250,29 +246,23 @@ async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[b
                 delta["thinking"] = event.text
             elif dt == "signature_delta":
                 delta["signature"] = event.text
-            yield sse_event(
+            yield OutboundEvent(
                 "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": open_index,
-                    "delta": delta,
-                },
+                {"type": "content_block_delta", "index": wire_index[event.index], "delta": delta},
             )
         elif isinstance(event, PartStopEvent):
-            open_index = wire_index.pop(event.index, None)
-            if open_index is None:
-                continue
-            yield sse_event(
-                "content_block_stop", {"type": "content_block_stop", "index": open_index}
+            yield OutboundEvent(
+                "content_block_stop",
+                {"type": "content_block_stop", "index": wire_index.pop(event.index)},
             )
         elif isinstance(event, MessageDeltaEvent):
-            yield sse_event("message_delta", _message_delta_payload(event))
+            yield OutboundEvent("message_delta", _message_delta_payload(event))
         elif isinstance(event, MessageStopEvent):
-            yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            yield OutboundEvent("message_stop", {"type": "message_stop"})
         elif isinstance(event, PingEvent):
-            yield PING_EVENT
+            yield OutboundEvent("ping", {"type": "ping"})
         elif isinstance(event, ErrorEvent):
-            yield sse_event(
+            yield OutboundEvent(
                 "error",
                 {
                     "type": "error",

@@ -59,6 +59,7 @@ from rosetta.ir.response import StopInfo, Usage
 from rosetta.observability import RequestLog, log_translation_failed, request_log
 from rosetta.routes.health import record_provider_status
 from rosetta.routing import ModelNotFound, Route, resolve_model
+from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs import anthropic as ac_stream
 from rosetta.stream_codecs.terminal import ensure_terminal
 from rosetta.upstream import (
@@ -305,6 +306,14 @@ def _stream_response(
     )
 
 
+def _wants_usage(inbound_format: Format, payload: Mapping[str, Any]) -> bool:
+    """Whether a Chat client asked for the usage chunk (`stream_options.include_usage`)."""
+    if inbound_format != "openai_chat":
+        return False
+    options = payload.get("stream_options")
+    return isinstance(options, dict) and options.get("include_usage") is True
+
+
 def _record_usage(rec: RequestLog, usage: Usage, stop: StopInfo | None) -> None:
     rec.input_tokens = usage.input_tokens
     rec.output_tokens = usage.output_tokens
@@ -419,7 +428,11 @@ async def _translate(
             )
             if inbound_format == "anthropic":
                 ir_events = ac_stream.wrap_with_ping(ir_events)
-            out_bytes = STREAM_RENDER[inbound_format](ir_events)
+            options = RenderOptions(
+                include_usage=_wants_usage(inbound_format, payload),
+                requested_model=route.requested_id,
+            )
+            out_bytes = STREAM_RENDER[inbound_format](ir_events, options)
             if review is not None:
                 out_bytes = review.stamp_stream(out_bytes)
             relayed = _relay_stream(

@@ -11,6 +11,7 @@ from rosetta.codecs import openai_responses as or_codec
 from rosetta.config import Format
 from rosetta.ir.request import CanonicalRequest
 from rosetta.ir.response import CanonicalResponse
+from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs import anthropic as ac_stream
 from rosetta.stream_codecs import openai_chat as oc_stream
 from rosetta.stream_codecs import openai_responses as or_stream
@@ -20,7 +21,7 @@ type RenderRequest = Callable[[CanonicalRequest], dict[str, Any]]
 type ParseResponse = Callable[[dict[str, Any]], CanonicalResponse]
 type RenderResponse = Callable[[CanonicalResponse], dict[str, Any]]
 type StreamParse = Callable[[AsyncIterator[bytes]], AsyncIterator[Any]]
-type StreamRender = Callable[[AsyncIterator[Any]], AsyncIterator[bytes]]
+type StreamRender = Callable[[AsyncIterator[Any], RenderOptions], AsyncIterator[bytes]]
 
 PARSE_REQUEST: Mapping[Format, ParseRequest] = {
     "anthropic": ac_codec.parse_request,

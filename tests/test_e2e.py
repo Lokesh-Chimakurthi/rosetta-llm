@@ -703,6 +703,7 @@ def test_chat_stream_from_anthropic_reports_prompt_tokens_from_message_start(
         json={
             "model": "anth/claude",
             "stream": True,
+            "stream_options": {"include_usage": True},
             "messages": [{"role": "user", "content": "hi"}],
         },
     ) as r:

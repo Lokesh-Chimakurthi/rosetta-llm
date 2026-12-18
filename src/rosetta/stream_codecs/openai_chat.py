@@ -22,9 +22,10 @@ from rosetta.ir.events import (
 )
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import StopInfo, Usage
-from rosetta.sse import sse_events
+from rosetta.sse import OutboundEvent, sse_events
 from rosetta.stop_reasons import OPENAI_CHAT_STOP_IN as _STOP_IN
 from rosetta.stop_reasons import OPENAI_CHAT_STOP_OUT as _STOP_OUT
+from rosetta.stream_codecs import RenderOptions, encoded
 
 
 def _usage(usage_data: dict[str, Any]) -> Usage:
@@ -77,7 +78,10 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
 
         if not started:
             started = True
-            yield with_raw(MessageStartEvent(model=data.get("model", "")), data)
+            yield with_raw(
+                MessageStartEvent(id=str(data.get("id") or ""), model=data.get("model", "")),
+                data,
+            )
 
         if "error" in data and not data.get("choices"):
             err = data["error"]
@@ -152,108 +156,97 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             )
 
 
-def _sse(payload: dict[str, Any]) -> bytes:
-    return b"data: " + orjson.dumps(payload) + b"\n\n"
+def _usage_payload(usage: Usage) -> dict[str, Any]:
+    return {
+        "prompt_tokens": usage.input_tokens,
+        "completion_tokens": usage.output_tokens,
+        "total_tokens": usage.input_tokens + usage.output_tokens,
+    }
 
 
-async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[bytes]:
-    """Render canonical IR events into OpenAI Chat SSE bytes.
+def render(
+    events: AsyncIterator[CanonicalStreamEvent], options: RenderOptions
+) -> AsyncIterator[bytes]:
+    return encoded(render_events(events, options))
 
-    Expects the `ensure_terminal` contract. A stream that ends in error ends
-    with the error object, as OpenAI's do: no finish_reason, no [DONE].
+
+async def render_events(
+    events: AsyncIterator[CanonicalStreamEvent], options: RenderOptions
+) -> AsyncIterator[OutboundEvent]:
+    """Render canonical IR events as Chat Completions chunks.
+
+    Expects the `ensure_terminal` contract. `tool_calls[].index` is this
+    renderer's own, 0, 1, 2… per tool part. The finish chunk carries only
+    finish_reason; with `options.include_usage` a chunk with `choices: []`
+    and the usage follows it, before [DONE]. A stream that ends in error
+    ends with the error object, as OpenAI's do: no finish_reason, no [DONE].
     """
-    model = ""
+    model = options.requested_model
     response_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     sent_role = False
-    tool_index_map: dict[int, int] = {}  # IR index → OpenAI tool_calls[].index
-    final_usage: Usage | None = None
-    final_finish: str | None = None
+    tool_index: dict[int, int] = {}
+    usage = Usage()
+    finish = "stop"
 
-    def base_chunk() -> dict[str, Any]:
-        return {
-            "id": response_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [{"index": 0, "delta": {}}],
-        }
+    def chunk(choices: list[dict[str, Any]], **fields: Any) -> OutboundEvent:
+        return OutboundEvent(
+            None,
+            {
+                "id": response_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": choices,
+                **fields,
+            },
+        )
+
+    def delta_chunk(delta: dict[str, Any]) -> OutboundEvent:
+        return chunk([{"index": 0, "delta": delta}])
+
+    def with_role(delta: dict[str, Any]) -> dict[str, Any]:
+        nonlocal sent_role
+        if sent_role:
+            return delta
+        sent_role = True
+        return {"role": "assistant", **delta}
 
     async for event in events:
         if isinstance(event, MessageStartEvent):
-            model = event.model
-
+            model = event.model or options.requested_model
         elif isinstance(event, PartStartEvent):
             if event.part_type == "tool_call":
-                next_idx = len(tool_index_map)
-                tool_index_map[event.index] = next_idx
-                delta: dict[str, Any] = {
-                    "tool_calls": [
-                        {
-                            "index": next_idx,
-                            "id": event.call_id or "",
-                            "type": "function",
-                            "function": {"name": event.name or "", "arguments": ""},
-                        }
-                    ]
+                tool_index[event.index] = len(tool_index)
+                call = {
+                    "index": tool_index[event.index],
+                    "id": event.call_id or "",
+                    "type": "function",
+                    "function": {"name": event.name or "", "arguments": ""},
                 }
-                if not sent_role:
-                    delta["role"] = "assistant"
-                    sent_role = True
-                chunk = base_chunk()
-                chunk["choices"][0]["delta"] = delta
-                yield _sse(chunk)
+                yield delta_chunk(with_role({"tool_calls": [call]}))
             elif event.part_type == "text" and not sent_role:
-                # Emit role-only chunk for clients that expect it.
-                chunk = base_chunk()
-                chunk["choices"][0]["delta"] = {"role": "assistant", "content": ""}
-                sent_role = True
-                yield _sse(chunk)
-
+                # A role-only chunk first, for clients that expect it.
+                yield delta_chunk(with_role({"content": ""}))
         elif isinstance(event, PartDeltaEvent):
             if event.delta_type == "text":
-                delta = {"content": event.text}
-                if not sent_role:
-                    delta["role"] = "assistant"
-                    sent_role = True
-                chunk = base_chunk()
-                chunk["choices"][0]["delta"] = delta
-                yield _sse(chunk)
+                yield delta_chunk(with_role({"content": event.text}))
             elif event.delta_type == "json":
-                oai_idx = tool_index_map.get(event.index, 0)
-                chunk = base_chunk()
-                chunk["choices"][0]["delta"] = {
-                    "tool_calls": [{"index": oai_idx, "function": {"arguments": event.text}}]
-                }
-                yield _sse(chunk)
+                call = {"index": tool_index[event.index], "function": {"arguments": event.text}}
+                yield delta_chunk({"tool_calls": [call]})
             elif event.delta_type == "reasoning":
-                delta = {"reasoning_content": event.text}
-                if not sent_role:
-                    delta["role"] = "assistant"
-                    sent_role = True
-                chunk = base_chunk()
-                chunk["choices"][0]["delta"] = delta
-                yield _sse(chunk)
-
+                yield delta_chunk(with_role({"reasoning_content": event.text}))
         elif isinstance(event, MessageDeltaEvent):
-            if event.usage:
-                final_usage = event.usage
-            if event.stop:
-                final_finish = _STOP_OUT.get(
-                    event.stop.normalized, event.stop.provider_raw or "stop"
-                )
-
+            if event.usage is not None:
+                usage = event.usage
+            if event.stop is not None:
+                finish = _STOP_OUT.get(event.stop.normalized, event.stop.provider_raw or "stop")
         elif isinstance(event, MessageStopEvent):
-            chunk = base_chunk()
-            chunk["choices"][0]["finish_reason"] = final_finish or "stop"
-            if final_usage:
-                chunk["usage"] = {
-                    "prompt_tokens": final_usage.input_tokens,
-                    "completion_tokens": final_usage.output_tokens,
-                    "total_tokens": final_usage.input_tokens + final_usage.output_tokens,
-                }
-            yield _sse(chunk)
-            yield b"data: [DONE]\n\n"
-
+            yield chunk([{"index": 0, "delta": {}, "finish_reason": finish}])
+            if options.include_usage:
+                yield chunk([], usage=_usage_payload(usage))
+            yield OutboundEvent(None, "[DONE]")
         elif isinstance(event, ErrorEvent):
-            yield _sse({"error": {"message": event.message, "type": event.error_type}})
+            yield OutboundEvent(
+                None, {"error": {"message": event.message, "type": event.error_type}}
+            )

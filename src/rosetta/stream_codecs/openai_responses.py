@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -21,7 +22,8 @@ from rosetta.ir.events import (
 )
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import StopInfo, Usage
-from rosetta.sse import sse_events
+from rosetta.sse import OutboundEvent, sse_events
+from rosetta.stream_codecs import RenderOptions, encoded
 
 MAX_WHITESPACE_RUN = 20
 
@@ -57,7 +59,10 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
 
         if evt_type == "response.created":
             resp = data.get("response", {}) or {}
-            yield with_raw(MessageStartEvent(model=resp.get("model", "")), data)
+            yield with_raw(
+                MessageStartEvent(id=str(resp.get("id") or ""), model=resp.get("model", "")),
+                data,
+            )
 
         elif evt_type == "response.output_item.added":
             item = data.get("item", {}) or {}
@@ -190,22 +195,37 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             )
 
 
-def _sse(payload: dict[str, Any]) -> bytes:
-    return b"data: " + orjson.dumps(payload) + b"\n\n"
+def render(
+    events: AsyncIterator[CanonicalStreamEvent], options: RenderOptions
+) -> AsyncIterator[bytes]:
+    return encoded(render_events(events, options))
 
 
-async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[bytes]:
-    """Render canonical IR events into OpenAI Responses semantic event SSE."""
-    model = ""
-    response_id = "resp_stream"
+def _event(payload: dict[str, Any]) -> OutboundEvent:
+    return OutboundEvent(payload["type"], payload)
+
+
+_ITEM_PREFIX = {"text": "msg", "tool_call": "fc", "reasoning": "rs"}
+
+
+async def render_events(
+    events: AsyncIterator[CanonicalStreamEvent], options: RenderOptions
+) -> AsyncIterator[OutboundEvent]:
+    """Render canonical IR events as Responses stream events.
+
+    `output_index` is this renderer's own, 0, 1, 2… per item, and each item
+    gets a fresh `msg_`/`fc_`/`rs_` id. The response id is the upstream's
+    when MessageStart carries one.
+    """
+    model = options.requested_model
+    response_id = f"resp_{uuid.uuid4().hex}"
+    output_index: dict[int, int] = {}
 
     async for event in events:
         if isinstance(event, MessageStartEvent):
-            model = event.model
-            raw_id = event._raw.get("id") if isinstance(event._raw, dict) else None
-            if isinstance(raw_id, str) and raw_id:
-                response_id = raw_id
-            yield _sse(
+            model = event.model or options.requested_model
+            response_id = event.id or response_id
+            yield _event(
                 {
                     "type": "response.created",
                     "response": {
@@ -218,81 +238,62 @@ async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[b
                 }
             )
         elif isinstance(event, PartStartEvent):
+            prefix = _ITEM_PREFIX.get(event.part_type)
+            if prefix is None:
+                continue
+            output_index[event.index] = len(output_index)
+            item_id = f"{prefix}_{uuid.uuid4().hex}"
+            item: dict[str, Any]
             if event.part_type == "text":
-                yield _sse(
-                    {
-                        "type": "response.output_item.added",
-                        "output_index": event.index,
-                        "item": {
-                            "type": "message",
-                            "id": f"msg_{event.index}",
-                            "status": "in_progress",
-                            "role": "assistant",
-                            "content": [],
-                        },
-                    }
-                )
+                item = {
+                    "type": "message",
+                    "id": item_id,
+                    "status": "in_progress",
+                    "role": "assistant",
+                    "content": [],
+                }
             elif event.part_type == "tool_call":
-                yield _sse(
-                    {
-                        "type": "response.output_item.added",
-                        "output_index": event.index,
-                        "item": {
-                            "type": "function_call",
-                            "id": f"fc_{event.index}",
-                            "call_id": event.call_id or "",
-                            "name": event.name or "",
-                            "arguments": "",
-                            "status": "in_progress",
-                        },
-                    }
-                )
-            elif event.part_type == "reasoning":
-                yield _sse(
-                    {
-                        "type": "response.output_item.added",
-                        "output_index": event.index,
-                        "item": {"type": "reasoning", "id": f"rs_{event.index}", "summary": []},
-                    }
-                )
-        elif isinstance(event, PartDeltaEvent):
-            if event.delta_type == "text":
-                yield _sse(
-                    {
-                        "type": "response.output_text.delta",
-                        "output_index": event.index,
-                        "delta": event.text,
-                    }
-                )
-            elif event.delta_type == "json":
-                yield _sse(
-                    {
-                        "type": "response.function_call_arguments.delta",
-                        "output_index": event.index,
-                        "delta": event.text,
-                    }
-                )
-            elif event.delta_type == "reasoning":
-                yield _sse(
-                    {
-                        "type": "response.reasoning_summary_text.delta",
-                        "output_index": event.index,
-                        "delta": event.text,
-                    }
-                )
-        elif isinstance(event, PartStopEvent):
-            yield _sse(
+                item = {
+                    "type": "function_call",
+                    "id": item_id,
+                    "call_id": event.call_id or "",
+                    "name": event.name or "",
+                    "arguments": "",
+                    "status": "in_progress",
+                }
+            else:
+                item = {"type": "reasoning", "id": item_id, "summary": []}
+            yield _event(
                 {
-                    "type": "response.output_item.done",
-                    "output_index": event.index,
+                    "type": "response.output_item.added",
+                    "output_index": output_index[event.index],
+                    "item": item,
                 }
             )
+        elif isinstance(event, PartDeltaEvent):
+            kind = {
+                "text": "response.output_text.delta",
+                "json": "response.function_call_arguments.delta",
+                "reasoning": "response.reasoning_summary_text.delta",
+            }.get(event.delta_type)
+            if kind is not None and event.index in output_index:
+                yield _event(
+                    {"type": kind, "output_index": output_index[event.index], "delta": event.text}
+                )
+        elif isinstance(event, PartStopEvent):
+            if event.index in output_index:
+                yield _event(
+                    {
+                        "type": "response.output_item.done",
+                        "output_index": output_index[event.index],
+                    }
+                )
         elif isinstance(event, MessageDeltaEvent):
             status = (
                 "completed" if event.stop and event.stop.normalized == "end_turn" else "incomplete"
             )
             usage = event.usage
-            yield _sse(
+            yield _event(
                 {
                     "type": f"response.{status}",
                     "response": {
@@ -311,8 +312,8 @@ async def render(events: AsyncIterator[CanonicalStreamEvent]) -> AsyncIterator[b
                 }
             )
         elif isinstance(event, MessageStopEvent):
-            yield b"data: [DONE]\n\n"
+            yield OutboundEvent(None, "[DONE]")
         elif isinstance(event, ErrorEvent):
-            yield _sse(
+            yield _event(
                 {"type": "error", "error": {"type": event.error_type, "message": event.message}}
             )

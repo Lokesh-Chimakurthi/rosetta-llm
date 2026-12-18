@@ -359,3 +359,25 @@ def test_translated_stream_is_valid_and_complete(
     ]
     if want.usage is not None:
         assert seen.usage == want.usage
+
+
+@pytest.mark.parametrize("include_usage", [True, False])
+def test_chat_clients_get_the_usage_chunk_only_when_they_ask(include_usage: bool) -> None:
+    fake = FakeUpstream()
+    fake.add_sse("anth", "/messages", "text")
+    _, body = _request("openai_chat", "anth/m")
+    body["stream_options"] = {"include_usage": include_usage}
+    with (
+        build_client(_CONFIG, fake) as client,
+        client.stream("POST", "/v1/chat/completions", json=body) as r,
+    ):
+        raw = b"".join(r.iter_bytes())
+
+    validate_chat_stream(raw, include_usage=include_usage)
+    chunks = [orjson.loads(ev.data) for ev in parse_sse(raw) if ev.data != "[DONE]"]
+    with_usage = [c["usage"] for c in chunks if c.get("usage")]
+    if include_usage:
+        # anthropic/text.sse: input_tokens 25 in message_start, output_tokens 15 at the end.
+        assert with_usage == [{"prompt_tokens": 25, "completion_tokens": 15, "total_tokens": 40}]
+    else:
+        assert with_usage == []

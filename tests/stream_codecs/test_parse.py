@@ -5,11 +5,18 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+import orjson
 import pytest
 
 from rosetta.codecs.registry import STREAM_PARSE
 from rosetta.config import Format
-from rosetta.ir.events import CanonicalStreamEvent, PartStartEvent
+from rosetta.ir.events import (
+    CanonicalStreamEvent,
+    ErrorEvent,
+    PartDeltaEvent,
+    PartStartEvent,
+    PartStopEvent,
+)
 from tests.support.upstream import load_fixture
 
 _FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "sse"
@@ -35,3 +42,137 @@ async def test_every_part_gets_its_own_index(fmt: Format, name: str) -> None:
         if isinstance(e, PartStartEvent)
     ]
     assert len(starts) == len(set(starts)), starts
+
+
+@pytest.mark.parametrize(("fmt", "name"), _ALL)
+async def test_each_part_stops_once_after_it_starts(fmt: Format, name: str) -> None:
+    started: set[int] = set()
+    stopped: list[int] = []
+    for event in await _parse(fmt, load_fixture(fmt, name)):
+        if isinstance(event, PartStartEvent):
+            started.add(event.index)
+        elif isinstance(event, PartStopEvent):
+            assert event.index in started
+            stopped.append(event.index)
+    assert len(stopped) == len(set(stopped)), stopped
+
+
+def _sse(*events: dict[str, object]) -> bytes:
+    return b"".join(b"data: " + orjson.dumps(e) + b"\n\n" for e in events)
+
+
+async def test_responses_done_events_carry_text_no_delta_did() -> None:
+    raw = _sse(
+        {"type": "response.output_item.added", "output_index": 0, "item": {"type": "message"}},
+        {"type": "response.output_text.done", "output_index": 0, "text": "whole text"},
+        {
+            "type": "response.output_item.added",
+            "output_index": 1,
+            "item": {"type": "function_call", "call_id": "c1", "name": "f"},
+        },
+        {"type": "response.function_call_arguments.done", "output_index": 1, "arguments": "{}"},
+        {"type": "response.output_item.done", "output_index": 0, "item": {"type": "message"}},
+        {
+            "type": "response.output_item.done",
+            "output_index": 1,
+            "item": {"type": "function_call"},
+        },
+    )
+    deltas = [
+        (e.delta_type, e.text)
+        for e in await _parse("openai_responses", raw)
+        if isinstance(e, PartDeltaEvent)
+    ]
+    assert deltas == [("text", "whole text"), ("json", "{}")]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_text.delta",
+        "response.reasoning.delta",
+    ],
+)
+async def test_responses_reasoning_deltas_of_every_flavour(kind: str) -> None:
+    raw = _sse(
+        {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning"}},
+        {"type": kind, "output_index": 0, "delta": "think"},
+    )
+    deltas = [
+        (e.delta_type, e.text)
+        for e in await _parse("openai_responses", raw)
+        if isinstance(e, PartDeltaEvent)
+    ]
+    assert deltas == [("reasoning", "think")]
+
+
+@pytest.mark.parametrize(
+    ("name", "error"),
+    [
+        (
+            "failed",
+            ErrorEvent(
+                error_type="server_error", message="The model failed to generate a response."
+            ),
+        ),
+        (
+            "error_midstream",
+            ErrorEvent(
+                error_type="server_error",
+                message="The server had an error while processing your request.",
+            ),
+        ),
+    ],
+)
+async def test_responses_failures_carry_the_upstream_code(name: str, error: ErrorEvent) -> None:
+    [got] = [
+        e
+        for e in await _parse("openai_responses", load_fixture("openai_responses", name))
+        if isinstance(e, ErrorEvent)
+    ]
+    assert got == error
+
+
+async def test_responses_reasoning_signature_precedes_its_stop() -> None:
+    events = await _parse(
+        "openai_responses", load_fixture("openai_responses", "reasoning_encrypted_tool")
+    )
+    reasoning = next(
+        e.index for e in events if isinstance(e, PartStartEvent) and e.part_type == "reasoning"
+    )
+    tail = [
+        e
+        for e in events
+        if isinstance(e, (PartDeltaEvent, PartStopEvent)) and e.index == reasoning
+    ][-2:]
+    assert tail == [
+        PartDeltaEvent(
+            index=reasoning, delta_type="signature", text="gAAAAABoENCRYPTEDREASONING01@rs_enc_01"
+        ),
+        PartStopEvent(index=reasoning),
+    ]
+
+
+async def test_anthropic_redacted_thinking_is_reasoning_signed_with_its_data() -> None:
+    raw = (
+        b'event: content_block_start\ndata: {"type":"content_block_start","index":0,'
+        b'"content_block":{"type":"redacted_thinking","data":"EmwKAhgBEgy3va3pzix"}}\n\n'
+        b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+    )
+    assert await _parse("anthropic", raw) == [
+        PartStartEvent(index=0, part_type="reasoning"),
+        PartDeltaEvent(index=0, delta_type="signature", text="EmwKAhgBEgy3va3pzix"),
+        PartStopEvent(index=0),
+    ]
+
+
+async def test_chat_refusal_is_its_own_part() -> None:
+    raw = _sse(
+        {"model": "m", "choices": [{"index": 0, "delta": {"refusal": "I can't."}}]},
+    )
+    events = await _parse("openai_chat", raw)
+    assert [e for e in events if isinstance(e, (PartStartEvent, PartDeltaEvent))] == [
+        PartStartEvent(index=0, part_type="refusal"),
+        PartDeltaEvent(index=0, delta_type="refusal", text="I can't."),
+    ]

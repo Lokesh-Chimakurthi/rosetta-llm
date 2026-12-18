@@ -21,10 +21,13 @@ class MessageStartEvent(BaseModel):
     _raw: dict[str, Any] | None = PrivateAttr(default=None)
 
 
+type PartType = Literal["text", "refusal", "reasoning", "tool_call"]
+
+
 class PartStartEvent(BaseModel):
     type: Literal["part_start"] = "part_start"
     index: int = 0
-    part_type: str = ""
+    part_type: PartType = "text"
     call_id: str | None = None
     name: str | None = None
     _raw: dict[str, Any] | None = PrivateAttr(default=None)
@@ -33,7 +36,7 @@ class PartStartEvent(BaseModel):
 class PartDeltaEvent(BaseModel):
     type: Literal["part_delta"] = "part_delta"
     index: int = 0
-    delta_type: Literal["text", "json", "reasoning", "signature"] = "text"
+    delta_type: Literal["text", "refusal", "json", "reasoning", "signature"] = "text"
     text: str = ""
     _raw: dict[str, Any] | None = PrivateAttr(default=None)
 

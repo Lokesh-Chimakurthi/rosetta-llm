@@ -148,9 +148,6 @@ _CASES: dict[tuple[Format, str], Expected] = {
 
 # (upstream format, fixture, client format) -> the plan task whose change makes it pass.
 _XFAIL: dict[tuple[Format, str, Format], str] = {
-    ("anthropic", "server_tool", "openai_chat"): "0004 Task 7",
-    ("openai_responses", "refusal", "anthropic"): "0004 Task 7",
-    ("openai_responses", "refusal", "openai_chat"): "0004 Task 7",
     ("openai_chat", "tool_call_no_index", "anthropic"): "0004 Task 8",
 }
 
@@ -389,3 +386,19 @@ def test_chat_clients_get_the_usage_chunk_only_when_they_ask(include_usage: bool
         ]
     else:
         assert with_usage == []
+
+
+def test_responses_reasoning_reaches_anthropic_clients_with_its_encrypted_content() -> None:
+    fake = FakeUpstream()
+    fake.add_sse("resp", "/responses", "reasoning_encrypted_tool")
+    endpoint, body = _request("anthropic", "resp/m")
+    with build_client(_CONFIG, fake) as client, client.stream("POST", endpoint, json=body) as r:
+        raw = b"".join(r.iter_bytes())
+    signatures = [
+        data["delta"]["signature"]
+        for ev in parse_sse(raw)
+        if (data := orjson.loads(ev.data))["type"] == "content_block_delta"
+        and data["delta"]["type"] == "signature_delta"
+    ]
+    # The fixture's reasoning item: encrypted_content then id, in the <encrypted>@<id> carrier.
+    assert signatures == ["gAAAAABoENCRYPTEDREASONING01@rs_enc_01"]

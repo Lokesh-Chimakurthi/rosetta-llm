@@ -5,7 +5,8 @@ from __future__ import annotations
 import itertools
 import uuid
 from collections.abc import AsyncIterator
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 import orjson
 
@@ -29,166 +30,195 @@ from rosetta.stream_codecs import RenderOptions, encoded
 
 MAX_WHITESPACE_RUN = 20
 
+type _Kind = Literal["text", "refusal", "reasoning", "tool_call"]
+
+_DELTAS: dict[str, _Kind] = {
+    "response.output_text.delta": "text",
+    "response.refusal.delta": "refusal",
+    "response.reasoning_summary_text.delta": "reasoning",
+    "response.reasoning_text.delta": "reasoning",
+    "response.reasoning.delta": "reasoning",
+    "response.function_call_arguments.delta": "tool_call",
+}
+# A `.done` event and the field holding its part's full text.
+_DONES: dict[str, tuple[_Kind, str]] = {
+    "response.output_text.done": ("text", "text"),
+    "response.refusal.done": ("refusal", "refusal"),
+    "response.reasoning_summary_text.done": ("reasoning", "text"),
+    "response.reasoning_text.done": ("reasoning", "text"),
+    "response.function_call_arguments.done": ("tool_call", "arguments"),
+}
+_DELTA_TYPE: dict[_Kind, Literal["text", "refusal", "reasoning", "json"]] = {
+    "text": "text",
+    "refusal": "refusal",
+    "reasoning": "reasoning",
+    "tool_call": "json",
+}
+_CONTENT_KINDS: dict[str, _Kind] = {"output_text": "text", "refusal": "refusal"}
+
+
+class _Parser:
+    """Responses events to IR events, one upstream event at a time.
+
+    An output item maps to one IR part per kind of content it carries (a
+    message can hold text and a refusal), each opened on its first
+    announcement or delta and stopped only by the item's
+    `response.output_item.done`.
+    """
+
+    def __init__(self) -> None:
+        self._indices = itertools.count()
+        self._parts: dict[tuple[int, _Kind], int] = {}
+        self._with_delta: set[int] = set()
+        self._ws_runs: dict[int, int] = {}
+        self._saw_tool_call = False
+
+    def _open(
+        self, item: int, kind: _Kind, *, call_id: str | None = None, name: str | None = None
+    ) -> list[CanonicalStreamEvent]:
+        if (item, kind) in self._parts:
+            return []
+        index = self._parts[(item, kind)] = next(self._indices)
+        if kind == "tool_call":
+            self._saw_tool_call = True
+        return [PartStartEvent(index=index, part_type=kind, call_id=call_id, name=name)]
+
+    def _delta(self, item: int, kind: _Kind, text: str) -> list[CanonicalStreamEvent]:
+        events = [] if kind == "tool_call" else self._open(item, kind)
+        index = self._parts.get((item, kind), UNSTARTED_PART)
+        if kind == "tool_call" and text.strip() == "":
+            self._ws_runs[index] = self._ws_runs.get(index, 0) + len(text)
+            if self._ws_runs[index] > MAX_WHITESPACE_RUN:
+                return [
+                    ErrorEvent(
+                        error_type="invalid_request_error",
+                        message="Runaway whitespace in tool call arguments",
+                    )
+                ]
+        elif kind == "tool_call":
+            self._ws_runs[index] = 0
+        self._with_delta.add(index)
+        return [*events, PartDeltaEvent(index=index, delta_type=_DELTA_TYPE[kind], text=text)]
+
+    def _full_text(self, item: int, kind: _Kind, text: object) -> list[CanonicalStreamEvent]:
+        """A part's full text, as one delta when no delta carried it."""
+        index = self._parts.get((item, kind))
+        if (
+            not isinstance(text, str)
+            or not text
+            or (index is not None and index in self._with_delta)
+        ):
+            return []
+        return self._delta(item, kind, text)
+
+    def _item_done(self, item_index: int, item: dict[str, Any]) -> list[CanonicalStreamEvent]:
+        events: list[CanonicalStreamEvent] = []
+        kind = item.get("type")
+        if kind == "function_call":
+            events += self._open(
+                item_index, "tool_call", call_id=item.get("call_id"), name=item.get("name")
+            )
+            events += self._full_text(item_index, "tool_call", item.get("arguments"))
+        elif kind == "message":
+            for content in item.get("content") or []:
+                content_kind = _CONTENT_KINDS.get(content.get("type", ""))
+                if content_kind is not None:
+                    field = "text" if content_kind == "text" else "refusal"
+                    events += self._full_text(item_index, content_kind, content.get(field))
+        elif kind == "reasoning":
+            encrypted = item.get("encrypted_content")
+            index = self._parts.get((item_index, "reasoning"))
+            if index is not None and isinstance(encrypted, str) and encrypted:
+                # The <encrypted>@<id> carrier Anthropic clients send back as the signature.
+                signature = f"{encrypted}@{item.get('id') or ''}"
+                events.append(PartDeltaEvent(index=index, delta_type="signature", text=signature))
+        for (owner, _), index in sorted(self._parts.items(), key=lambda kv: kv[1]):
+            if owner == item_index:
+                events.append(PartStopEvent(index=index))
+        return events
+
+    def feed(self, data: dict[str, Any]) -> list[CanonicalStreamEvent]:
+        kind = data.get("type", "")
+        item_index = data.get("output_index", -1)
+        if kind == "response.created":
+            resp = data.get("response") or {}
+            start = MessageStartEvent(id=str(resp.get("id") or ""), model=resp.get("model", ""))
+            return [with_raw(start, data)]
+        if kind == "response.output_item.added":
+            item = data.get("item") or {}
+            if item.get("type") == "function_call":
+                return self._open(
+                    item_index, "tool_call", call_id=item.get("call_id"), name=item.get("name")
+                )
+            if item.get("type") == "reasoning":
+                return self._open(item_index, "reasoning")
+            return []
+        if kind == "response.content_part.added":
+            content_kind = _CONTENT_KINDS.get((data.get("part") or {}).get("type", ""))
+            return [] if content_kind is None else self._open(item_index, content_kind)
+        if kind in _DELTAS:
+            text = data.get("delta")
+            return (
+                self._delta(item_index, _DELTAS[kind], text)
+                if isinstance(text, str) and text
+                else []
+            )
+        if kind in _DONES:
+            part_kind, field = _DONES[kind]
+            return self._full_text(item_index, part_kind, data.get(field))
+        if kind == "response.output_item.done":
+            return self._item_done(item_index, data.get("item") or {})
+        if kind in ("response.completed", "response.incomplete"):
+            return self._terminal(data)
+        if kind == "response.failed":
+            error = (data.get("response") or {}).get("error") or {}
+            return [_error(error.get("code"), error.get("message"), data)]
+        if kind == "error":
+            nested = data.get("error") if isinstance(data.get("error"), dict) else {}
+            code = data.get("code") or nested.get("code") or nested.get("type")
+            return [_error(code, data.get("message") or nested.get("message"), data)]
+        return []
+
+    def _terminal(self, data: dict[str, Any]) -> list[CanonicalStreamEvent]:
+        resp = data.get("response") or {}
+        status = resp.get("status") or data["type"].removeprefix("response.")
+        reason = from_responses(
+            status,
+            (resp.get("incomplete_details") or {}).get("reason"),
+            has_tool_calls=self._saw_tool_call,
+        )
+        if reason is None:
+            return [ErrorEvent(error_type="api_error", message=f"upstream response {status}")]
+        usage = resp.get("usage")
+        delta = MessageDeltaEvent(
+            stop=StopInfo(reason=reason, raw=status),
+            usage=usage_rules.from_responses(usage) if isinstance(usage, dict) else None,
+        )
+        return [with_raw(delta, data), MessageStopEvent()]
+
+
+def _error(code: object, message: object, raw: dict[str, Any]) -> ErrorEvent:
+    error = ErrorEvent(error_type=str(code or "api_error"), message=str(message or ""))
+    return with_raw(error, raw)
+
 
 async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEvent]:
-    """Parse OpenAI Responses semantic event stream into canonical IR events."""
-    indices = itertools.count()
-    # Upstream output_index -> IR part index.
-    items: dict[int, int] = {}
-    current_item = -1
-    ws_counters: dict[int, int] = {}
-    saw_tool_call = False
+    """Parse an OpenAI Responses event stream into canonical IR events.
 
-    def part(data: dict[str, Any]) -> int:
-        return items.get(data.get("output_index", current_item), UNSTARTED_PART)
-
+    `[DONE]` is ignored: OpenAI's API ends after its terminal event without
+    one, and `ensure_terminal` ends the stream at the terminal either way.
+    """
+    parser = _Parser()
     async for sse in sse_events(chunks):
-        data_str = sse.data
-        # The Responses API ends after response.completed/incomplete with no
-        # [DONE]; compatible servers that send one end at the same point.
-        if data_str == "[DONE]":
-            yield MessageStopEvent()
+        if sse.data == "[DONE]":
             continue
-
         try:
-            data = orjson.loads(data_str)
+            data = orjson.loads(sse.data)
         except orjson.JSONDecodeError:
             continue
-        if not isinstance(data, dict):
-            continue
-
-        evt_type = data.get("type", "")
-
-        if evt_type == "response.created":
-            resp = data.get("response", {}) or {}
-            yield with_raw(
-                MessageStartEvent(id=str(resp.get("id") or ""), model=resp.get("model", "")),
-                data,
-            )
-
-        elif evt_type == "response.output_item.added":
-            item = data.get("item", {}) or {}
-            current_item = data.get("output_index", 0)
-            items[current_item] = next(indices)
-            current_item_index = items[current_item]
-            item_type = item.get("type", "")
-            if item_type == "message":
-                yield with_raw(PartStartEvent(index=current_item_index, part_type="text"), data)
-            elif item_type == "function_call":
-                saw_tool_call = True
-                ws_counters[current_item_index] = 0
-                yield with_raw(
-                    PartStartEvent(
-                        index=current_item_index,
-                        part_type="tool_call",
-                        call_id=item.get("call_id", ""),
-                        name=item.get("name", ""),
-                    ),
-                    data,
-                )
-            elif item_type == "reasoning":
-                yield with_raw(
-                    PartStartEvent(index=current_item_index, part_type="reasoning"), data
-                )
-
-        elif evt_type == "response.output_text.delta":
-            delta_text = data.get("delta", "")
-            if delta_text:
-                yield with_raw(
-                    PartDeltaEvent(
-                        index=part(data),
-                        delta_type="text",
-                        text=delta_text,
-                    ),
-                    data,
-                )
-
-        elif evt_type == "response.output_text.done":
-            yield with_raw(PartStopEvent(index=part(data)), data)
-
-        elif evt_type == "response.reasoning_summary_text.delta":
-            delta_text = data.get("delta", "")
-            if delta_text:
-                yield with_raw(
-                    PartDeltaEvent(
-                        index=part(data),
-                        delta_type="reasoning",
-                        text=delta_text,
-                    ),
-                    data,
-                )
-
-        elif evt_type == "response.reasoning_summary_text.done":
-            yield with_raw(PartStopEvent(index=part(data)), data)
-
-        elif evt_type == "response.function_call_arguments.delta":
-            idx = part(data)
-            delta_text = data.get("delta", "")
-            if not delta_text:
-                continue
-            if delta_text.strip() == "":
-                ws_counters[idx] = ws_counters.get(idx, 0) + len(delta_text)
-                if ws_counters[idx] > MAX_WHITESPACE_RUN:
-                    yield with_raw(
-                        ErrorEvent(
-                            error_type="invalid_request_error",
-                            message="Runaway whitespace in tool call arguments",
-                        ),
-                        data,
-                    )
-                    continue
-            else:
-                ws_counters[idx] = 0
-            yield with_raw(PartDeltaEvent(index=idx, delta_type="json", text=delta_text), data)
-
-        elif evt_type in (
-            "response.function_call_arguments.done",
-            "response.output_item.done",
-        ):
-            yield with_raw(PartStopEvent(index=part(data)), data)
-
-        elif evt_type in ("response.completed", "response.incomplete"):
-            resp = data.get("response", {}) or {}
-            usage_data = resp.get("usage")
-            status = resp.get("status") or evt_type.removeprefix("response.")
-            reason = from_responses(
-                status,
-                (resp.get("incomplete_details") or {}).get("reason"),
-                has_tool_calls=saw_tool_call,
-            )
-            if reason is None:
-                yield ErrorEvent(error_type="api_error", message=f"upstream response {status}")
-                continue
-            yield with_raw(
-                MessageDeltaEvent(
-                    stop=StopInfo(reason=reason, raw=status),
-                    usage=usage_rules.from_responses(usage_data)
-                    if isinstance(usage_data, dict)
-                    else None,
-                ),
-                data,
-            )
-            yield MessageStopEvent()
-
-        elif evt_type == "response.failed":
-            err = (data.get("response", {}) or {}).get("error", {}) or {}
-            yield with_raw(
-                ErrorEvent(
-                    error_type=err.get("type", "response_failed"),
-                    message=err.get("message", ""),
-                ),
-                data,
-            )
-
-        elif evt_type == "error":
-            err = data.get("error", {}) or {}
-            yield with_raw(
-                ErrorEvent(
-                    error_type=err.get("type", "error"),
-                    message=err.get("message", ""),
-                ),
-                data,
-            )
+        if isinstance(data, dict):
+            for event in parser.feed(data):
+                yield event
 
 
 def render(
@@ -201,7 +231,36 @@ def _event(payload: dict[str, Any]) -> OutboundEvent:
     return OutboundEvent(payload["type"], payload)
 
 
-_ITEM_PREFIX = {"text": "msg", "tool_call": "fc", "reasoning": "rs"}
+_ITEM_PREFIX = {"text": "msg", "refusal": "msg", "tool_call": "fc", "reasoning": "rs"}
+_DELTA_EVENTS = {
+    "text": "response.output_text.delta",
+    "refusal": "response.refusal.delta",
+    "json": "response.function_call_arguments.delta",
+    "reasoning": "response.reasoning_summary_text.delta",
+}
+
+
+@dataclass(slots=True)
+class _Reasoning:
+    """A reasoning item while it streams: its summary, and the signature for its done event."""
+
+    item_id: str
+    summary: str = ""
+    signature: str = ""
+
+    def item(self) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "type": "reasoning",
+            "id": self.item_id,
+            "summary": [{"type": "summary_text", "text": self.summary}] if self.summary else [],
+        }
+        if self.signature:
+            # The <encrypted>@<id> carrier: the id after the last "@", when there is one.
+            encrypted, at, reasoning_id = self.signature.rpartition("@")
+            item["encrypted_content"] = encrypted if at else self.signature
+            if at and reasoning_id:
+                item["id"] = reasoning_id
+        return item
 
 
 async def render_events(
@@ -216,6 +275,7 @@ async def render_events(
     model = options.requested_model
     response_id = f"resp_{uuid.uuid4().hex}"
     output_index: dict[int, int] = {}
+    reasoning: dict[int, _Reasoning] = {}
 
     async for event in events:
         if isinstance(event, MessageStartEvent):
@@ -234,13 +294,10 @@ async def render_events(
                 }
             )
         elif isinstance(event, PartStartEvent):
-            prefix = _ITEM_PREFIX.get(event.part_type)
-            if prefix is None:
-                continue
             output_index[event.index] = len(output_index)
-            item_id = f"{prefix}_{uuid.uuid4().hex}"
+            item_id = f"{_ITEM_PREFIX[event.part_type]}_{uuid.uuid4().hex}"
             item: dict[str, Any]
-            if event.part_type == "text":
+            if event.part_type in ("text", "refusal"):
                 item = {
                     "type": "message",
                     "id": item_id,
@@ -259,6 +316,7 @@ async def render_events(
                 }
             else:
                 item = {"type": "reasoning", "id": item_id, "summary": []}
+                reasoning[event.index] = _Reasoning(item_id)
             yield _event(
                 {
                     "type": "response.output_item.added",
@@ -267,23 +325,27 @@ async def render_events(
                 }
             )
         elif isinstance(event, PartDeltaEvent):
-            kind = {
-                "text": "response.output_text.delta",
-                "json": "response.function_call_arguments.delta",
-                "reasoning": "response.reasoning_summary_text.delta",
-            }.get(event.delta_type)
-            if kind is not None and event.index in output_index:
-                yield _event(
-                    {"type": kind, "output_index": output_index[event.index], "delta": event.text}
-                )
+            if event.delta_type == "signature":
+                if event.index in reasoning:
+                    reasoning[event.index].signature += event.text
+                continue
+            if event.delta_type == "reasoning" and event.index in reasoning:
+                reasoning[event.index].summary += event.text
+            yield _event(
+                {
+                    "type": _DELTA_EVENTS[event.delta_type],
+                    "output_index": output_index[event.index],
+                    "delta": event.text,
+                }
+            )
         elif isinstance(event, PartStopEvent):
-            if event.index in output_index:
-                yield _event(
-                    {
-                        "type": "response.output_item.done",
-                        "output_index": output_index[event.index],
-                    }
-                )
+            done: dict[str, Any] = {
+                "type": "response.output_item.done",
+                "output_index": output_index[event.index],
+            }
+            if (state := reasoning.pop(event.index, None)) is not None:
+                done["item"] = state.item()
+            yield _event(done)
         elif isinstance(event, MessageDeltaEvent):
             if event.stop is None:
                 continue

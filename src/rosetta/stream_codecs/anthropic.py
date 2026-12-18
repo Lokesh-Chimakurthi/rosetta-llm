@@ -27,13 +27,22 @@ from rosetta.ir.events import (
     PartDeltaEvent,
     PartStartEvent,
     PartStopEvent,
+    PartType,
     PingEvent,
 )
 from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import StopInfo, Usage
 from rosetta.sse import OutboundEvent, encode_sse, sse_events
-from rosetta.stop_reasons import from_anthropic, to_anthropic
+from rosetta.stop_reasons import StopReason, from_anthropic, to_anthropic
 from rosetta.stream_codecs import RenderOptions, encoded
+
+_CLIENT_BLOCKS: dict[str, PartType] = {
+    "text": "text",
+    "thinking": "reasoning",
+    # Its opaque `data` travels as the reasoning part's signature.
+    "redacted_thinking": "reasoning",
+    "tool_use": "tool_call",
+}
 
 
 async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEvent]:
@@ -46,6 +55,7 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
     indices = itertools.count()
     # Upstream block index -> IR part index, while that block is open.
     open_blocks: dict[int, int] = {}
+    ignored_blocks: set[int] = set()
     current_block = -1
     start_usage: dict[str, Any] = {}
 
@@ -68,19 +78,32 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
             block = data.get("content_block", {}) or {}
             current_block = data.get("index", 0)
             btype = block.get("type", "")
-            part_type_map = {"text": "text", "thinking": "reasoning", "tool_use": "tool_call"}
-            open_blocks[current_block] = next(indices)
+            part_type = _CLIENT_BLOCKS.get(btype)
+            if part_type is None:
+                # server_tool_use, web_search_tool_result, mcp_tool_use and the like ran
+                # upstream: the client has nothing to call, so they emit no part.
+                ignored_blocks.add(current_block)
+                continue
+            ignored_blocks.discard(current_block)
+            index = open_blocks[current_block] = next(indices)
             yield with_raw(
                 PartStartEvent(
-                    index=open_blocks[current_block],
-                    part_type=part_type_map.get(btype, btype),
+                    index=index,
+                    part_type=part_type,
                     call_id=block.get("id") if btype == "tool_use" else None,
                     name=block.get("name") if btype == "tool_use" else None,
                 ),
                 block,
             )
+            if btype == "redacted_thinking":
+                yield PartDeltaEvent(
+                    index=index, delta_type="signature", text=str(block.get("data") or "")
+                )
         elif evt == "content_block_delta":
-            idx = open_blocks.get(data.get("index", current_block), UNSTARTED_PART)
+            upstream_index = data.get("index", current_block)
+            if upstream_index in ignored_blocks:
+                continue
+            idx = open_blocks.get(upstream_index, UNSTARTED_PART)
             delta = data.get("delta", {}) or {}
             dtype = delta.get("type", "")
             if dtype == "text_delta":
@@ -98,9 +121,11 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
                     index=idx, delta_type="signature", text=delta.get("signature", "")
                 )
         elif evt == "content_block_stop":
-            yield PartStopEvent(
-                index=open_blocks.pop(data.get("index", current_block), UNSTARTED_PART)
-            )
+            upstream_index = data.get("index", current_block)
+            if upstream_index in ignored_blocks:
+                ignored_blocks.discard(upstream_index)
+                continue
+            yield PartStopEvent(index=open_blocks.pop(upstream_index, UNSTARTED_PART))
         elif evt == "message_delta":
             delta = data.get("delta", {}) or {}
             reported = {k: v for k, v in (data.get("usage") or {}).items() if v is not None}
@@ -138,16 +163,20 @@ PING_EVENT = encode_sse(OutboundEvent("ping", {"type": "ping"}))
 
 _DELTA_TYPE_MAP = {
     "text": "text_delta",
+    # Anthropic has no refusal content: a refusal is text, and the stop says refusal.
+    "refusal": "text_delta",
     "json": "input_json_delta",
     "reasoning": "thinking_delta",
-    "signature": "signature_delta",
 }
 
 
-def _message_delta_payload(event: MessageDeltaEvent) -> dict[str, Any]:
+def _message_delta_payload(event: MessageDeltaEvent, *, refused: bool) -> dict[str, Any]:
     delta_data: dict[str, Any] = {}
     if event.stop:
-        delta_data["stop_reason"] = to_anthropic(event.stop.reason)
+        reason = event.stop.reason
+        if refused and reason is StopReason.END_TURN:
+            reason = StopReason.REFUSAL
+        delta_data["stop_reason"] = to_anthropic(reason)
         delta_data["stop_sequence"] = event.stop.stop_sequence
     # An upstream that reported no usage still gets the counts Anthropic clients read.
     usage = usage_rules.to_anthropic(event.usage or Usage())
@@ -171,6 +200,8 @@ async def render_events(
     """
     wire_index: dict[int, int] = {}
     next_wire_index = 0
+    signatures: dict[int, str] = {}
+    refused = False
 
     async for event in events:
         if isinstance(event, MessageStartEvent):
@@ -198,7 +229,7 @@ async def render_events(
                 },
             )
         elif isinstance(event, PartStartEvent):
-            block: dict[str, Any] = {}
+            block: dict[str, Any]
             if event.part_type == "tool_call":
                 block = {
                     "type": "tool_use",
@@ -208,10 +239,9 @@ async def render_events(
                 }
             elif event.part_type == "reasoning":
                 block = {"type": "thinking", "thinking": "", "signature": ""}
-            elif event.part_type == "text":
-                block = {"type": "text", "text": ""}
             else:
-                block = {"type": event.part_type}
+                block = {"type": "text", "text": ""}
+            refused = refused or event.part_type == "refusal"
             wire_index[event.index] = next_wire_index
             next_wire_index += 1
             yield OutboundEvent(
@@ -223,27 +253,38 @@ async def render_events(
                 },
             )
         elif isinstance(event, PartDeltaEvent):
-            dt = _DELTA_TYPE_MAP.get(event.delta_type, "text_delta")
+            if event.delta_type == "signature":
+                signatures[event.index] = signatures.get(event.index, "") + event.text
+                continue
+            dt = _DELTA_TYPE_MAP[event.delta_type]
             delta: dict[str, Any] = {"type": dt}
             if dt == "text_delta":
                 delta["text"] = event.text
             elif dt == "input_json_delta":
                 delta["partial_json"] = event.text
-            elif dt == "thinking_delta":
+            else:
                 delta["thinking"] = event.text
-            elif dt == "signature_delta":
-                delta["signature"] = event.text
             yield OutboundEvent(
                 "content_block_delta",
                 {"type": "content_block_delta", "index": wire_index[event.index], "delta": delta},
             )
         elif isinstance(event, PartStopEvent):
+            index = wire_index.pop(event.index)
+            # Anthropic sends a block's signature as its last delta, right before the stop.
+            if (signature := signatures.pop(event.index, None)) is not None:
+                yield OutboundEvent(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "signature_delta", "signature": signature},
+                    },
+                )
             yield OutboundEvent(
-                "content_block_stop",
-                {"type": "content_block_stop", "index": wire_index.pop(event.index)},
+                "content_block_stop", {"type": "content_block_stop", "index": index}
             )
         elif isinstance(event, MessageDeltaEvent):
-            yield OutboundEvent("message_delta", _message_delta_payload(event))
+            yield OutboundEvent("message_delta", _message_delta_payload(event, refused=refused))
         elif isinstance(event, MessageStopEvent):
             yield OutboundEvent("message_stop", {"type": "message_stop"})
         elif isinstance(event, PingEvent):

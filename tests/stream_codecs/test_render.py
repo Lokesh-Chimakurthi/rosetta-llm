@@ -21,6 +21,7 @@ from rosetta.ir.response import StopInfo
 from rosetta.sse import OutboundEvent
 from rosetta.stop_reasons import StopReason
 from rosetta.stream_codecs import RenderOptions
+from rosetta.stream_codecs import anthropic as ac_stream
 from rosetta.stream_codecs import openai_chat as oc_stream
 from rosetta.stream_codecs import openai_responses as or_stream
 
@@ -123,3 +124,72 @@ async def test_responses_terminal_follows_the_stop_reason(
     assert end["type"] == terminal
     assert end["response"]["status"] == terminal.removeprefix("response.")
     assert end["response"].get("incomplete_details") == details
+
+
+def _reasoning_with_signature(signature: str, *, early: bool) -> list[CanonicalStreamEvent]:
+    sig = PartDeltaEvent(index=0, delta_type="signature", text=signature)
+    think = PartDeltaEvent(index=0, delta_type="reasoning", text="hmm")
+    return [
+        MessageStartEvent(),
+        PartStartEvent(index=0, part_type="reasoning"),
+        *([sig, think] if early else [think, sig]),
+        PartStopEvent(index=0),
+        MessageDeltaEvent(stop=StopInfo(reason=StopReason.END_TURN, raw="stop")),
+        MessageStopEvent(),
+    ]
+
+
+async def test_anthropic_signature_is_the_last_delta_before_its_block_stops() -> None:
+    out = _payloads(
+        await _collect(ac_stream.render_events, _reasoning_with_signature("sig-1", early=True))
+    )
+    block = [e for e in out if e["type"].startswith("content_block")]
+    assert [(e["type"], e.get("delta", {}).get("type")) for e in block] == [
+        ("content_block_start", None),
+        ("content_block_delta", "thinking_delta"),
+        ("content_block_delta", "signature_delta"),
+        ("content_block_stop", None),
+    ]
+    assert block[2]["delta"]["signature"] == "sig-1"
+
+
+@pytest.mark.parametrize(
+    ("signature", "encrypted", "item_id"),
+    [("gAAAenc@rs_upstream", "gAAAenc", "rs_upstream"), ("ErUBCkYIBRgC", "ErUBCkYIBRgC", None)],
+    ids=["responses-carrier", "anthropic-signature"],
+)
+async def test_responses_reasoning_item_done_carries_the_signature(
+    signature: str, encrypted: str, item_id: str | None
+) -> None:
+    out = _payloads(
+        await _collect(or_stream.render_events, _reasoning_with_signature(signature, early=False))
+    )
+    added = next(e for e in out if e["type"] == "response.output_item.added")
+    done = next(e for e in out if e["type"] == "response.output_item.done")
+    assert done["item"] == {
+        "type": "reasoning",
+        "id": item_id or added["item"]["id"],
+        "summary": [{"type": "summary_text", "text": "hmm"}],
+        "encrypted_content": encrypted,
+    }
+
+
+async def test_anthropic_refusal_part_is_text_with_stop_refusal() -> None:
+    events: list[CanonicalStreamEvent] = [
+        MessageStartEvent(),
+        PartStartEvent(index=0, part_type="refusal"),
+        PartDeltaEvent(index=0, delta_type="refusal", text="No."),
+        PartStopEvent(index=0),
+        MessageDeltaEvent(stop=StopInfo(reason=StopReason.END_TURN, raw="completed")),
+        MessageStopEvent(),
+    ]
+    out = _payloads(await _collect(ac_stream.render_events, events))
+    assert [e["content_block"] for e in out if e["type"] == "content_block_start"] == [
+        {"type": "text", "text": ""}
+    ]
+    assert [e["delta"] for e in out if e["type"] == "content_block_delta"] == [
+        {"type": "text_delta", "text": "No."}
+    ]
+    assert (
+        next(e for e in out if e["type"] == "message_delta")["delta"]["stop_reason"] == "refusal"
+    )

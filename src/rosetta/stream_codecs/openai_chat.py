@@ -6,7 +6,7 @@ import itertools
 import time
 import uuid
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal
 
 import orjson
 
@@ -85,10 +85,12 @@ async def parse(chunks: AsyncIterator[bytes]) -> AsyncIterator[CanonicalStreamEv
         choice = choices[0]
         delta = choice.get("delta") or {}
 
-        for kind, text in (
+        flows: tuple[tuple[Literal["reasoning", "text", "refusal"], object], ...] = (
             ("reasoning", delta.get("reasoning_content") or delta.get("reasoning")),
             ("text", delta.get("content")),
-        ):
+            ("refusal", delta.get("refusal")),
+        )
+        for kind, text in flows:
             if not text:
                 continue
             if flowing is None or flowing[0] != kind:
@@ -208,6 +210,8 @@ async def render_events(
                 yield delta_chunk({"tool_calls": [call]})
             elif event.delta_type == "reasoning":
                 yield delta_chunk(with_role({"reasoning_content": event.text}))
+            elif event.delta_type == "refusal":
+                yield delta_chunk(with_role({"refusal": event.text}))
         elif isinstance(event, MessageDeltaEvent):
             if event.usage is not None:
                 usage = event.usage

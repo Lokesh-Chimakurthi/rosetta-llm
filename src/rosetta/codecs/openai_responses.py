@@ -32,7 +32,7 @@ from rosetta.ir.request import (
     ToolCallPart,
     ToolResultPart,
 )
-from rosetta.ir.response import CanonicalResponse, StopInfo
+from rosetta.ir.response import CanonicalResponse
 from rosetta.stop_reasons import from_responses, to_responses
 
 _REQUEST_TOP_LEVEL_KEYS = frozenset(
@@ -518,12 +518,12 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
 
     status = payload.get("status", "completed") or "completed"
     incomplete_reason = (payload.get("incomplete_details") or {}).get("reason")
-    reason = from_responses(
+    stop = from_responses(
         status,
         incomplete_reason,
         has_tool_calls=any(isinstance(p, ToolCallPart) for m in output_messages for p in m.parts),
     )
-    if reason is None:
+    if stop is None:
         error = payload.get("error")
         fields = error if isinstance(error, dict) else {}
         raise UpstreamFailed(
@@ -538,7 +538,7 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
             id=payload.get("id", ""),
             model=payload.get("model", ""),
             output_messages=output_messages,
-            stop=StopInfo(reason=reason, raw=status),
+            stop=stop,
             usage=usage_rules.from_responses(usage_data if isinstance(usage_data, dict) else {}),
         ),
         payload,

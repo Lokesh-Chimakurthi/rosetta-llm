@@ -26,7 +26,7 @@ from rosetta.ir.events import (
     PartStopEvent,
 )
 from rosetta.ir.helpers import with_raw
-from rosetta.ir.response import StopInfo, Usage
+from rosetta.ir.response import Usage
 from rosetta.sse import OutboundEvent, sse_events
 from rosetta.stop_reasons import from_responses, to_responses
 from rosetta.stream_codecs import RenderOptions, encoded
@@ -172,16 +172,16 @@ class _Parser:
     def _terminal(self, data: dict[str, Any]) -> list[CanonicalStreamEvent]:
         resp = data.get("response") or {}
         status = resp.get("status") or data["type"].removeprefix("response.")
-        reason = from_responses(
+        stop = from_responses(
             status,
             (resp.get("incomplete_details") or {}).get("reason"),
             has_tool_calls=self._saw_tool_call,
         )
-        if reason is None:
+        if stop is None:
             return [ErrorEvent(status=502, message=f"upstream response {status}")]
         usage = resp.get("usage")
         delta = MessageDeltaEvent(
-            stop=StopInfo(reason=reason, raw=status),
+            stop=stop,
             usage=usage_rules.from_responses(usage) if isinstance(usage, dict) else None,
         )
         return [with_raw(delta, data), MessageStopEvent()]

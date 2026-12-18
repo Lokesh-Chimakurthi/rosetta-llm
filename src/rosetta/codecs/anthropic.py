@@ -32,7 +32,7 @@ from rosetta.ir.request import (
     ToolCallPart,
     ToolResultPart,
 )
-from rosetta.ir.response import CanonicalResponse, StopInfo
+from rosetta.ir.response import CanonicalResponse
 from rosetta.stop_reasons import from_anthropic, to_anthropic
 
 # Anthropic requires max_tokens. `Route.request_body` adds this below the
@@ -447,11 +447,7 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
             id=payload.get("id", ""),
             model=payload.get("model", ""),
             output_messages=output_messages,
-            stop=StopInfo(
-                reason=from_anthropic(stop_reason),
-                raw=stop_reason,
-                stop_sequence=payload.get("stop_sequence"),
-            ),
+            stop=from_anthropic(stop_reason, stop_sequence=payload.get("stop_sequence")),
             usage=usage_rules.from_anthropic(usage_data),
         ),
         payload,

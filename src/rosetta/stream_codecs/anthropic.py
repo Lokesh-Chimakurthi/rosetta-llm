@@ -26,7 +26,7 @@ from rosetta.ir.events import (
     PingEvent,
 )
 from rosetta.ir.helpers import with_raw
-from rosetta.ir.response import StopInfo, Usage
+from rosetta.ir.response import Usage
 from rosetta.sse import OutboundEvent, sse_events
 from rosetta.stop_reasons import StopReason, from_anthropic, to_anthropic
 from rosetta.stream_codecs import RenderOptions, encoded
@@ -128,11 +128,7 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
                 reported = {k: v for k, v in (data.get("usage") or {}).items() if v is not None}
                 stop_reason = delta.get("stop_reason")
                 stop = (
-                    StopInfo(
-                        reason=from_anthropic(stop_reason),
-                        raw=stop_reason,
-                        stop_sequence=delta.get("stop_sequence"),
-                    )
+                    from_anthropic(stop_reason, stop_sequence=delta.get("stop_sequence"))
                     if isinstance(stop_reason, str) and stop_reason
                     else None
                 )

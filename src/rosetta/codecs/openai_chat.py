@@ -24,7 +24,7 @@ from rosetta.ir.request import (
     ToolCallPart,
     ToolResultPart,
 )
-from rosetta.ir.response import CanonicalResponse, StopInfo
+from rosetta.ir.response import CanonicalResponse
 from rosetta.stop_reasons import from_chat, to_chat
 
 _REQUEST_TOP_LEVEL_KEYS = frozenset(
@@ -464,9 +464,7 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
             id=payload.get("id", ""),
             model=payload.get("model", ""),
             output_messages=output_messages,
-            stop=StopInfo(
-                reason=from_chat(finish, has_tool_calls=bool(msg.get("tool_calls"))), raw=finish
-            ),
+            stop=from_chat(finish, has_tool_calls=bool(msg.get("tool_calls"))),
             usage=usage_rules.from_chat(usage_data if isinstance(usage_data, dict) else {}),
         ),
         payload,

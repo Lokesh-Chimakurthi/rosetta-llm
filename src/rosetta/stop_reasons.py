@@ -10,8 +10,9 @@ Chat's `finish_reason`, and the Responses status and `incomplete_details`
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import assert_never
 
-from rosetta.observability import request_log
+from pydantic import BaseModel
 
 
 class StopReason(StrEnum):
@@ -25,6 +26,19 @@ class StopReason(StrEnum):
     MODEL_CONTEXT_WINDOW_EXCEEDED = "model_context_window_exceeded"
 
 
+class StopInfo(BaseModel):
+    """Why the response ended: the IR reason, and the value the upstream sent.
+
+    `unrecognized`: `raw` is not in this module's vocabulary, so `reason` is a
+    default; the pipeline logs such a value at any level.
+    """
+
+    reason: StopReason
+    raw: str = ""
+    stop_sequence: str | None = None
+    unrecognized: bool = False
+
+
 _BY_VALUE = {r.value: r for r in StopReason}
 
 _FROM_CHAT = {
@@ -35,22 +49,18 @@ _FROM_CHAT = {
 }
 
 
-def _unrecognized(raw: str | None) -> None:
-    # Visible at any log level, so an upstream's new vocabulary is noticed.
-    if raw:
-        request_log().upstream_stop_reason = raw
-
-
-def from_anthropic(raw: str | None) -> StopReason:
+def from_anthropic(raw: str | None, *, stop_sequence: str | None = None) -> StopInfo:
     """Anthropic's `stop_reason`; an unknown value is end_turn."""
     reason = _BY_VALUE.get(raw or "")
-    if reason is None:
-        _unrecognized(raw)
-        return StopReason.END_TURN
-    return reason
+    return StopInfo(
+        reason=reason or StopReason.END_TURN,
+        raw=raw or "",
+        stop_sequence=stop_sequence,
+        unrecognized=reason is None and bool(raw),
+    )
 
 
-def from_chat(finish_reason: str | None, *, has_tool_calls: bool) -> StopReason:
+def from_chat(finish_reason: str | None, *, has_tool_calls: bool) -> StopInfo:
     """Chat's `finish_reason`.
 
     `stop` and an unknown value mean tool_use when the reply holds tool calls
@@ -58,19 +68,19 @@ def from_chat(finish_reason: str | None, *, has_tool_calls: bool) -> StopReason:
     An Anthropic stop reason in its place, as LiteLLM relays from Bedrock
     (`max_tokens`), keeps its meaning.
     """
-    if finish_reason in _FROM_CHAT:
-        return _FROM_CHAT[finish_reason]
-    if finish_reason != "stop" and (reason := _BY_VALUE.get(finish_reason or "")) is not None:
-        return reason
-    if finish_reason != "stop":
-        _unrecognized(finish_reason)
-    return StopReason.TOOL_USE if has_tool_calls else StopReason.END_TURN
+    raw = finish_reason or ""
+    if raw in _FROM_CHAT:
+        return StopInfo(reason=_FROM_CHAT[raw], raw=raw)
+    if raw != "stop" and (reason := _BY_VALUE.get(raw)) is not None:
+        return StopInfo(reason=reason, raw=raw)
+    default = StopReason.TOOL_USE if has_tool_calls else StopReason.END_TURN
+    return StopInfo(reason=default, raw=raw, unrecognized=raw not in ("", "stop"))
 
 
 def from_responses(
     status: str, incomplete_reason: str | None, *, has_tool_calls: bool
-) -> StopReason | None:
-    """A Responses `status` and `incomplete_details.reason`.
+) -> StopInfo | None:
+    """A Responses `status` and `incomplete_details.reason`; `raw` is the reason when given.
 
     None means the response failed or was cancelled: the caller reports an
     error instead of a stop reason.
@@ -78,38 +88,60 @@ def from_responses(
     if status in ("failed", "cancelled"):
         return None
     if status == "incomplete":
-        if incomplete_reason == "content_filter":
-            return StopReason.REFUSAL
-        if incomplete_reason != "max_output_tokens":
-            _unrecognized(incomplete_reason)
-        return StopReason.MAX_TOKENS
-    if status != "completed":
-        _unrecognized(status)
-    return StopReason.TOOL_USE if has_tool_calls else StopReason.END_TURN
+        reason = (
+            StopReason.REFUSAL if incomplete_reason == "content_filter" else StopReason.MAX_TOKENS
+        )
+        return StopInfo(
+            reason=reason,
+            raw=incomplete_reason or status,
+            unrecognized=incomplete_reason
+            not in (None, "", "content_filter", "max_output_tokens"),
+        )
+    default = StopReason.TOOL_USE if has_tool_calls else StopReason.END_TURN
+    return StopInfo(reason=default, raw=status, unrecognized=status != "completed")
 
 
 def to_anthropic(reason: StopReason) -> str:
     return reason.value
 
 
-_TO_CHAT = {
-    StopReason.END_TURN: "stop",
-    StopReason.STOP_SEQUENCE: "stop",
-    StopReason.PAUSE_TURN: "stop",
-    StopReason.COMPACTION: "stop",
-    StopReason.MAX_TOKENS: "length",
-    StopReason.MODEL_CONTEXT_WINDOW_EXCEEDED: "length",
-    StopReason.TOOL_USE: "tool_calls",
-    StopReason.REFUSAL: "content_filter",
-}
-
-
 def to_chat(reason: StopReason) -> str:
-    return _TO_CHAT[reason]
+    match reason:
+        case (
+            StopReason.END_TURN
+            | StopReason.STOP_SEQUENCE
+            | StopReason.PAUSE_TURN
+            | StopReason.COMPACTION
+        ):
+            return "stop"
+        case StopReason.MAX_TOKENS | StopReason.MODEL_CONTEXT_WINDOW_EXCEEDED:
+            return "length"
+        case StopReason.TOOL_USE:
+            return "tool_calls"
+        case StopReason.REFUSAL:
+            return "content_filter"
+        case _:
+            assert_never(reason)
 
 
 def to_responses(reason: StopReason) -> tuple[str, str | None]:
-    """The Responses `status` and `incomplete_details.reason` (None when complete)."""
-    if reason in (StopReason.MAX_TOKENS, StopReason.MODEL_CONTEXT_WINDOW_EXCEEDED):
-        return "incomplete", "max_output_tokens"
-    return "completed", None
+    """The Responses `status` and `incomplete_details.reason` (None when complete).
+
+    A refusal is a content filter's cut, Responses' `incomplete` with
+    `content_filter`: the inverse of `from_responses`.
+    """
+    match reason:
+        case StopReason.MAX_TOKENS | StopReason.MODEL_CONTEXT_WINDOW_EXCEEDED:
+            return "incomplete", "max_output_tokens"
+        case StopReason.REFUSAL:
+            return "incomplete", "content_filter"
+        case (
+            StopReason.END_TURN
+            | StopReason.STOP_SEQUENCE
+            | StopReason.PAUSE_TURN
+            | StopReason.COMPACTION
+            | StopReason.TOOL_USE
+        ):
+            return "completed", None
+        case _:
+            assert_never(reason)

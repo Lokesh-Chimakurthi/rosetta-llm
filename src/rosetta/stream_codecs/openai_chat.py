@@ -24,7 +24,7 @@ from rosetta.ir.events import (
     PartStopEvent,
 )
 from rosetta.ir.helpers import with_raw
-from rosetta.ir.response import StopInfo, Usage
+from rosetta.ir.response import Usage
 from rosetta.sse import OutboundEvent, sse_events
 from rosetta.stop_reasons import from_chat, to_chat
 from rosetta.stream_codecs import RenderOptions, encoded
@@ -173,11 +173,7 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
                 for index in tools.values():
                     yield PartStopEvent(index=index)
                 tools.clear()
-                yield MessageDeltaEvent(
-                    stop=StopInfo(
-                        reason=from_chat(finish, has_tool_calls=saw_tool_call), raw=finish
-                    )
-                )
+                yield MessageDeltaEvent(stop=from_chat(finish, has_tool_calls=saw_tool_call))
 
 
 def render(

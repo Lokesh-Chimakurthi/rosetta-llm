@@ -15,8 +15,8 @@ from rosetta.ir.events import (
     PartStopEvent,
     PingEvent,
 )
-from rosetta.ir.response import StopInfo, Usage
-from rosetta.stop_reasons import StopReason
+from rosetta.ir.response import Usage
+from rosetta.stop_reasons import StopInfo, StopReason
 from rosetta.stream_codecs.terminal import ensure_terminal
 
 _END = StopInfo(reason=StopReason("end_turn"), raw="end_turn")

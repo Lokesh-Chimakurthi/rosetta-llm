@@ -17,9 +17,8 @@ from rosetta.ir.events import (
     PartStartEvent,
     PartStopEvent,
 )
-from rosetta.ir.response import StopInfo
 from rosetta.sse import OutboundEvent
-from rosetta.stop_reasons import StopReason
+from rosetta.stop_reasons import StopInfo, StopReason
 from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs import anthropic as ac_stream
 from rosetta.stream_codecs import openai_chat as oc_stream

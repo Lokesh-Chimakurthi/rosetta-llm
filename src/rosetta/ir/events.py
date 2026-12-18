@@ -6,7 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, PrivateAttr
 
-from rosetta.ir.response import StopInfo, Usage
+from rosetta.ir.response import Usage
+from rosetta.stop_reasons import StopInfo
 
 # The index a parser gives a delta or stop whose part never started (or already
 # stopped); no part has it, so `ensure_terminal` drops the event and counts it.

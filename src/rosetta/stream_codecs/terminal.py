@@ -21,8 +21,9 @@ from rosetta.ir.events import (
     PartStopEvent,
     PingEvent,
 )
-from rosetta.ir.response import StopInfo, Usage
+from rosetta.ir.response import Usage
 from rosetta.observability import request_log
+from rosetta.stop_reasons import StopInfo
 
 INCOMPLETE_MESSAGE = "upstream stream ended before completion"
 

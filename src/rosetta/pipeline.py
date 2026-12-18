@@ -57,10 +57,11 @@ from rosetta.errors import (
 )
 from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
 from rosetta.ir.events import MessageDeltaEvent
-from rosetta.ir.response import StopInfo, Usage
+from rosetta.ir.response import Usage
 from rosetta.observability import RequestLog, log_translation_failed, request_log
 from rosetta.routes.health import record_provider_status
 from rosetta.routing import ModelNotFound, Route, resolve_model
+from rosetta.stop_reasons import StopInfo
 from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs.keepalive import keepalive
 from rosetta.stream_codecs.runaway import abort_runaway_whitespace
@@ -349,24 +350,27 @@ def _wants_usage(inbound_format: Format, payload: Mapping[str, Any]) -> bool:
     return isinstance(options, dict) and options.get("include_usage") is True
 
 
-def _record_usage(rec: RequestLog, usage: Usage, stop: StopInfo | None) -> None:
-    rec.input_tokens = usage.input_tokens
-    rec.output_tokens = usage.output_tokens
+def _record_outcome(rec: RequestLog, usage: Usage | None, stop: StopInfo | None) -> None:
+    """Usage and stop reason on the request log; the one writer of `upstream_stop_reason`."""
     if stop is not None:
         rec.stop_reason = stop.reason
+        if stop.raw and (stop.unrecognized or rec.debug):
+            rec.upstream_stop_reason = stop.raw
+    if usage is None:
+        return
+    rec.input_tokens = usage.input_tokens
+    rec.output_tokens = usage.output_tokens
     if rec.debug:
         rec.cache_read_tokens = usage.cache_read_input_tokens
         rec.cache_creation_tokens = usage.cache_creation_input_tokens
         rec.reasoning_tokens = usage.reasoning_tokens
-        if stop is not None and stop.raw:
-            rec.upstream_stop_reason = stop.raw
 
 
 async def _usage_tap(events: AsyncGenerator[Any], rec: RequestLog) -> AsyncGenerator[Any]:
     async with aclosing(events) as source:
         async for event in source:
-            if isinstance(event, MessageDeltaEvent) and event.usage is not None:
-                _record_usage(rec, event.usage, event.stop)
+            if isinstance(event, MessageDeltaEvent):
+                _record_outcome(rec, event.usage, event.stop)
             yield event
 
 
@@ -514,7 +518,7 @@ async def _translate(
     except Exception as e:  # noqa: BLE001 - any codec failure on upstream output becomes a 502; logged
         log_translation_failed("response", e)
         return error_response(inbound_format, 502, RESPONSE_UNTRANSLATABLE, headers=view)
-    _record_usage(request_log(), ir_resp.usage, ir_resp.stop)
+    _record_outcome(request_log(), ir_resp.usage, ir_resp.stop)
     if review is not None:
         out = await review.stamp_message(out)
     return json_response(out, headers=view)

@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Any, Literal, assert_never
+from typing import Any, assert_never
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
 from rosetta.codecs import reasoning_carrier, response_format
+from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import responses_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
 from rosetta.errors import upstream_error_status
@@ -35,6 +36,7 @@ from rosetta.ir.request import (
     TextPart,
     Tool,
     ToolCallPart,
+    ToolChoice,
     ToolResultPart,
     UrlSource,
 )
@@ -263,21 +265,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
                 continue
             messages.append(_parse_input_item(item))
 
-    tools: list[Tool] = []
-    for t in payload.get("tools") or []:
-        if not isinstance(t, dict):
-            continue
-        ttype = t.get("type", "function")
-        kind: Literal["function", "hosted"] = "function" if ttype == "function" else "hosted"
-        tools.append(
-            Tool(
-                name=t.get("name", "") or ttype,
-                description=t.get("description", ""),
-                input_schema=t.get("parameters", {}) or {},
-                kind=kind,
-                strict=bool(t.get("strict", False)),
-            )
-        )
+    tools = [_parse_tool(t) for t in payload.get("tools") or [] if isinstance(t, dict)]
 
     reasoning = ReasoningConfig()
     reasoning_data = payload.get("reasoning")
@@ -301,7 +289,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         messages=messages,
         system=instructions if isinstance(instructions, str) and instructions else None,
         tools=tools,
-        tool_choice=payload.get("tool_choice", "auto"),
+        tool_choice=_parse_tool_choice(payload.get("tool_choice")),
         max_output_tokens=payload.get("max_output_tokens"),
         sampling=SamplingConfig(
             temperature=payload.get("temperature"),
@@ -389,22 +377,7 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         if message_content:
             body["input"].append(_message_item(msg.role, message_content))
 
-    if ir.tools:
-        body["tools"] = [
-            {
-                "type": "function",
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.input_schema or {"type": "object", "properties": {}},
-                "strict": t.strict,
-            }
-            for t in ir.tools
-        ]
-        body["tool_choice"] = _render_tool_choice(ir.tool_choice)
-        if ir.parallel_tool_calls is not None:
-            body["parallel_tool_calls"] = ir.parallel_tool_calls
-    elif ir.parallel_tool_calls is not None:
-        target.drop("parallel_tool_calls")
+    body.update(_render_tools(ir, target))
 
     if ir.max_output_tokens:
         body["max_output_tokens"] = ir.max_output_tokens
@@ -452,21 +425,88 @@ def _message_item(role: str, content: list[dict[str, Any]]) -> dict[str, Any]:
     return {"type": "message", "role": role, "content": content}
 
 
-def _render_tool_choice(tool_choice: Any) -> Any:
-    if isinstance(tool_choice, dict):
-        if tool_choice.get("type") == "function" and "function" in tool_choice:
-            return tool_choice
-        if "name" in tool_choice:
-            return {"type": "function", "name": tool_choice["name"]}
-        if tool_choice.get("type") in ("auto", "required", "none"):
-            return tool_choice["type"]
-    if tool_choice == "auto":
-        return "auto"
-    if tool_choice in ("any", "required"):
-        return "required"
-    if tool_choice == "none":
-        return "none"
-    return tool_choice
+_FUNCTION_FIELDS = ("type", "name", "description", "parameters", "strict")
+_WEB_SEARCH_FIELDS = ("type", "filters", "user_location")
+
+
+def _parse_tool(tool: dict[str, Any]) -> Tool:
+    tool_type = tool.get("type") or "function"
+    if tool_type == "function":
+        return Tool(
+            name=tool.get("name", ""),
+            description=tool.get("description") or "",
+            input_schema=tool.get("parameters") or {},
+            strict=tool.get("strict"),
+            untranslated=tool_rules.unknown_fields(tool, _FUNCTION_FIELDS),
+        )
+    return Tool(
+        name=tool_rules.hosted_name(tool_type, tool.get("name")),
+        hosted_type=tool_type,
+        web_search=tool_rules.web_search(tool_type, tool, tool.get("filters") or {}),
+        untranslated=tool_rules.unknown_fields(tool, _WEB_SEARCH_FIELDS),
+    )
+
+
+def _parse_tool_choice(value: object) -> ToolChoice | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return ToolChoice(mode=tool_rules.mode(value))
+    if value.get("type") == "allowed_tools":
+        names = (_choice_name(tool) for tool in value.get("tools") or [])
+        return ToolChoice(mode=tool_rules.mode(value.get("mode")), allowed=tuple(names))
+    return ToolChoice(mode="tool", name=_choice_name(value))
+
+
+def _choice_name(entry: dict[str, Any]) -> str:
+    """The tool a `{type, name}` or hosted `{type}` reference names."""
+    return tool_rules.hosted_name(str(entry.get("type") or ""), entry.get("name"))
+
+
+def _render_tools(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
+    tools, choice = tool_rules.selected(ir, target, searches=True)
+    if not tools:
+        return {}
+    body: dict[str, Any] = {"tools": [_render_tool(t, target) for t in tools]}
+    if choice is not None:
+        hosted = {t.name for t in tools if t.hosted_type is not None}
+        body["tool_choice"] = _render_tool_choice(choice, hosted)
+    if ir.parallel_tool_calls is not None:
+        body["parallel_tool_calls"] = ir.parallel_tool_calls
+    return body
+
+
+def _render_tool(tool: Tool, target: RenderTarget) -> dict[str, Any]:
+    if tool.web_search is not None:
+        body: dict[str, Any] = {"type": tool_rules.WEB_SEARCH}
+        if tool.web_search.allowed_domains:
+            body["filters"] = {"allowed_domains": tool.web_search.allowed_domains}
+        if tool.web_search.blocked_domains:
+            target.drop("tool_field:blocked_domains")
+        if tool.web_search.user_location:
+            body["user_location"] = tool.web_search.user_location
+        return body
+    return {
+        "type": "function",
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": tool.input_schema or {"type": "object", "properties": {}},
+        # Always sent: Responses enforces the schema when the field is absent,
+        # where Chat and Anthropic do not.
+        "strict": bool(tool.strict),
+    }
+
+
+def _render_tool_choice(choice: ToolChoice, hosted: set[str]) -> str | dict[str, Any]:
+    def reference(name: str | None) -> dict[str, Any]:
+        return {"type": name} if name in hosted else {"type": "function", "name": name}
+
+    if choice.mode == "tool":
+        return reference(choice.name)
+    if choice.allowed is None:
+        return choice.mode
+    tools = [reference(name) for name in choice.allowed]
+    return {"type": "allowed_tools", "mode": choice.mode, "tools": tools}
 
 
 def parse_response(payload: dict[str, Any]) -> CanonicalResponse:

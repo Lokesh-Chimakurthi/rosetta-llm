@@ -10,6 +10,7 @@ from typing import Any, assert_never
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
 from rosetta.codecs import response_format
+from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import chat_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
 from rosetta.ir.request import (
@@ -30,6 +31,7 @@ from rosetta.ir.request import (
     TextPart,
     Tool,
     ToolCallPart,
+    ToolChoice,
     ToolResultPart,
 )
 from rosetta.ir.response import CanonicalResponse
@@ -205,27 +207,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         # user (default)
         messages.append(Message(role="user", parts=_parse_content(content)))
 
-    tools: list[Tool] = []
-    for t in payload.get("tools") or []:
-        if not isinstance(t, dict):
-            continue
-        func = t.get("function", {}) or {}
-        params: dict[str, Any] = func.get("parameters") or {}
-        if (
-            isinstance(params, dict)
-            and params.get("type") == "object"
-            and "properties" not in params
-        ):
-            params = {**params, "properties": {}}
-        tools.append(
-            Tool(
-                name=func.get("name", ""),
-                description=func.get("description", ""),
-                input_schema=params,
-                strict=bool(t.get("strict", func.get("strict", False))),
-                cache_control=CacheControl.from_wire(t.get("cache_control")),
-            )
-        )
+    tools = [_parse_tool(t) for t in payload.get("tools") or [] if isinstance(t, dict)]
 
     reasoning = ReasoningConfig()
     effort = payload.get("reasoning_effort")
@@ -247,7 +229,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         messages=messages,
         system="\n\n".join(system_texts) if system_texts else None,
         tools=tools,
-        tool_choice=payload.get("tool_choice", "auto"),
+        tool_choice=_parse_tool_choice(payload.get("tool_choice")),
         max_output_tokens=payload.get("max_tokens") or payload.get("max_completion_tokens"),
         sampling=SamplingConfig(
             temperature=payload.get("temperature"),
@@ -374,27 +356,7 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
             else:
                 body["messages"].append({"role": "user", "content": content_parts})
 
-    if ir.tools:
-        body["tools"] = [
-            _cached(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.input_schema or {"type": "object", "properties": {}},
-                        **({"strict": True} if t.strict else {}),
-                    },
-                },
-                t.cache_control,
-            )
-            for t in ir.tools
-        ]
-        body["tool_choice"] = _render_tool_choice(ir.tool_choice)
-        if ir.parallel_tool_calls is not None:
-            body["parallel_tool_calls"] = ir.parallel_tool_calls
-    elif ir.parallel_tool_calls is not None:
-        target.drop("parallel_tool_calls")
+    body.update(_render_tools(ir, target))
 
     if ir.max_output_tokens:
         body["max_tokens"] = ir.max_output_tokens
@@ -452,22 +414,82 @@ def _render_tool_message(part: ToolResultPart, target: RenderTarget) -> dict[str
     return message
 
 
-def _render_tool_choice(tool_choice: Any) -> Any:
-    if isinstance(tool_choice, dict):
-        if tool_choice.get("type") == "function" and "function" in tool_choice:
-            return tool_choice
-        if "name" in tool_choice:
-            return {"type": "function", "function": {"name": tool_choice["name"]}}
-        if tool_choice.get("type") in ("auto", "any", "none", "required"):
-            return _render_tool_choice(tool_choice["type"])
-        return tool_choice
-    if tool_choice == "auto":
-        return "auto"
-    if tool_choice in ("any", "required"):
-        return "required"
-    if tool_choice == "none":
-        return "none"
-    return tool_choice
+def _parse_tool(tool: dict[str, Any]) -> Tool:
+    cc = CacheControl.from_wire(tool.get("cache_control"))
+    tool_type = tool.get("type") or "function"
+    fields = tool.get(tool_type) or {}
+    if tool_type != "function":
+        return Tool(
+            name=tool_rules.hosted_name(tool_type, fields.get("name")),
+            hosted_type=tool_type,
+            cache_control=cc,
+        )
+    parameters: dict[str, Any] = fields.get("parameters") or {}
+    if parameters.get("type") == "object" and "properties" not in parameters:
+        parameters = {**parameters, "properties": {}}
+    return Tool(
+        name=fields.get("name", ""),
+        description=fields.get("description") or "",
+        input_schema=parameters,
+        # Some clients put `strict` beside `function` instead of inside it.
+        strict=tool.get("strict", fields.get("strict")),
+        cache_control=cc,
+    )
+
+
+def _parse_tool_choice(value: object) -> ToolChoice | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return ToolChoice(mode=tool_rules.mode(value))
+    choice_type = str(value.get("type") or "")
+    if choice_type == "allowed_tools":
+        allowed = value.get("allowed_tools") or {}
+        names = (_choice_name(tool) for tool in allowed.get("tools") or [])
+        return ToolChoice(mode=tool_rules.mode(allowed.get("mode")), allowed=tuple(names))
+    return ToolChoice(mode="tool", name=_choice_name(value))
+
+
+def _choice_name(entry: dict[str, Any]) -> str:
+    """The tool a `{type, <type>: {name}}` reference names."""
+    tool_type = str(entry.get("type") or "")
+    return tool_rules.hosted_name(tool_type, (entry.get(tool_type) or {}).get("name"))
+
+
+def _render_tools(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
+    tools, choice = tool_rules.selected(ir, target, searches=False)
+    if not tools:
+        return {}
+    body: dict[str, Any] = {"tools": [_render_tool(t) for t in tools]}
+    if choice is not None:
+        body["tool_choice"] = _render_tool_choice(choice)
+    if ir.parallel_tool_calls is not None:
+        body["parallel_tool_calls"] = ir.parallel_tool_calls
+    return body
+
+
+def _render_tool(tool: Tool) -> dict[str, Any]:
+    function: dict[str, Any] = {
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": tool.input_schema or {"type": "object", "properties": {}},
+    }
+    if tool.strict is not None:
+        function["strict"] = tool.strict
+    return _cached({"type": "function", "function": function}, tool.cache_control)
+
+
+def _function(name: str | None) -> dict[str, Any]:
+    return {"type": "function", "function": {"name": name}}
+
+
+def _render_tool_choice(choice: ToolChoice) -> str | dict[str, Any]:
+    if choice.mode == "tool":
+        return _function(choice.name)
+    if choice.allowed is None:
+        return choice.mode
+    allowed = {"mode": choice.mode, "tools": [_function(name) for name in choice.allowed]}
+    return {"type": "allowed_tools", "allowed_tools": allowed}
 
 
 def parse_response(payload: dict[str, Any]) -> CanonicalResponse:

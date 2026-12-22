@@ -154,12 +154,39 @@ class Message(BaseModel):
     parts: list[ContentPart] = Field(default_factory=list)
 
 
+class WebSearch(BaseModel):
+    """Settings of a hosted web search tool."""
+
+    allowed_domains: list[str] | None = None
+    # Anthropic only.
+    blocked_domains: list[str] | None = None
+    # `{type: "approximate", city, region, country, timezone}` in both formats.
+    user_location: dict[str, Any] | None = None
+
+
 class Tool(_Cacheable):
     name: str
     description: str = ""
     input_schema: dict[str, Any] = Field(default_factory=dict)
-    kind: Literal["function", "hosted"] = "function"
-    strict: bool = False
+    # None: the client did not say.
+    strict: bool | None = None
+    # The wire type of a tool the provider runs; None for the client's own functions.
+    hosted_type: str | None = None
+    web_search: WebSearch | None = None
+    # Names of the tool's fields only its own format defines.
+    untranslated: tuple[str, ...] = ()
+
+
+class ToolChoice(BaseModel):
+    """Which tools the model may or must call.
+
+    `tool` forces the one named; `allowed` narrows `auto` or `required` to a
+    subset of the request's tools.
+    """
+
+    mode: Literal["auto", "none", "required", "tool"]
+    name: str | None = None
+    allowed: tuple[str, ...] | None = None
 
 
 class ReasoningConfig(BaseModel):
@@ -211,7 +238,8 @@ class CanonicalRequest(BaseModel):
     messages: list[Message] = Field(default_factory=list)
     system: str | list[TextPart] | None = None
     tools: list[Tool] = Field(default_factory=list)
-    tool_choice: Any = "auto"
+    # None: the client did not say, which every API reads as `auto`.
+    tool_choice: ToolChoice | None = None
     max_output_tokens: int | None = None
     sampling: SamplingConfig = Field(default_factory=SamplingConfig)
     stop_sequences: list[str] = Field(default_factory=list)

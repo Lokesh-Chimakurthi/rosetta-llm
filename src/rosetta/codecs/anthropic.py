@@ -17,6 +17,7 @@ import orjson
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
 from rosetta.codecs import reasoning_carrier, response_format
+from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import anthropic_user_id, untranslated
 from rosetta.codecs.target import RenderTarget
 from rosetta.ir.request import (
@@ -38,6 +39,7 @@ from rosetta.ir.request import (
     TextSource,
     Tool,
     ToolCallPart,
+    ToolChoice,
     ToolResultPart,
     UrlSource,
 )
@@ -328,16 +330,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
     else:
         system = None
 
-    tools = [
-        Tool(
-            name=t.get("name", ""),
-            description=t.get("description", ""),
-            input_schema=t.get("input_schema", {}),
-            cache_control=CacheControl.from_wire(t.get("cache_control")),
-        )
-        for t in payload.get("tools", [])
-        if isinstance(t, dict)
-    ]
+    tools = [_parse_tool(t) for t in payload.get("tools") or [] if isinstance(t, dict)]
 
     reasoning = ReasoningConfig()
     thinking = payload.get("thinking")
@@ -353,12 +346,8 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
     if effort in ("low", "medium", "high", "xhigh", "max"):
         reasoning.effort = effort
 
-    tool_choice = payload.get("tool_choice", "auto")
-    parallel: bool | None = None
-    if isinstance(tool_choice, dict) and "disable_parallel_tool_use" in tool_choice:
-        tool_choice = dict(tool_choice)
-        if tool_choice.pop("disable_parallel_tool_use"):
-            parallel = False
+    tool_choice = payload.get("tool_choice")
+    one_at_a_time = isinstance(tool_choice, dict) and tool_choice.get("disable_parallel_tool_use")
 
     return CanonicalRequest(
         source_format="anthropic",
@@ -366,8 +355,8 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         messages=messages,
         system=system,
         tools=tools,
-        tool_choice=tool_choice,
-        parallel_tool_calls=parallel,
+        tool_choice=_parse_tool_choice(tool_choice),
+        parallel_tool_calls=False if one_at_a_time else None,
         max_output_tokens=payload.get("max_tokens"),
         sampling=SamplingConfig(
             temperature=payload.get("temperature"),
@@ -436,24 +425,7 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
             {"role": "user", "content": _enforce_tool_result_ordering(pending_tool_results)}
         )
 
-    if ir.tools:
-        tools: list[dict[str, Any]] = []
-        for t in ir.tools:
-            tool_body: dict[str, Any] = {}
-            tool_body["name"] = t.name
-            tool_body["description"] = t.description
-            tool_body["input_schema"] = t.input_schema or {"type": "object", "properties": {}}
-            if t.strict:
-                tool_body["strict"] = True
-            if t.cache_control is not None:
-                tool_body["cache_control"] = t.cache_control.to_wire()
-            tools.append(tool_body)
-        body["tools"] = tools
-        body["tool_choice"] = _render_tool_choice(ir.tool_choice)
-        if ir.parallel_tool_calls is False and body["tool_choice"]["type"] != "none":
-            body["tool_choice"]["disable_parallel_tool_use"] = True
-    elif ir.parallel_tool_calls is False:
-        target.drop("parallel_tool_calls")
+    body.update(_render_tools(ir, target))
 
     if ir.sampling.temperature is not None:
         body["temperature"] = ir.sampling.temperature
@@ -495,20 +467,90 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
     return body
 
 
-def _render_tool_choice(tool_choice: Any) -> Any:
-    if isinstance(tool_choice, dict):
-        raw = dict(tool_choice)
-        if raw.get("type") == "function":
-            name = (raw.get("function") or {}).get("name")
-            raw = {"type": "tool", "name": name} if name else {"type": "auto"}
-        return raw
-    if tool_choice == "auto":
-        return {"type": "auto"}
-    if tool_choice in ("any", "required"):
-        return {"type": "any"}
-    if tool_choice == "none":
-        return {"type": "none"}
-    return tool_choice
+_CLIENT_TOOL_FIELDS = ("type", "name", "description", "input_schema", "strict", "cache_control")
+_WEB_SEARCH_FIELDS = (
+    "type",
+    "name",
+    "allowed_domains",
+    "blocked_domains",
+    "user_location",
+    "cache_control",
+)
+# The oldest version, which every model with web search accepts.
+_WEB_SEARCH_TYPE = "web_search_20250305"
+
+
+def _parse_tool(tool: dict[str, Any]) -> Tool:
+    cc = CacheControl.from_wire(tool.get("cache_control"))
+    tool_type = tool.get("type") or "custom"
+    if tool_type == "custom":
+        return Tool(
+            name=tool.get("name", ""),
+            description=tool.get("description") or "",
+            input_schema=tool.get("input_schema") or {},
+            strict=tool.get("strict"),
+            untranslated=tool_rules.unknown_fields(tool, _CLIENT_TOOL_FIELDS),
+            cache_control=cc,
+        )
+    return Tool(
+        name=tool_rules.hosted_name(tool_type, tool.get("name")),
+        hosted_type=tool_type,
+        web_search=tool_rules.web_search(tool_type, tool, tool),
+        untranslated=tool_rules.unknown_fields(tool, _WEB_SEARCH_FIELDS),
+        cache_control=cc,
+    )
+
+
+def _render_tool(tool: Tool) -> dict[str, Any]:
+    body: dict[str, Any]
+    if tool.web_search is not None:
+        settings = tool.web_search.model_dump(exclude_none=True)
+        body = {"type": _WEB_SEARCH_TYPE, "name": tool.name, **settings}
+    else:
+        body = {
+            "name": tool.name,
+            "input_schema": tool.input_schema or {"type": "object", "properties": {}},
+        }
+        if tool.description:
+            body["description"] = tool.description
+        if tool.strict:
+            body["strict"] = True
+    if tool.cache_control is not None:
+        body["cache_control"] = tool.cache_control.to_wire()
+    return body
+
+
+def _parse_tool_choice(value: object) -> ToolChoice | None:
+    if not isinstance(value, dict):
+        return None
+    if value.get("type") == "tool":
+        return ToolChoice(mode="tool", name=value.get("name"))
+    return ToolChoice(mode=tool_rules.mode(value.get("type")))
+
+
+def _render_tools(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
+    """`tools` and `tool_choice`; Anthropic has no `allowed` list, so only those tools are sent."""
+    tools, choice = tool_rules.selected(ir, target, searches=True)
+    if not tools:
+        return {}
+    rendered: dict[str, Any] | None = None
+    match choice:
+        case None:
+            pass
+        case ToolChoice(mode="tool"):
+            rendered = {"type": "tool", "name": choice.name}
+        case ToolChoice(mode="required"):
+            rendered = {"type": "any"}
+        case _:
+            rendered = {"type": choice.mode}
+    if choice is not None and choice.allowed is not None:
+        tools = [t for t in tools if t.name in choice.allowed]
+        if not tools:
+            return {}
+    if ir.parallel_tool_calls is False and (choice is None or choice.mode != "none"):
+        rendered = {**(rendered or {"type": "auto"}), "disable_parallel_tool_use": True}
+    body: dict[str, Any] = {"tools": [_render_tool(t) for t in tools]}
+    return body if rendered is None else {**body, "tool_choice": rendered}
 
 
 def parse_response(payload: dict[str, Any]) -> CanonicalResponse:

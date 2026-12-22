@@ -433,11 +433,14 @@ A field both formats have is mapped. A field the target cannot express is droppe
 | `service_tier`, `store`, `prompt_cache_options`, `prompt_cache_retention` | the same | dropped |
 | text, images, PDF and text files, in messages | the same | the same |
 | the same in tool results, except images and PDFs | the same | the same |
+| function tools, `strict` | the same | the same |
+| `tool_choice`, `allowed_tools` included | the same | `tool_choice`; for `allowed_tools`, only the allowed tools are sent |
+| dropped (no hosted tools) | hosted `web_search` (domains allowed, location) | `web_search_*` (domains allowed or blocked, location) |
 | `stop` | dropped | `stop_sequences` |
 | `seed` | dropped | dropped |
 | dropped | dropped | `top_k` |
 
-Content the target cannot take (an audio part, an uploaded file's id from another vendor, an Anthropic `search_result`, an image in a Chat tool result) is replaced by the text `[<kind> omitted: not supported by provider '<key>']`, so the model knows something is missing. Tool ids that Anthropic refuses (`functions.f:0`) are rewritten the same way in the call and its result.
+Content the target cannot take (an audio part, an uploaded file's id from another vendor, an Anthropic `search_result`, an image in a Chat tool result) is replaced by the text `[<kind> omitted: not supported by provider '<key>']`, so the model knows something is missing. A hosted tool the target lacks (`file_search`, `bash_*`, `computer_*`…) is dropped as `tool:<type>`, and a tool setting without a counterpart as `tool_field:<name>`. A `tool_choice` that demands a dropped tool is a `400`. Tool ids that Anthropic refuses (`functions.f:0`) are rewritten the same way in the call and its result.
 
 ## Usage Examples
 

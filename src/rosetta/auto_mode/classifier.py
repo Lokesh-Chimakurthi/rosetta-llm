@@ -38,6 +38,7 @@ from rosetta.ir.request import (
     TextPart,
     Tool,
     ToolCallPart,
+    ToolChoice,
 )
 from rosetta.observability import get_logger, sub_request_log
 from rosetta.routing import Route, resolve_model
@@ -129,7 +130,7 @@ _TOOLS = [
     )
 ]
 # Each codec renders this as its format's "call exactly this tool".
-_TOOL_CHOICE = {"type": "tool", "name": VERDICT_TOOL}
+_TOOL_CHOICE = ToolChoice(mode="tool", name=VERDICT_TOOL)
 
 
 class _ReplyVerdict(BaseModel):

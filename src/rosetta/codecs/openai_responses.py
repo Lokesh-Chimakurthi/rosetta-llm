@@ -1,42 +1,51 @@
-"""OpenAI Responses API codec — parse/render to/from canonical IR.
-
-Reasoning crossing to and from Anthropic uses the carriers in
-`codecs/reasoning_carrier.py`. Compaction items use a `cm1#<encrypted>@<id>`
-carrier prefix.
-"""
+"""OpenAI Responses API codec: parse and render to and from canonical IR."""
 
 from __future__ import annotations
 
 import time
 import uuid
-from typing import Any, Literal
+from typing import Any, assert_never
 
 from rosetta import usage as usage_rules
-from rosetta.codecs import reasoning_carrier
-from rosetta.codecs.extras import extras_for
+from rosetta.codecs import content as shared
+from rosetta.codecs import effort, limits, reasoning_carrier, response_format, turns
+from rosetta.codecs import tools as tool_rules
+from rosetta.codecs.request_fields import (
+    prompt_cache_key,
+    responses_safety_identifier,
+    untranslated,
+)
+from rosetta.codecs.target import RenderTarget
 from rosetta.errors import upstream_error_status
 from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
-from rosetta.ir.helpers import with_raw
 from rosetta.ir.request import (
+    Base64Source,
     CanonicalRequest,
     ContentPart,
     DocumentPart,
+    FileSource,
     ImagePart,
     Message,
+    OpaquePart,
+    OpenAIParams,
     ReasoningConfig,
     ReasoningPart,
     RefusalPart,
     SamplingConfig,
+    SystemBlock,
     TextPart,
     Tool,
     ToolCallPart,
+    ToolChoice,
     ToolResultPart,
+    UrlSource,
 )
 from rosetta.ir.response import CanonicalResponse
 from rosetta.stop_reasons import from_responses, to_responses
 
-_REQUEST_TOP_LEVEL_KEYS = frozenset(
+_TRANSLATED_FIELDS = frozenset(
     {
+        *OpenAIParams.model_fields,
         "model",
         "input",
         "instructions",
@@ -45,182 +54,187 @@ _REQUEST_TOP_LEVEL_KEYS = frozenset(
         "max_output_tokens",
         "temperature",
         "top_p",
-        "seed",
         "reasoning",
+        "text",
         "stream",
         "include",
         "metadata",
+        "parallel_tool_calls",
+        "safety_identifier",
         "user",
+        "prompt_cache_key",
     }
 )
+# The API refuses a smaller `max_output_tokens`.
+_MIN_OUTPUT_TOKENS = 16
+_TRANSLATED_NESTED = {"reasoning": ("effort", "summary"), "text": ("format",)}
 
 # Point at conversation state an OpenAI Responses server stores; no other
 # format can read it, and translating without it silently loses the
 # conversation. parse_request only runs when translating: a request to an
 # openai_responses provider passes through without being parsed.
-_SERVER_STATE_KEYS = ("previous_response_id", "conversation")
+# Field -> error code; the first is the one the Open Responses spec gives:
+# https://www.openresponses.org/specification#previous_response_id
+_SERVER_STATE = {
+    "previous_response_id": "previous_response_not_found",
+    "conversation": "conversation_not_supported",
+}
+_ENCRYPTED_REASONING = "reasoning.encrypted_content"
+
+
+def _stored_state(subject: str, *, code: str, param: str) -> UntranslatableRequest:
+    return UntranslatableRequest(
+        f"{subject} refers to conversation state stored by an OpenAI Responses server, "
+        "which this model's provider cannot read; send the full conversation in "
+        "'input' instead, or use a model whose provider format is openai_responses",
+        code=code,
+        param=param,
+    )
 
 
 def _parse_reasoning_item(item: dict[str, Any]) -> Message:
-    encrypted = item.get("encrypted_content", "") or ""
-    rid = item.get("id", "") or ""
-    summary_text = "".join(
-        s.get("text", "")
-        for s in item.get("summary", []) or []
-        if isinstance(s, dict) and s.get("type") == "summary_text"
-    )
-    if (anthropic := reasoning_carrier.from_responses(encrypted)) is not None:
-        # Anthropic reasoning a Responses client sends back: its block, signature intact.
-        signature, redacted = anthropic
-        part = ReasoningPart(
-            visibility="redacted" if redacted else "visible",
-            text="" if redacted else summary_text,
-            signature=signature,
+    return Message(role="assistant", parts=[reasoning_carrier.decode("openai_responses", item)])
+
+
+def _parse_content_part(part: dict[str, Any]) -> ContentPart:
+    part_type = part.get("type", "")
+    if part_type in ("input_text", "output_text", "text"):
+        return TextPart(text=part.get("text", ""))
+    if part_type == "refusal":
+        return RefusalPart(text=part.get("refusal", ""))
+    if part_type == "input_image":
+        url = part.get("image_url")
+        return ImagePart(
+            source=shared.url_source(url)
+            if url
+            else FileSource(file_id=part.get("file_id") or "", origin="openai_responses"),
+            detail=part.get("detail"),
         )
-    else:
-        part = ReasoningPart(
-            visibility="redacted" if encrypted and not summary_text else "visible",
-            text=summary_text,
-            encrypted_content=encrypted,
-            reasoning_id=rid,
+    if part_type == "input_file":
+        filename = part.get("filename")
+        if file_data := part.get("file_data"):
+            return DocumentPart(source=shared.file_source(file_data, filename), filename=filename)
+        if file_url := part.get("file_url"):
+            return DocumentPart(source=shared.url_source(file_url), filename=filename)
+        file_id = part.get("file_id") or ""
+        return DocumentPart(
+            source=FileSource(file_id=file_id, origin="openai_responses"), filename=filename
         )
-    return with_raw(Message(role="assistant", parts=[with_raw(part, item)]), item)
+    return OpaquePart(block_type=part_type)
 
 
-def _parse_input_item(item: dict[str, Any]) -> Message | None:
-    item_type = item.get("type", "")
-    role = item.get("role", "user")
+def _parse_content(content: object) -> list[ContentPart]:
+    """Message content or tool output: a string or a list of parts."""
+    if isinstance(content, str):
+        return [TextPart(text=content)]
+    if isinstance(content, list):
+        return [_parse_content_part(part) for part in content if isinstance(part, dict)]
+    return []
 
-    if item_type == "message" or item_type == "":
-        content = item.get("content", "")
-        parts: list[ContentPart] = []
-        if isinstance(content, str):
-            parts.append(TextPart(text=content))
-        elif isinstance(content, list):
-            for c in content:
-                if not isinstance(c, dict):
-                    continue
-                ctype = c.get("type", "")
-                if ctype in ("input_text", "output_text"):
-                    parts.append(with_raw(TextPart(text=c.get("text", "")), c))
-                elif ctype == "input_image":
-                    url = c.get("image_url", "") or ""
-                    if isinstance(url, str) and url.startswith("data:"):
-                        header, _, b64 = url[5:].partition(",")
-                        media_type = header.split(";")[0] or "image/png"
-                        parts.append(
-                            with_raw(
-                                ImagePart(source_type="base64", media_type=media_type, data=b64), c
-                            )
-                        )
-                    else:
-                        parts.append(
-                            with_raw(
-                                ImagePart(source_type="url", media_type="image/png", data=url), c
-                            )
-                        )
-                elif ctype == "input_file":
-                    parts.append(
-                        with_raw(
-                            DocumentPart(
-                                media_type="application/pdf",
-                                data=c.get("file_data", "") or c.get("file_id", ""),
-                            ),
-                            c,
-                        )
-                    )
-                elif ctype == "input_video":
-                    parts.append(
-                        with_raw(TextPart(text="[Video input not supported by target]"), c)
-                    )
-                elif ctype == "refusal":
-                    parts.append(with_raw(RefusalPart(text=c.get("refusal", "")), c))
-        if role not in ("user", "assistant", "system"):
-            role = "user"
-        return with_raw(Message(role=role, parts=parts), item)
 
+def _parse_input_item(item: dict[str, Any]) -> Message:
+    # An `item_reference` may leave out its type, and is then only an id.
+    is_reference = {k for k, v in item.items() if v is not None} == {"id"}
+    item_type = item.get("type") or ("item_reference" if is_reference else "message")
+    if item_type == "message":
+        role = item.get("role", "user")
+        return Message(
+            role="system" if role in ("system", "developer") else role,
+            parts=_parse_content(item.get("content")),
+        )
     if item_type == "function_call":
-        return with_raw(
-            Message(
-                role="assistant",
-                parts=[
-                    with_raw(
-                        ToolCallPart(
-                            call_id=item.get("call_id", ""),
-                            name=item.get("name", ""),
-                            arguments_json_text=item.get("arguments", "") or "{}",
-                        ),
-                        item,
-                    ),
-                ],
-            ),
-            item,
-        )
-
+        return Message(role="assistant", parts=[_parse_function_call(item)])
     if item_type == "function_call_output":
-        output = item.get("output", "")
-        if isinstance(output, list):
-            content_parts: list[ContentPart] = []
-            for c in output:
-                if isinstance(c, dict) and c.get("type") in ("input_text", "output_text"):
-                    content_parts.append(TextPart(text=c.get("text", "")))
-        else:
-            content_parts = [TextPart(text=output if isinstance(output, str) else str(output))]
-        return with_raw(
-            Message(
-                role="tool",
-                parts=[
-                    with_raw(
-                        ToolResultPart(
-                            call_id=item.get("call_id", ""), content_parts=content_parts
-                        ),
-                        item,
-                    ),
-                ],
-            ),
-            item,
+        result = ToolResultPart(
+            call_id=item.get("call_id", ""), content_parts=_parse_content(item.get("output"))
         )
-
-    if item_type == "reasoning":
+        return Message(role="tool", parts=[result])
+    if item_type in ("reasoning", "compaction"):
         return _parse_reasoning_item(item)
-
-    if item_type == "compaction":
-        encrypted = item.get("encrypted_content", "") or ""
-        rid = item.get("id", "") or ""
-        return with_raw(
-            Message(
-                role="assistant",
-                parts=[
-                    with_raw(
-                        ReasoningPart(
-                            visibility="redacted",
-                            text="",
-                            signature=f"cm1#{encrypted}@{rid}",
-                            encrypted_content=encrypted,
-                            reasoning_id=rid,
-                        ),
-                        item,
-                    ),
-                ],
-            ),
-            item,
-        )
-
     if item_type == "item_reference":
-        # Reference to another item by id — proxy can't resolve; preserve raw.
-        return with_raw(Message(role="user", parts=[TextPart(text="")]), item)
+        raise _stored_state(
+            "an 'item_reference' input item", code="item_reference_not_supported", param="input"
+        )
+    # Hosted and custom tool items: `<tool>_call`, and what the client answered it with.
+    role = "user" if item_type.endswith("_output") else "assistant"
+    return Message(role=role, parts=[OpaquePart(block_type=item_type)])
 
+
+def _parse_function_call(item: dict[str, Any]) -> ToolCallPart:
+    return ToolCallPart(
+        call_id=item.get("call_id", ""),
+        name=item.get("name", ""),
+        arguments_json_text=item.get("arguments", "") or "{}",
+    )
+
+
+def _render_content_part(
+    part: ContentPart, role: str, target: RenderTarget
+) -> dict[str, Any] | None:
+    """A message content part; None for empty text and for what is an item of its own."""
+    # Assistant messages hold only output_text and refusal parts.
+    assistant = role == "assistant"
+    text_type = "output_text" if assistant else "input_text"
+    match part:
+        case TextPart():
+            return {"type": text_type, "text": part.text} if part.text else None
+        case RefusalPart():
+            return {"type": "refusal", "refusal": part.text} if part.text else None
+        case ImagePart():
+            rendered = None if assistant else _render_image(part)
+        case DocumentPart():
+            rendered = None if assistant else _render_document(part)
+        case OpaquePart():
+            rendered = None
+        case ToolCallPart() | ToolResultPart() | ReasoningPart():
+            return None
+        case unreachable:
+            assert_never(unreachable)
+    return rendered or {"type": text_type, "text": shared.omitted(part, target)}
+
+
+def _render_image(part: ImagePart) -> dict[str, Any] | None:
+    # Required by the API; "auto" is its default.
+    detail = part.detail or "auto"
+    if (url := shared.media_url(part.source)) is not None:
+        return {"type": "input_image", "image_url": url, "detail": detail}
     return None
 
 
+def _render_document(part: DocumentPart) -> dict[str, Any] | None:
+    if text := shared.titled_text(part):
+        return {"type": "input_text", "text": text}
+    match part.source:
+        case Base64Source() as source:
+            return {
+                "type": "input_file",
+                "filename": shared.document_filename(part, source.media_type),
+                "file_data": shared.data_url(source),
+            }
+        case UrlSource(url=url):
+            return {"type": "input_file", "file_url": url}
+        case FileSource(file_id=file_id, origin=origin) if origin != "anthropic":
+            return {"type": "input_file", "file_id": file_id}
+        case _:
+            return None
+
+
+def _render_output(part: ToolResultPart, target: RenderTarget) -> str | list[dict[str, Any]]:
+    """`function_call_output.output`: one string, or parts when it holds media."""
+    rendered = [
+        block
+        for inner in part.content_parts
+        if (block := _render_content_part(inner, "user", target)) is not None
+    ]
+    if all(block["type"] == "input_text" for block in rendered):
+        return shared.result_text(part.content_parts, target)
+    return rendered
+
+
 def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
-    for key in _SERVER_STATE_KEYS:
+    for key, code in _SERVER_STATE.items():
         if payload.get(key) is not None:
-            raise UntranslatableRequest(
-                f"'{key}' refers to conversation state stored by an OpenAI Responses server, "
-                "which this model's provider cannot read; send the full conversation in "
-                "'input' instead, or use a model whose provider format is openai_responses"
-            )
+            raise _stored_state(f"'{key}'", code=code, param=key)
     messages: list[Message] = []
     raw_input = payload.get("input")
     if isinstance(raw_input, str):
@@ -231,81 +245,53 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         for item in raw_input or []:
             if not isinstance(item, dict):
                 continue
-            msg = _parse_input_item(item)
-            if msg is not None:
-                messages.append(msg)
+            messages.append(_parse_input_item(item))
 
-    tools: list[Tool] = []
-    for t in payload.get("tools") or []:
-        if not isinstance(t, dict):
-            continue
-        ttype = t.get("type", "function")
-        kind: Literal["function", "hosted"] = "function" if ttype == "function" else "hosted"
-        tools.append(
-            with_raw(
-                Tool(
-                    name=t.get("name", "") or ttype,
-                    description=t.get("description", ""),
-                    input_schema=t.get("parameters", {}) or {},
-                    kind=kind,
-                    strict=bool(t.get("strict", False)),
-                ),
-                t,
-            )
-        )
+    tools = [_parse_tool(t) for t in payload.get("tools") or [] if isinstance(t, dict)]
 
-    reasoning = ReasoningConfig()
-    reasoning_data = payload.get("reasoning")
-    if isinstance(reasoning_data, dict):
-        effort = reasoning_data.get("effort")
-        if effort in ("low", "medium", "high", "xhigh"):
-            reasoning.effort = effort
-        summary = reasoning_data.get("summary")
-        if summary in ("auto", "detailed", "concise"):
-            reasoning.summary = summary
-
-    include = payload.get("include")
-    if isinstance(include, list):
-        reasoning.include_encrypted = "reasoning.encrypted_content" in include
-
+    reasoning = payload.get("reasoning") or {}
     instructions = payload.get("instructions")
-
-    raw_extras = {k: v for k, v in payload.items() if k not in _REQUEST_TOP_LEVEL_KEYS}
+    leading = [SystemBlock(text=instructions)] if isinstance(instructions, str) else []
+    system, messages = turns.split_system(messages)
 
     return CanonicalRequest(
+        source_format="openai_responses",
         model=payload.get("model", ""),
         messages=messages,
-        system=instructions if isinstance(instructions, str) and instructions else None,
+        system=[*leading, *system],
         tools=tools,
-        tool_choice=payload.get("tool_choice", "auto"),
+        tool_choice=_parse_tool_choice(payload.get("tool_choice")),
         max_output_tokens=payload.get("max_output_tokens"),
         sampling=SamplingConfig(
             temperature=payload.get("temperature"),
             top_p=payload.get("top_p"),
-            seed=payload.get("seed"),
         ),
-        reasoning=reasoning,
+        reasoning=ReasoningConfig(
+            effort=effort.level(reasoning.get("effort")), summary=reasoning.get("summary")
+        ),
         stream=bool(payload.get("stream", False)),
+        response_format=response_format.from_responses((payload.get("text") or {}).get("format")),
+        parallel_tool_calls=payload.get("parallel_tool_calls"),
+        # `user` is the deprecated name of `safety_identifier`.
+        user_id=payload.get("safety_identifier") or payload.get("user"),
+        prompt_cache_key=payload.get("prompt_cache_key"),
         metadata=payload.get("metadata") or {},
-        raw_extras=raw_extras,
-        raw_extras_format="openai_responses",
+        openai=OpenAIParams.model_validate(payload),
+        untranslated=(
+            *untranslated(payload, _TRANSLATED_FIELDS, _TRANSLATED_NESTED),
+            *effort.unknown("reasoning.effort", reasoning.get("effort")),
+        ),
     )
 
 
-def render_request(ir: CanonicalRequest) -> dict[str, Any]:
+def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
     body: dict[str, Any] = {"model": ir.model, "input": []}
 
-    if ir.system is not None:
-        instructions = (
-            ir.system if isinstance(ir.system, str) else "\n\n".join(p.text for p in ir.system)
-        )
-        if instructions:
-            body["instructions"] = instructions
+    system, messages = turns.arranged(ir, target)
+    if instructions := "\n\n".join(block.text for block in system if block.text):
+        body["instructions"] = instructions
 
-    for msg in ir.messages:
-        if msg.role == "system":
-            continue
-
+    for msg in messages:
         message_content: list[dict[str, Any]] = []
 
         for part in msg.parts:
@@ -325,128 +311,156 @@ def render_request(ir: CanonicalRequest) -> dict[str, Any]:
                 if message_content:
                     body["input"].append(_message_item(msg.role, message_content))
                     message_content = []
-                output_text = "".join(
-                    cp.text for cp in part.content_parts if isinstance(cp, TextPart)
-                )
                 body["input"].append(
                     {
                         "type": "function_call_output",
                         "call_id": part.call_id,
-                        "output": output_text,
+                        "output": _render_output(part, target),
                     }
                 )
             elif isinstance(part, ReasoningPart):
                 if message_content:
                     body["input"].append(_message_item(msg.role, message_content))
                     message_content = []
-                if part.signature.startswith("cm1#"):
-                    body["input"].append(
-                        {
-                            "type": "compaction",
-                            "id": part.reasoning_id,
-                            "encrypted_content": part.encrypted_content,
-                        }
-                    )
-                else:
-                    item: dict[str, Any] = {"type": "reasoning"}
-                    if part.reasoning_id:
-                        item["id"] = part.reasoning_id
-                    if part.encrypted_content:
-                        item["encrypted_content"] = part.encrypted_content
-                    summary: list[dict[str, str]] = (
-                        [{"type": "summary_text", "text": part.text}] if part.text else []
-                    )
-                    item["summary"] = summary
+                item = reasoning_carrier.for_provider(
+                    "openai_responses", part, stored=target.responses_store
+                )
+                if item is not None:
                     body["input"].append(item)
-            elif isinstance(part, TextPart):
-                ctype = "input_text" if msg.role == "user" else "output_text"
-                message_content.append({"type": ctype, "text": part.text})
-            elif isinstance(part, ImagePart):
-                url = (
-                    part.data
-                    if part.source_type == "url"
-                    else f"data:{part.media_type};base64,{part.data}"
-                )
-                message_content.append({"type": "input_image", "image_url": url, "detail": "auto"})
-            elif isinstance(part, DocumentPart):
-                message_content.append(
-                    {
-                        "type": "input_file",
-                        "file_data": f"data:{part.media_type};base64,{part.data}",
-                        "filename": "document.pdf",
-                    }
-                )
-            elif isinstance(part, RefusalPart):
-                message_content.append({"type": "refusal", "refusal": part.text})
+            elif (content := _render_content_part(part, msg.role, target)) is not None:
+                message_content.append(content)
 
         if message_content:
             body["input"].append(_message_item(msg.role, message_content))
 
-    if ir.tools:
-        body["tools"] = [
-            {
-                "type": (
-                    "function"
-                    if t.kind == "function"
-                    else (t._raw.get("type") or "function")
-                    if isinstance(t._raw, dict)
-                    else "function"
-                ),
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.input_schema or {"type": "object", "properties": {}},
-                "strict": t.strict,
-            }
-            for t in ir.tools
-        ]
-        body["tool_choice"] = _render_tool_choice(ir.tool_choice)
+    body.update(_render_tools(ir, target))
 
-    if ir.max_output_tokens:
-        body["max_output_tokens"] = ir.max_output_tokens
-    if ir.sampling.temperature is not None:
-        body["temperature"] = ir.sampling.temperature
-    if ir.sampling.top_p is not None:
-        body["top_p"] = ir.sampling.top_p
+    if (max_tokens := limits.max_output_tokens(ir, target)) is not None:
+        body["max_output_tokens"] = max(max_tokens, _MIN_OUTPUT_TOKENS)
+    body.update(limits.sampling(ir, target, defined=("temperature", "top_p")))
 
-    if ir.reasoning.effort or ir.reasoning.summary:
-        reasoning_obj: dict[str, Any] = {}
-        if ir.reasoning.effort:
-            reasoning_obj["effort"] = ir.reasoning.effort
-        if ir.reasoning.summary:
-            reasoning_obj["summary"] = ir.reasoning.summary
-        body["reasoning"] = reasoning_obj
-    if ir.reasoning.include_encrypted:
-        body["include"] = ["reasoning.encrypted_content"]
+    if (level := effort.for_openai(ir, target)) is not None:
+        body["reasoning"] = {"effort": level}
     if ir.stream:
         body["stream"] = True
 
-    for k, v in extras_for(ir, "openai_responses").items():
-        body.setdefault(k, v)
+    if ir.response_format is not None:
+        body["text"] = {"format": response_format.to_responses(ir.response_format)}
+    if (identifier := responses_safety_identifier(ir)) is not None:
+        body["safety_identifier"] = identifier
+    if (cache_key := prompt_cache_key(ir, target)) is not None:
+        body["prompt_cache_key"] = cache_key
+    if ir.metadata:
+        body["metadata"] = ir.metadata
+    if ir.stop_sequences:
+        target.drop("stop" if ir.source_format == "openai_chat" else "stop_sequences")
+
+    body.update(ir.openai.to_wire())
+    # Always sent: Responses stores by default, and the other formats do not. A client
+    # that refuses storage is never overruled.
+    body["store"] = target.responses_store and ir.openai.store is not False
+    if ir.openai.store and not body["store"]:
+        target.drop("store")
+    # Asked for only once the request shows the model reasons; one that does not
+    # answers the field with a 400.
+    if level not in (None, "none") or any(i["type"] == "reasoning" for i in body["input"]):
+        body["include"] = [_ENCRYPTED_REASONING]
+    target.drop(*ir.untranslated)
 
     return body
 
 
 def _message_item(role: str, content: list[dict[str, Any]]) -> dict[str, Any]:
-    if role not in ("user", "assistant", "system"):
-        role = "user"
-    return {"type": "message", "role": role, "content": content}
+    # OpenAI's name for system text that is not `instructions`.
+    return {
+        "type": "message",
+        "role": "developer" if role == "system" else role,
+        "content": content,
+    }
 
 
-def _render_tool_choice(tool_choice: Any) -> Any:
-    if isinstance(tool_choice, dict):
-        if tool_choice.get("type") == "function" and "function" in tool_choice:
-            return tool_choice
-        if "name" in tool_choice:
-            return {"type": "function", "name": tool_choice["name"]}
-        if tool_choice.get("type") in ("auto", "required", "none"):
-            return tool_choice["type"]
-    if tool_choice == "auto":
-        return "auto"
-    if tool_choice in ("any", "required"):
-        return "required"
-    if tool_choice == "none":
-        return "none"
-    return tool_choice
+_FUNCTION_FIELDS = ("type", "name", "description", "parameters", "strict")
+_WEB_SEARCH_FIELDS = ("type", "filters", "user_location")
+
+
+def _parse_tool(tool: dict[str, Any]) -> Tool:
+    tool_type = tool.get("type") or "function"
+    if tool_type == "function":
+        return Tool(
+            name=tool.get("name", ""),
+            description=tool.get("description") or "",
+            input_schema=tool.get("parameters") or {},
+            strict=tool.get("strict"),
+            untranslated=tool_rules.unknown_fields(tool, _FUNCTION_FIELDS),
+        )
+    return Tool(
+        name=tool_rules.hosted_name(tool_type, tool.get("name")),
+        hosted_type=tool_type,
+        web_search=tool_rules.web_search(tool_type, tool, tool.get("filters") or {}),
+        untranslated=tool_rules.unknown_fields(tool, _WEB_SEARCH_FIELDS),
+    )
+
+
+def _parse_tool_choice(value: object) -> ToolChoice | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return ToolChoice(mode=tool_rules.mode(value))
+    if value.get("type") == "allowed_tools":
+        names = (_choice_name(tool) for tool in value.get("tools") or [])
+        return ToolChoice(mode=tool_rules.mode(value.get("mode")), allowed=tuple(names))
+    return ToolChoice(mode="tool", name=_choice_name(value))
+
+
+def _choice_name(entry: dict[str, Any]) -> str:
+    """The tool a `{type, name}` or hosted `{type}` reference names."""
+    return tool_rules.hosted_name(str(entry.get("type") or ""), entry.get("name"))
+
+
+def _render_tools(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
+    tools, choice = tool_rules.selected(ir, target, searches=True)
+    if not tools:
+        return {}
+    body: dict[str, Any] = {"tools": [_render_tool(t, target) for t in tools]}
+    if choice is not None:
+        hosted = {t.name for t in tools if t.hosted_type is not None}
+        body["tool_choice"] = _render_tool_choice(choice, hosted)
+    if ir.parallel_tool_calls is not None:
+        body["parallel_tool_calls"] = ir.parallel_tool_calls
+    return body
+
+
+def _render_tool(tool: Tool, target: RenderTarget) -> dict[str, Any]:
+    if tool.web_search is not None:
+        body: dict[str, Any] = {"type": tool_rules.WEB_SEARCH}
+        if tool.web_search.allowed_domains:
+            body["filters"] = {"allowed_domains": tool.web_search.allowed_domains}
+        if tool.web_search.blocked_domains:
+            target.drop("tool_field:blocked_domains")
+        if tool.web_search.user_location:
+            body["user_location"] = tool.web_search.user_location
+        return body
+    return {
+        "type": "function",
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": tool.input_schema or {"type": "object", "properties": {}},
+        # Always sent: Responses enforces the schema when the field is absent,
+        # where Chat and Anthropic do not.
+        "strict": bool(tool.strict),
+    }
+
+
+def _render_tool_choice(choice: ToolChoice, hosted: set[str]) -> str | dict[str, Any]:
+    def reference(name: str | None) -> dict[str, Any]:
+        return {"type": name} if name in hosted else {"type": "function", "name": name}
+
+    if choice.mode == "tool":
+        return reference(choice.name)
+    if choice.allowed is None:
+        return choice.mode
+    tools = [reference(name) for name in choice.allowed]
+    return {"type": "allowed_tools", "mode": choice.mode, "tools": tools}
 
 
 def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
@@ -463,58 +477,16 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
                     continue
                 ctype = c.get("type", "")
                 if ctype == "output_text":
-                    parts.append(with_raw(TextPart(text=c.get("text", "")), c))
+                    parts.append(TextPart(text=c.get("text", "")))
                 elif ctype == "refusal":
-                    parts.append(with_raw(RefusalPart(text=c.get("refusal", "")), c))
+                    parts.append(RefusalPart(text=c.get("refusal", "")))
             if parts:
-                output_messages.append(with_raw(Message(role="assistant", parts=parts), item))
+                output_messages.append(Message(role="assistant", parts=parts))
 
         elif item_type == "function_call":
-            output_messages.append(
-                with_raw(
-                    Message(
-                        role="assistant",
-                        parts=[
-                            with_raw(
-                                ToolCallPart(
-                                    call_id=item.get("call_id", ""),
-                                    name=item.get("name", ""),
-                                    arguments_json_text=item.get("arguments", "") or "{}",
-                                ),
-                                item,
-                            ),
-                        ],
-                    ),
-                    item,
-                )
-            )
-
-        elif item_type == "reasoning":
+            output_messages.append(Message(role="assistant", parts=[_parse_function_call(item)]))
+        elif item_type in ("reasoning", "compaction"):
             output_messages.append(_parse_reasoning_item(item))
-
-        elif item_type == "compaction":
-            encrypted = item.get("encrypted_content", "") or ""
-            rid = item.get("id", "") or ""
-            output_messages.append(
-                with_raw(
-                    Message(
-                        role="assistant",
-                        parts=[
-                            with_raw(
-                                ReasoningPart(
-                                    visibility="redacted",
-                                    text="",
-                                    signature=f"cm1#{encrypted}@{rid}",
-                                    encrypted_content=encrypted,
-                                    reasoning_id=rid,
-                                ),
-                                item,
-                            ),
-                        ],
-                    ),
-                    item,
-                )
-            )
 
     status = payload.get("status", "completed") or "completed"
     incomplete_reason = (payload.get("incomplete_details") or {}).get("reason")
@@ -533,34 +505,13 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
 
     usage_data = payload.get("usage")
 
-    return with_raw(
-        CanonicalResponse(
-            id=str(payload.get("id") or ""),
-            model=str(payload.get("model") or ""),
-            output_messages=output_messages,
-            stop=stop,
-            usage=usage_rules.from_responses(usage_data if isinstance(usage_data, dict) else {}),
-        ),
-        payload,
+    return CanonicalResponse(
+        id=str(payload.get("id") or ""),
+        model=str(payload.get("model") or ""),
+        output_messages=output_messages,
+        stop=stop,
+        usage=usage_rules.from_responses(usage_data if isinstance(usage_data, dict) else {}),
     )
-
-
-def _reasoning_output_item(part: ReasoningPart) -> dict[str, Any]:
-    """A reasoning output item; Anthropic reasoning rides `encrypted_content` tagged."""
-    item: dict[str, Any] = {"type": "reasoning"}
-    if part.signature:
-        encrypted, reasoning_id = reasoning_carrier.to_responses(
-            part.signature, redacted=part.visibility == "redacted"
-        )
-        item["id"] = reasoning_id or reasoning_carrier.item_id(part.signature)
-        item["encrypted_content"] = encrypted
-    else:
-        if part.reasoning_id:
-            item["id"] = part.reasoning_id
-        if part.encrypted_content:
-            item["encrypted_content"] = part.encrypted_content
-    item["summary"] = [{"type": "summary_text", "text": part.text}] if part.text else []
-    return item
 
 
 def render_response(ir: CanonicalResponse) -> dict[str, Any]:
@@ -582,7 +533,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
                     }
                 )
             elif isinstance(part, ReasoningPart):
-                output.append(_reasoning_output_item(part))
+                output.append(reasoning_carrier.for_client("openai_responses", part))
             elif isinstance(part, RefusalPart):
                 text_parts.append({"type": "refusal", "refusal": part.text})
 

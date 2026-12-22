@@ -32,11 +32,9 @@ from starlette.types import Receive, Scope, Send
 from rosetta.auto_mode.classifier import Classifier
 from rosetta.auto_mode.review import Review, requested_session, without_review_request
 from rosetta.codecs import openai_chat as oc_codec
-from rosetta.codecs.extras import extras_for
 from rosetta.codecs.registry import (
     PARSE_REQUEST,
     PARSE_RESPONSE,
-    RENDER_FALLBACKS,
     RENDER_REQUEST,
     RENDER_RESPONSE,
     STREAM_PARSE,
@@ -173,11 +171,9 @@ async def handle(
     )
 
 
-def _with_request_params(
-    body: dict[str, Any], route: Route, fallbacks: Mapping[str, Any] | None = None
-) -> dict[str, Any]:
+def _with_request_params(body: dict[str, Any], route: Route) -> dict[str, Any]:
     """`Route.request_body`, recording the dropped keys on the request log."""
-    final, dropped = route.request_body(body, fallbacks or {})
+    final, dropped = route.request_body(body)
     if dropped:
         rec = request_log()
         rec.dropped_params = [*(rec.dropped_params or []), *dropped]
@@ -429,21 +425,19 @@ async def _translate(
 ) -> Response:
     try:
         ir = PARSE_REQUEST[inbound_format](payload)
-        dropped = set(ir.raw_extras.keys() - extras_for(ir, provider_format).keys())
+        target = route.render_target(session_id=client_headers.get("x-claude-code-session-id"))
         if not route.forwards_cache_control and ir.has_cache_control():
             ir = ir.without_cache_control()
-            dropped.add("cache_control")
-        upstream_body = _with_request_params(
-            RENDER_REQUEST[provider_format](ir), route, RENDER_FALLBACKS[provider_format]
-        )
+            target.drop("cache_control")
+        upstream_body = _with_request_params(RENDER_REQUEST[provider_format](ir, target), route)
     except UntranslatableRequest as e:
         log_translation_failed("request", e)
-        return error_response(inbound_format, 400, str(e))
+        return error_response(inbound_format, 400, str(e), code=e.code, param=e.param)
     except Exception as e:  # noqa: BLE001 - any codec failure on client input becomes a 400; logged
         log_translation_failed("request", e)
         return error_response(inbound_format, 400, REQUEST_UNTRANSLATABLE)
-    if dropped:
-        request_log().dropped_fields = sorted(dropped)
+    if target.dropped:
+        request_log().dropped_fields = sorted(target.dropped)
 
     if is_stream:
         try:

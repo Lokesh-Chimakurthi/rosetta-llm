@@ -202,6 +202,35 @@ def test_translated_reply_carries_classifier_verdicts(fake: FakeUpstream) -> Non
     assert "safeguards" not in next(r for r in fake.requests if r.provider_key == "abc").json()
 
 
+def test_an_anthropic_classifier_is_forced_to_answer_and_never_writes_a_cache(
+    fake: FakeUpstream,
+) -> None:
+    """Every classifier prompt ends differently, so an automatic cache write is never read."""
+    fake.add_json("abc", "POST", "/chat/completions", 200, _chat_tool_call())
+    verdicts = {"verdicts": [{"id": _TOOL_ID, "flagged": False, "explanation": ""}]}
+    reply = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "judge",
+        "content": [
+            {"type": "tool_use", "id": "toolu_v", "name": "submit_verdicts", "input": verdicts}
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+    fake.add_json("anth", "POST", "/messages", 200, reply)
+    config = {**_CONFIG, "auto_mode": {**_AUTO_MODE, "classifier_model": "anth/judge"}}
+    with _client(fake, config) as c:
+        body = c.post("/v1/messages", json=_messages("abc/m1")).json()
+
+    assert _results(body) == {_TOOL_ID: {"type": "evaluated", "outcome": "not_flagged"}}
+    [sent] = [r.json() for r in fake.requests if r.provider_key == "anth"]
+    assert sent["tool_choice"] == {"type": "tool", "name": "submit_verdicts"}
+    assert sent["tools"][0]["strict"] is True
+    assert "cache_control" not in json.dumps(sent)
+
+
 def test_classifier_sees_claude_code_inputs_but_no_tool_output_or_agent_prose(
     fake: FakeUpstream,
 ) -> None:

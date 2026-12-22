@@ -139,15 +139,32 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[providers.<key>] limits` | `{ max_connections = 100, max_keepalive_connections = 20, keepalive_expiry = 5 }` | Connection pool; past `max_connections`, a request waits up to `timeout.pool`, then fails as a timeout |
 | `[providers.<key>] tls` | `{ verify = true }` | `ca_bundle`: a PEM file (a relative path is relative to the config file) that replaces the system trust store (as `SSL_CERT_FILE` does), checked at load; `verify = false` accepts any certificate and logs `tls_verification_disabled` at startup |
 | `[providers.<key>] forward_cache_control` | `true` | `openai_chat` only; see [Prompt caching](#prompt-caching) |
+| `[providers.<key>] prompt_cache` | `"auto"`; `"off"` for `openai_chat` | Caching for translated requests without breakpoints; see [Prompt caching](#prompt-caching) |
+| `[providers.<key>] responses_store` | `false` | `openai_responses` only: let the provider store the responses to translated requests. Nothing needs it; a client's `store: false` always wins |
 | `[providers.<key>] auto_mode_review` | `"upstream"` | `anthropic` only; see [Auto mode classifier](#auto-mode-classifier) |
 | `[models."<p>/<m>"] upstream_name` | the model name | Name sent upstream |
-| `[models."<p>/<m>"] supports` | all `true` | `tools`, `vision`, `thinking`, `structured_output`, reported on `/v1/models` |
+| `[models."<p>/<m>"] supports` | all `true` | `tools`, `vision`, `thinking`, `structured_output`, reported on `/v1/models`; and [model capabilities](#model-capabilities) that change translation |
+| `[models."<p>/<m>"] max_output_tokens` | none | Upper limit for translated requests; see [Model capabilities](#model-capabilities) |
 | `[models."<p>/<m>"] forward_cache_control` | the provider's | `openai_chat` only |
 | `[auto_mode]` | off | See [Auto mode classifier](#auto-mode-classifier) |
 
 - A provider key matches `^[A-Za-z0-9_.-]+$`; `claude-code` is reserved. A `[models]` key is `<existing provider>/<model name>`.
 - Every variable named by `api_keys_env`, `api_key_env` or `extra_headers_env` must be set and non-empty, or startup fails naming it. Keys never appear in logs, `check` output or error messages.
 - A model needs no `[models]` entry to be used: any name is forwarded to a known provider. Without `discover`, `/v1/models` lists the provider's `[models]` entries; with it, the upstream's list, and the entries only configure those models.
+
+### Model capabilities
+
+These `supports` settings of a `[models."<provider>/<model>"]` entry tell Rosetta what a model accepts, so a translated request does not fail on it. Passthrough requests are never changed by them.
+
+| `supports` key | Default | Set it when |
+|----------------|---------|-------------|
+| `mid_conversation_system` | `true` | `false` for models that refuse a system message after the conversation has started (Claude Opus 4.7 and Sonnet 5 answer `400`; so do chat templates that want the system message first). Later system messages then move to the start |
+| `thinking` | `true` | `false` for models that cannot reason: effort and thinking settings are dropped |
+| `effort_levels` | as sent, but `max` as `xhigh` to OpenAI formats | The efforts the model accepts, out of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; any other is sent as the nearest one. List them without `none` for Claude models that cannot stop thinking (Opus 5.5 and 5.6, Sonnet 5.5 and 5.6, Fable 5): they answer `thinking: disabled` with a `400` |
+| `adaptive_thinking` | `true` | `anthropic` only; `false` for Claude 4.5 and older, which take a token budget instead: `minimal` 1024, `low` 2048, `medium` 12288, `high` 24576, `xhigh` 36864, `max` 49152, less when `max_tokens` leaves the answer under 1024 |
+| `sampling_params` | `["temperature", "top_p", "top_k", "seed"]` | List only those the model accepts; `[]` for Claude 4.7 and later, which take none |
+
+`max_output_tokens` in the same entry is the most the model can write: a translated request asking for more gets that, and an Anthropic model gets it when the client sets no limit.
 
 ### Request parameters
 
@@ -164,7 +181,7 @@ request_overrides = { temperature = 0.6 } # replaces the client's value
 
 - Precedence (top level only, right side wins): provider `request_defaults`, model `request_defaults`, the request, provider `request_overrides`, model `request_overrides`. Then every `drop_params` key of either is removed and recorded as `dropped_params`.
 - Applied to inference requests (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`; passthrough and translated, streaming or not) and to the auto mode classifier's calls, not to `count_tokens` or model discovery. The classifier needs `tools`, `tool_choice` and its output-token limit for its forced verdict call, so startup fails when `request_overrides` or `drop_params` of its provider or `[models]` entry change one of them.
-- On a translated request, "the request" is the translated body. A field the target format requires but the client did not send comes from `request_defaults`, else from Rosetta: an `anthropic` provider receives the client's `max_tokens`, else a `request_defaults` value, else 4096.
+- On a translated request, "the request" is the translated body. A field the target format requires but the client did not send comes from `request_defaults`, else from Rosetta: an `anthropic` provider receives the client's `max_tokens`, else a `request_defaults` value, else the model's `max_output_tokens`, else 4096.
 - `model` and `stream` cannot be set; `model`, `stream`, `messages` and `input` cannot be dropped; a table cannot both set and drop the same key (load errors).
 
 ### Migrating from JSON
@@ -187,7 +204,7 @@ Two JSON configs that loaded before now fail, because the JSON goes through the 
 
 - **Three endpoint families**: `/v1/chat/completions`, `/v1/responses`, `/v1/messages` — all with full streaming support
 - **Passthrough fast path**: zero-overhead when inbound format matches provider's native format
-- **Canonical IR translation**: lossless cross-format translation including thinking blocks, tool calls, and reasoning
+- **Canonical IR translation**: cross-format translation of messages, files, tools and parameters, with reasoning that returns to its provider unchanged ([what crosses](#what-crosses-between-formats))
 - **Claude Code gateway**: full model picker integration — non-Anthropic models appear in `/model` via `claude-code/` prefixing
 - **Auto mode on any model**: a classifier model from your config reviews Claude Code's tool calls for providers that cannot
 - **Provider routing**: `<provider>/<model>` prefix scheme (e.g., `anthropic/claude-opus-4-7`)
@@ -257,7 +274,7 @@ A streaming request gets the stream in its client's format. When the provider sp
 - A successful stream ends with one stop reason and its usage: Anthropic `message_delta` then `message_stop`, a Chat finish chunk then `data: [DONE]`, a Responses `response.completed` or `response.incomplete`.
 - Stop reasons map the same way on streams and whole responses: Chat `stop` (or a value Rosetta does not know) is `tool_use` when the reply holds tool calls and `end_turn` otherwise, `length` is `max_tokens`, `content_filter` is `refusal`; a Responses `completed` is `tool_use` or `end_turn` the same way, `incomplete` is `max_tokens` (`refusal` for `content_filter`). Towards OpenAI clients, `max_tokens` and `model_context_window_exceeded` are Chat `length` and Responses `incomplete` with `incomplete_details.reason` `max_output_tokens`, `refusal` is Chat `content_filter` and Responses `incomplete` with `content_filter`; every other reason is `completed`, and Chat `stop` or `tool_calls`.
 - Usage means the same in every format: OpenAI clients' `prompt_tokens` / `input_tokens` count cached prompt tokens too, Anthropic clients' `input_tokens` does not, and the cache counts (`cache_read_input_tokens` and `cache_creation_input_tokens`, or `cached_tokens` and `cache_write_tokens`) and the reasoning count are always present.
-- Reasoning travels with its signature: a Responses reasoning item's `encrypted_content` and `id` reach Anthropic clients as the thinking block's `signature_delta` (`<encrypted_content>@<id>`), and an Anthropic thinking block's signature (or a redacted block's data) reaches Responses clients as the reasoning item's `encrypted_content`, tagged `an1#t:` (or `an1#r:`), so the block goes back to Anthropic unchanged when the client sends the item back. A refusal reaches Anthropic clients as text with stop reason `refusal`, Chat clients as `refusal` deltas. Anthropic server tools (`server_tool_use`, `web_search_tool_result`, `mcp_tool_use`) ran upstream, so OpenAI clients get only the answer text, never a tool call to run.
+- Reasoning travels with its signature: a Responses reasoning item's `encrypted_content` and `id` reach Anthropic clients as the thinking block's `signature_delta` (`rs1#<encrypted_content>@<id>`), and an Anthropic thinking block's signature (or a redacted block's data) reaches Responses clients as the reasoning item's `encrypted_content`, tagged `an1#t:` (or `an1#r:`), so the block goes back to Anthropic unchanged when the client sends the item back. A refusal reaches Anthropic clients as text with stop reason `refusal`, Chat clients as `refusal` deltas. Anthropic server tools (`server_tool_use`, `web_search_tool_result`, `mcp_tool_use`) ran upstream, so OpenAI clients get only the answer text, never a tool call to run.
 - A model that loops on whitespace in a tool call's arguments (more than 256 whitespace characters in a row between JSON tokens, far more than any pretty-printing; indentation inside a string value does not count) is cut off: the client gets an `api_error` error event, `upstream model produced runaway whitespace in tool arguments; stream aborted`, and Rosetta closes the upstream stream. Applies to `openai_chat` and `openai_responses` providers.
 - A quiet upstream (a model thinking before it writes) still sends bytes: after `proxy.stream_keepalive_seconds` (15 s) without output, the client gets an SSE comment, `: keepalive`, or, once `message_start` is out, an Anthropic `ping` event. Claude Code gives up on a stream silent for 300 s ([streaming idle watchdogs](https://code.claude.com/docs/en/network-config#streaming-idle-watchdogs)) and counts both. Passthrough streams are relayed unchanged, upstream pings included, except those whose auto mode review Rosetta answers, which get keepalives while the classifier works.
 - A client that disconnects closes the upstream stream at once; Rosetta never drains it.
@@ -328,6 +345,15 @@ discover = true                 # keep discovering models
 forward_cache_control = false
 ```
 
+A translated request whose client set no breakpoints still gets caching, per provider with `prompt_cache`:
+
+| Provider format | `prompt_cache` default | What `"auto"` adds |
+|-----------------|------------------------|--------------------|
+| `anthropic` | `"auto"` | `cache_control: {"type": "ephemeral"}` at the top level: Anthropic keeps a breakpoint at the end of the conversation. A cache write costs 1.25 times the input price and a read a tenth or less, so set `"off"` for one-shot requests, and for Amazon Bedrock's `bedrock-runtime`, which refuses the field |
+| `openai_responses` | `"auto"` | A `prompt_cache_key` derived from the Claude Code session, else the user id, hashed. OpenAI caches by itself; the key sends a session's requests to the same cache |
+| `openai_chat` | `"off"` | The same key. Off because servers other than OpenAI often refuse it (LiteLLM does for Bedrock and Gemini) |
+
+- A client's own breakpoints or `prompt_cache_key` always win. `ttl: "1h"` has no OpenAI counterpart Rosetta sets for you: `prompt_cache_retention` depends on the model and changes how long OpenAI keeps data, so set it in `request_defaults` if you want it.
 - A model entry's `forward_cache_control` overrides the provider's.
 - With `discover`, `[models]` entries configure discovered models without adding to the list `/v1/models` returns.
 - `openai_responses` providers never receive breakpoints; setting `forward_cache_control` on them or on `anthropic` providers is a config error.
@@ -417,7 +443,40 @@ The proxy automatically translates between formats:
 | `/v1/responses` | anthropic | translate via IR |
 | `/v1/responses` | openai_chat | translate via IR |
 
-A translated `/v1/responses` request must carry the whole conversation in `input`. `previous_response_id` and `conversation` point at history that only an OpenAI Responses server stores, so Rosetta answers them with a `400` instead of replying without that history.
+A translated `/v1/responses` request must carry the whole conversation in `input`. `previous_response_id`, `conversation` and `item_reference` input items point at history that only an OpenAI Responses server stores, so Rosetta answers them with a `400` (`previous_response_not_found`, `conversation_not_supported`, `item_reference_not_supported`) instead of replying without that history.
+
+### What crosses between formats
+
+A field both formats have is mapped. A field the target cannot express is dropped, and its name (never its value) is listed in `dropped_fields` of the debug log. A field whose loss would change the answer's shape or lose the conversation is refused with a `400`.
+
+| Chat Completions | Responses | Anthropic Messages |
+|------------------|-----------|--------------------|
+| `response_format` | `text.format` | `output_config.format`; `json_object` is a `400`, Anthropic needs a schema |
+| `parallel_tool_calls` | `parallel_tool_calls` | `tool_choice.disable_parallel_tool_use` |
+| `safety_identifier`, `user` | `safety_identifier`, `user` (hashed when over 128 characters) | `metadata.user_id`; not sent to Chat providers, which often reject the field |
+| `prompt_cache_key` | `prompt_cache_key` | dropped; see [Prompt caching](#prompt-caching) |
+| `metadata` (sent only with `store: true`, as OpenAI requires) | `metadata` | dropped |
+| `service_tier`, `prompt_cache_options`, `prompt_cache_retention` | the same | dropped |
+| `store` | `store`, always sent: `false` unless the provider's `responses_store` allows it | dropped |
+| text, images, PDF and text files, in messages | the same | the same |
+| the same in tool results, except images and PDFs | the same | the same |
+| `system` and `developer` messages, at the start and later | `instructions`, `developer` items | `system` blocks, later ones as `role: "system"` messages |
+| function tools, `strict` | the same | the same |
+| `tool_choice`, `allowed_tools` included | the same | `tool_choice`; for `allowed_tools`, only the allowed tools are sent |
+| dropped (no hosted tools) | hosted `web_search` (domains allowed, location) | `web_search_*` (domains allowed or blocked, location) |
+| `reasoning_effort` | `reasoning.effort` | `output_config.effort` with adaptive thinking; `none` is `thinking: disabled`; a `budget_tokens` counts as the nearest effort |
+| dropped | `reasoning.summary` | `thinking.display: summarized` |
+| `max_tokens` | `max_output_tokens` (at least 16) | `max_tokens` (4096 when nothing sets it) |
+| `temperature` (0 to 2), `top_p` | the same | at most 1; not both, and only neutral values with thinking |
+| `stop` | dropped | `stop_sequences` |
+| `seed` | dropped | dropped |
+| dropped | dropped | `top_k` |
+
+Content the target cannot take (an audio part, an uploaded file's id from another vendor, an Anthropic `search_result`, an image in a Chat tool result) is replaced by the text `[<kind> omitted: not supported by provider '<key>']`, so the model knows something is missing. A hosted tool the target lacks (`file_search`, `bash_*`, `computer_*`…) is dropped as `tool:<type>`, and a tool setting without a counterpart as `tool_field:<name>`. A `tool_choice` that demands a dropped tool is a `400`. Tool ids that Anthropic refuses (`functions.f:0`) are rewritten the same way in the call and its result.
+
+Reasoning is signed or encrypted by the vendor that made it, and only that vendor accepts it back. A client of another format carries it in its own opaque field and returns it unchanged. If the conversation then moves to another vendor's model, its reasoning is left out of the request; Chat providers get the text of it as `reasoning_content`.
+
+Known limitation: a passthrough request is forwarded verbatim, history included. A conversation moved from a translated provider to one of the client's own format can carry reasoning that provider refuses. Claude Code recovers by itself: when a signature is rejected it removes the thinking blocks and retries.
 
 ## Usage Examples
 
@@ -494,7 +553,7 @@ With `log_completed`, each request also logs `request_completed` — at `info` f
 
 ### Debug
 
-Adds `upstream_request` and `upstream_response`; with `log_completed`, `request_completed` also carries `cache_read_tokens`, `cache_creation_tokens`, `reasoning_tokens`, `upstream_stop_reason`, `upstream_status`, `session_id` (from `x-claude-code-session-id`), `dropped_fields` and `dropped_params` (keys removed by `drop_params`; see [Request parameters](#request-parameters)). `dropped_fields` lists, by name only, the request fields translation dropped because the target format doesn't define them, and `cache_control` when the target model does not accept prompt-cache breakpoints (see [Prompt caching](#prompt-caching)). Between Chat and Responses, Rosetta forwards only the fields both define the same way: `parallel_tool_calls`, `prompt_cache_key`, `prompt_cache_options`, `prompt_cache_retention`, `safety_identifier`, `service_tier` and `store`. It forwards none between Anthropic and either OpenAI format.
+Adds `upstream_request` and `upstream_response`; with `log_completed`, `request_completed` also carries `cache_read_tokens`, `cache_creation_tokens`, `reasoning_tokens`, `upstream_stop_reason`, `upstream_status`, `session_id` (from `x-claude-code-session-id`), `dropped_fields` and `dropped_params` (keys removed by `drop_params`; see [Request parameters](#request-parameters)). `dropped_fields` lists, by name only, the request fields translation dropped because the target format doesn't define them, and `cache_control` when the target model does not accept prompt-cache breakpoints (see [Prompt caching](#prompt-caching)). See [What crosses between formats](#what-crosses-between-formats).
 
 ```json
 {"ts":"2026-09-30T13:31:17.664Z","level":"debug","event":"upstream_request","request_id":"b4f81a35294d4639","provider":"octo","path":"/v1/chat/completions","upstream_model":"deepseek-v4.1-flash","stream":true,"body_bytes":48211}

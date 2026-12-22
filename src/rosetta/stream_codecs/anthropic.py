@@ -25,7 +25,6 @@ from rosetta.ir.events import (
     PartType,
     PingEvent,
 )
-from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import Usage
 from rosetta.sse import OutboundEvent, sse_events
 from rosetta.stop_reasons import StopReason, from_anthropic, to_anthropic
@@ -67,11 +66,8 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
             if evt == "message_start":
                 msg = data.get("message", {}) or {}
                 start_usage = msg.get("usage") or {}
-                yield with_raw(
-                    MessageStartEvent(
-                        id=str(msg.get("id") or ""), model=str(msg.get("model") or "")
-                    ),
-                    msg,
+                yield MessageStartEvent(
+                    id=str(msg.get("id") or ""), model=str(msg.get("model") or "")
                 )
             elif evt == "content_block_start":
                 block = data.get("content_block", {}) or {}
@@ -85,15 +81,12 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
                     continue
                 ignored_blocks.discard(current_block)
                 index = open_blocks[current_block] = next(indices)
-                yield with_raw(
-                    PartStartEvent(
-                        index=index,
-                        part_type=part_type,
-                        call_id=block.get("id") if btype == "tool_use" else None,
-                        name=block.get("name") if btype == "tool_use" else None,
-                        redacted=btype == "redacted_thinking",
-                    ),
-                    block,
+                yield PartStartEvent(
+                    index=index,
+                    part_type=part_type,
+                    call_id=block.get("id") if btype == "tool_use" else None,
+                    name=block.get("name") if btype == "tool_use" else None,
+                    redacted=btype == "redacted_thinking",
                 )
                 if btype == "redacted_thinking":
                     yield PartDeltaEvent(
@@ -144,12 +137,9 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
             elif evt == "error":
                 err = data.get("error")
                 fields = err if isinstance(err, dict) else {"message": err}
-                yield with_raw(
-                    ErrorEvent(
-                        status=upstream_error_status(fields.get("type")),
-                        message=str(fields.get("message") or ""),
-                    ),
-                    data,
+                yield ErrorEvent(
+                    status=upstream_error_status(fields.get("type")),
+                    message=str(fields.get("message") or ""),
                 )
 
 

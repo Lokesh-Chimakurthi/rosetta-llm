@@ -1,45 +1,48 @@
-"""Anthropic Messages API codec — parse/render to/from canonical IR.
-
-Lossless reasoning round-trip: Responses' `(encrypted_content, id)` pair is
-encoded into Anthropic's `signature` field as `<encrypted>@<id>`. Decoded
-on parse by splitting on the *last* `@`.
-"""
+"""Anthropic Messages API codec: parse and render to and from canonical IR."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+import hashlib
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any, assert_never
 
 import orjson
 
 from rosetta import usage as usage_rules
-from rosetta.codecs import reasoning_carrier
-from rosetta.codecs.extras import extras_for
-from rosetta.ir.helpers import with_raw
+from rosetta.codecs import content as shared
+from rosetta.codecs import effort, limits, reasoning_carrier, response_format, turns
+from rosetta.codecs import tools as tool_rules
+from rosetta.codecs.request_fields import anthropic_user_id, untranslated
+from rosetta.codecs.target import RenderTarget
 from rosetta.ir.request import (
+    Base64Source,
     CacheControl,
     CanonicalRequest,
     ContentPart,
     DocumentPart,
+    FileSource,
     ImagePart,
+    MediaSource,
     Message,
+    OpaquePart,
     ReasoningConfig,
     ReasoningPart,
     RefusalPart,
     SamplingConfig,
+    SystemBlock,
     TextPart,
+    TextSource,
     Tool,
     ToolCallPart,
+    ToolChoice,
     ToolResultPart,
+    UrlSource,
 )
 from rosetta.ir.response import CanonicalResponse
-from rosetta.stop_reasons import from_anthropic, to_anthropic
+from rosetta.stop_reasons import StopReason, from_anthropic, to_anthropic
 
-# Anthropic requires max_tokens. `Route.request_body` adds this below the
-# configured defaults, so a `request_defaults` value replaces it.
-RENDER_FALLBACKS: Mapping[str, Any] = {"max_tokens": 4096}
-
-_REQUEST_TOP_LEVEL_KEYS = frozenset(
+_TRANSLATED_FIELDS = frozenset(
     {
         "model",
         "messages",
@@ -59,6 +62,13 @@ _REQUEST_TOP_LEVEL_KEYS = frozenset(
 )
 
 
+_TRANSLATED_NESTED = {
+    "metadata": ("user_id",),
+    "output_config": ("effort", "format"),
+    "thinking": ("type", "budget_tokens"),
+}
+
+
 def _arguments_to_text(input_value: Any) -> str:
     if isinstance(input_value, str):
         return input_value
@@ -67,236 +77,229 @@ def _arguments_to_text(input_value: Any) -> str:
     return orjson.dumps(input_value).decode()
 
 
-def _arguments_from_text(text: str) -> Any:
+def _arguments_from_text(text: str) -> dict[str, Any]:
+    """Tool arguments as the object Anthropic requires; anything else is kept under `raw_arguments`."""
     if not text:
-        empty: dict[str, Any] = {}
-        return empty
+        return {}
     try:
-        return orjson.loads(text)
+        arguments = orjson.loads(text)
     except orjson.JSONDecodeError:
-        return {"raw_arguments": text}
+        arguments = None
+    return arguments if isinstance(arguments, dict) else {"raw_arguments": text}
+
+
+def _parse_source(source: Mapping[str, Any]) -> MediaSource | None:
+    match source.get("type"):
+        case "base64":
+            return Base64Source(
+                media_type=source.get("media_type", ""), data=source.get("data", "")
+            )
+        case "url":
+            return UrlSource(url=source.get("url", ""))
+        case "file":
+            return FileSource(file_id=source.get("file_id", ""), origin="anthropic")
+        case "text":
+            return TextSource(text=source.get("data", ""))
+        case "content":
+            content = source.get("content")
+            if isinstance(content, str):
+                return TextSource(text=content)
+            blocks = [b for b in content or [] if isinstance(b, dict)]
+            if all(b.get("type") == "text" for b in blocks):
+                return TextSource(text="\n\n".join(b.get("text", "") for b in blocks))
+            return None
+        case _:
+            return None
 
 
 def _parse_content_block(block: dict[str, Any]) -> ContentPart:
     block_type = block.get("type", "")
     cc = CacheControl.from_wire(block.get("cache_control"))
     if block_type == "text":
-        return with_raw(TextPart(text=block.get("text", ""), cache_control=cc), block)
-    if block_type == "image":
-        source = block.get("source", {})
-        return with_raw(
-            ImagePart(
-                source_type="url" if source.get("type") == "url" else "base64",
-                media_type=source.get("media_type", "image/png"),
-                data=source.get("url") or source.get("data", ""),
-                cache_control=cc,
-            ),
-            block,
-        )
-    if block_type == "document":
-        source = block.get("source", {})
-        return with_raw(
-            DocumentPart(
-                media_type=source.get("media_type", "application/pdf"),
-                data=source.get("data", ""),
-                cache_control=cc,
-            ),
-            block,
-        )
+        return TextPart(text=block.get("text", ""), cache_control=cc)
+    if block_type in ("image", "document"):
+        source = _parse_source(block.get("source") or {})
+        if source is None:
+            return OpaquePart(block_type=block_type, cache_control=cc)
+        if block_type == "image":
+            return ImagePart(source=source, cache_control=cc)
+        return DocumentPart(source=source, title=block.get("title"), cache_control=cc)
     if block_type == "tool_use":
-        return with_raw(
-            ToolCallPart(
-                call_id=block.get("id", ""),
-                name=block.get("name", ""),
-                arguments_json_text=_arguments_to_text(block.get("input")),
-                cache_control=cc,
-            ),
-            block,
+        return ToolCallPart(
+            call_id=block.get("id", ""),
+            name=block.get("name", ""),
+            arguments_json_text=_arguments_to_text(block.get("input")),
+            cache_control=cc,
         )
     if block_type == "tool_result":
-        content = block.get("content", "")
-        parts: list[ContentPart] = []
-        if isinstance(content, str):
-            parts.append(TextPart(text=content))
-        elif isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict):
-                    parts.append(_parse_content_block(item))
-        return with_raw(
-            ToolResultPart(
-                call_id=block.get("tool_use_id", ""),
-                content_parts=parts,
-                is_error=bool(block.get("is_error", False)),
-                cache_control=cc,
-            ),
-            block,
+        return ToolResultPart(
+            call_id=block.get("tool_use_id", ""),
+            content_parts=_parse_content(block.get("content")),
+            is_error=bool(block.get("is_error", False)),
+            cache_control=cc,
         )
-    if block_type == "thinking":
-        signature = block.get("signature", "")
-        encrypted, rid = reasoning_carrier.decode_signature(signature)
-        return with_raw(
-            ReasoningPart(
-                visibility="visible",
-                text=block.get("thinking", ""),
-                signature=signature,
-                encrypted_content=encrypted,
-                reasoning_id=rid,
-                cache_control=cc,
-            ),
-            block,
-        )
-    if block_type == "redacted_thinking":
-        return with_raw(
-            ReasoningPart(
-                visibility="redacted",
-                text="",
-                signature=block.get("data", ""),
-            ),
-            block,
-        )
-    if block_type == "refusal":
-        return with_raw(RefusalPart(text=block.get("refusal", "") or block.get("text", "")), block)
-    return with_raw(TextPart(text=str(block)), block)
+    if block_type in ("thinking", "redacted_thinking"):
+        return reasoning_carrier.decode("anthropic", block)
+    return OpaquePart(block_type=block_type, cache_control=cc)
 
 
-def _render_content_part(part: ContentPart) -> dict[str, Any]:
-    cc = part.cache_control.to_wire() if part.cache_control is not None else None
-    if isinstance(part, TextPart):
-        block: dict[str, Any] = {"type": "text", "text": part.text}
-        if cc:
-            block["cache_control"] = cc
+def _parse_content(content: object) -> list[ContentPart]:
+    """`content` or `system`: a string or a list of blocks."""
+    if isinstance(content, str):
+        return [TextPart(text=content)]
+    if isinstance(content, list):
+        return [_parse_content_block(block) for block in content if isinstance(block, dict)]
+    return []
+
+
+def _tool_use_block(part: ToolCallPart, call_id: str) -> dict[str, Any]:
+    return {
+        "type": "tool_use",
+        "id": call_id,
+        "name": part.name,
+        "input": _arguments_from_text(part.arguments_json_text),
+    }
+
+
+def _text_block(text: str) -> dict[str, Any] | None:
+    # Anthropic refuses empty and whitespace-only text blocks.
+    return {"type": "text", "text": text} if text.strip() else None
+
+
+def _image_block(part: ImagePart) -> dict[str, Any] | None:
+    match part.source:
+        case Base64Source() | UrlSource() as source:
+            return {"type": "image", "source": source.model_dump()}
+        case FileSource() | TextSource():
+            return None
+        case unreachable:
+            assert_never(unreachable)
+
+
+def _document_block(part: DocumentPart) -> dict[str, Any] | None:
+    source: dict[str, Any]
+    if (text := shared.plain_text(part)) is not None:
+        source = {"type": "text", "media_type": "text/plain", "data": text}
+    elif isinstance(part.source, UrlSource) or (
+        isinstance(part.source, Base64Source) and part.source.media_type == "application/pdf"
+    ):
+        source = part.source.model_dump()
+    else:
+        return None
+    block: dict[str, Any] = {"type": "document", "source": source}
+    if title := part.title or part.filename:
+        block["title"] = title
+    return block
+
+
+_INVALID_ID_CHARACTER = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _tool_id(call_id: str, unnamed: int) -> str:
+    """`call_id` as Anthropic accepts it; `unnamed` counts the calls so far without an id."""
+    if not call_id:
+        return "toolu_" + hashlib.sha256(f"unnamed:{unnamed}".encode()).hexdigest()[:16]
+    return _INVALID_ID_CHARACTER.sub("_", call_id)
+
+
+class _RequestBlocks:
+    """Renders the content blocks of one request.
+
+    Holds the request's tool ids: Anthropic takes only `[A-Za-z0-9_-]` in
+    them, and some servers issue others (`functions.f:0`). A call and its
+    result go through the same rule, so they still match; calls without an
+    id pair up in order with the results without one.
+    """
+
+    def __init__(self, target: RenderTarget) -> None:
+        self._target = target
+        self._unnamed_calls = 0
+        self._unnamed_results = 0
+
+    def render(self, parts: Sequence[ContentPart]) -> list[dict[str, Any]]:
+        return [block for part in parts if (block := self._block(part)) is not None]
+
+    def _block(self, part: ContentPart) -> dict[str, Any] | None:
+        block: dict[str, Any] | None
+        match part:
+            case TextPart() | RefusalPart():
+                block = _text_block(part.text)
+            case ImagePart():
+                block = _image_block(part) or self._omitted(part)
+            case DocumentPart():
+                block = _document_block(part) or self._omitted(part)
+            case ToolCallPart():
+                self._unnamed_calls += not part.call_id
+                block = _tool_use_block(part, _tool_id(part.call_id, self._unnamed_calls))
+            case ToolResultPart():
+                self._unnamed_results += not part.call_id
+                block = self._tool_result(part, _tool_id(part.call_id, self._unnamed_results))
+            case ReasoningPart():
+                return reasoning_carrier.for_provider("anthropic", part)
+            case OpaquePart():
+                block = self._omitted(part)
+            case unreachable:
+                assert_never(unreachable)
+        if block is not None and part.cache_control is not None:
+            block["cache_control"] = part.cache_control.to_wire()
         return block
-    if isinstance(part, ImagePart):
-        if part.source_type == "url":
-            block = {"type": "image", "source": {"type": "url", "url": part.data}}
-        else:
-            block = {
-                "type": "image",
-                "source": {"type": "base64", "media_type": part.media_type, "data": part.data},
-            }
-        if cc:
-            block["cache_control"] = cc
-        return block
-    if isinstance(part, DocumentPart):
-        block = {
-            "type": "document",
-            "source": {"type": "base64", "media_type": part.media_type, "data": part.data},
+
+    def _omitted(self, part: ContentPart) -> dict[str, Any]:
+        return {"type": "text", "text": shared.omitted(part, self._target)}
+
+    def _tool_result(self, part: ToolResultPart, call_id: str) -> dict[str, Any]:
+        content: str | list[dict[str, Any]] = self.render(part.content_parts)
+        if len(part.content_parts) == 1 and isinstance(only := part.content_parts[0], TextPart):
+            content = only.text
+        block: dict[str, Any] = {
+            "type": "tool_result",
+            "tool_use_id": call_id,
+            "content": content,
         }
-        if cc:
-            block["cache_control"] = cc
-        return block
-    if isinstance(part, ToolCallPart):
-        block = {
-            "type": "tool_use",
-            "id": part.call_id,
-            "name": part.name,
-            "input": _arguments_from_text(part.arguments_json_text),
-        }
-        if cc:
-            block["cache_control"] = cc
-        return block
-    if isinstance(part, ToolResultPart):
-        if not part.content_parts:
-            content: str | list[dict[str, Any]] = ""
-        elif len(part.content_parts) == 1 and isinstance(part.content_parts[0], TextPart):
-            content = part.content_parts[0].text
-        else:
-            content = [
-                _render_content_part(cp)
-                for cp in part.content_parts
-                if isinstance(cp, TextPart | ImagePart | DocumentPart)
-            ]
-        block = {"type": "tool_result", "tool_use_id": part.call_id, "content": content}
-        if cc:
-            block["cache_control"] = cc
         if part.is_error:
             block["is_error"] = True
         return block
-    if isinstance(part, ReasoningPart):
-        if part.visibility == "redacted":
-            return {"type": "redacted_thinking", "data": part.signature}
-        signature = part.signature or reasoning_carrier.encode_signature(
-            part.encrypted_content, part.reasoning_id
-        )
-        block = {"type": "thinking", "thinking": part.text, "signature": signature}
-        if cc:
-            block["cache_control"] = cc
-        return block
-    if isinstance(part, RefusalPart):
-        return {"type": "refusal", "refusal": part.text}
-    return {"type": "text", "text": str(part)}
+
+
+def _render_response_part(part: ContentPart) -> dict[str, Any] | None:
+    match part:
+        case TextPart() | RefusalPart():
+            return {"type": "text", "text": part.text} if part.text else None
+        case ToolCallPart():
+            # Verbatim: the client's tool results and auto mode verdicts name it.
+            return _tool_use_block(part, part.call_id)
+        case ReasoningPart():
+            return reasoning_carrier.for_client("anthropic", part)
+        case _:
+            return None
 
 
 def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
-    messages: list[Message] = []
-    for msg in payload.get("messages", []):
-        role = msg.get("role", "user")
-        if role not in ("user", "assistant"):
-            continue
-        content = msg.get("content", "")
-        parts: list[ContentPart] = []
-        if isinstance(content, str):
-            parts.append(TextPart(text=content))
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict):
-                    parts.append(_parse_content_block(block))
-        messages.append(with_raw(Message(role=role, parts=parts), msg))
-
-    system_raw = payload.get("system")
-    system: str | list[TextPart] | None
-    if isinstance(system_raw, str):
-        system = system_raw
-    elif isinstance(system_raw, list):
-        system = [
-            TextPart(
-                text=b.get("text", ""),
-                cache_control=CacheControl.from_wire(b.get("cache_control")),
-            )
-            if isinstance(b, dict)
-            else TextPart(text=str(b))
-            for b in system_raw
-        ]
-    else:
-        system = None
-
-    tools = [
-        with_raw(
-            Tool(
-                name=t.get("name", ""),
-                description=t.get("description", ""),
-                input_schema=t.get("input_schema", {}),
-                cache_control=CacheControl.from_wire(t.get("cache_control")),
-            ),
-            t,
-        )
-        for t in payload.get("tools", [])
-        if isinstance(t, dict)
+    messages = [
+        Message(role=role, parts=_parse_content(msg.get("content")))
+        for msg in payload.get("messages") or []
+        if (role := msg.get("role", "user")) in ("user", "assistant", "system")
+    ]
+    system = [
+        SystemBlock(text=part.text, cache_control=part.cache_control)
+        for part in _parse_content(payload.get("system"))
+        if isinstance(part, TextPart)
     ]
 
-    reasoning = ReasoningConfig()
-    thinking = payload.get("thinking")
-    if isinstance(thinking, dict):
-        ttype = thinking.get("type")
-        if ttype in ("enabled", "adaptive", "disabled"):
-            reasoning.thinking_type = ttype
-        budget = thinking.get("budget_tokens")
-        if isinstance(budget, int):
-            reasoning.budget_tokens = budget
-    output_config = payload.get("output_config")
-    if isinstance(output_config, dict):
-        effort = output_config.get("effort")
-        if effort in ("low", "medium", "high", "xhigh", "max"):
-            reasoning.effort = effort
+    tools = [_parse_tool(t) for t in payload.get("tools") or [] if isinstance(t, dict)]
 
-    raw_extras = {k: v for k, v in payload.items() if k not in _REQUEST_TOP_LEVEL_KEYS}
+    output_config = payload.get("output_config") or {}
+    tool_choice = payload.get("tool_choice")
+    one_at_a_time = isinstance(tool_choice, dict) and tool_choice.get("disable_parallel_tool_use")
 
     return CanonicalRequest(
+        source_format="anthropic",
         model=payload.get("model", ""),
         messages=messages,
         system=system,
         tools=tools,
-        tool_choice=payload.get("tool_choice", "auto"),
+        tool_choice=_parse_tool_choice(tool_choice),
+        parallel_tool_calls=False if one_at_a_time else None,
         max_output_tokens=payload.get("max_tokens"),
         sampling=SamplingConfig(
             temperature=payload.get("temperature"),
@@ -304,131 +307,193 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
             top_k=payload.get("top_k"),
         ),
         stop_sequences=list(payload.get("stop_sequences") or []),
-        reasoning=reasoning,
+        reasoning=ReasoningConfig(effort=effort.from_anthropic(payload)),
         stream=bool(payload.get("stream", False)),
-        metadata=payload.get("metadata") or {},
-        raw_extras=raw_extras,
-        raw_extras_format="anthropic",
+        response_format=response_format.from_anthropic(output_config.get("format")),
+        user_id=(payload.get("metadata") or {}).get("user_id"),
+        untranslated=(
+            *untranslated(payload, _TRANSLATED_FIELDS, _TRANSLATED_NESTED),
+            *effort.unknown("output_config.effort", output_config.get("effort")),
+        ),
     )
 
 
-def _enforce_tool_result_ordering(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Anthropic requires tool_result blocks to precede text in user messages."""
-    tool_results = [p for p in parts if p.get("type") == "tool_result"]
-    others = [p for p in parts if p.get("type") != "tool_result"]
-    return tool_results + others
+def _user_message(content: list[dict[str, Any]]) -> dict[str, Any]:
+    """One user turn; Anthropic wants its tool results before everything else."""
+    ordered = sorted(content, key=lambda block: block["type"] != "tool_result")
+    return {"role": "user", "content": ordered}
 
 
-def render_request(ir: CanonicalRequest) -> dict[str, Any]:
-    body: dict[str, Any] = {"model": ir.model, "messages": []}
-    if ir.max_output_tokens:
-        body["max_tokens"] = ir.max_output_tokens
+def _render_messages(messages: Sequence[Message], blocks: _RequestBlocks) -> list[dict[str, Any]]:
+    """The conversation, with system messages where Anthropic takes them.
 
-    if ir.system is not None:
-        if isinstance(ir.system, list):
-            body["system"] = [_render_content_part(p) for p in ir.system]
+    That is right after a user turn, before the assistant's answer to it or
+    at the end; anywhere else is a 400:
+    https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
+    A system message from elsewhere waits for the end of the next user turn.
+    """
+    rendered: list[dict[str, Any]] = []
+    user: list[dict[str, Any]] = []
+    system: list[dict[str, Any]] = []
+
+    def end_user_turn() -> None:
+        if not user:
+            return
+        rendered.append(_user_message(user))
+        if system:
+            rendered.append({"role": "system", "content": [*system]})
+        user.clear()
+        system.clear()
+
+    for message in turns.coalesced(messages):
+        content = blocks.render(message.parts)
+        if message.role == "system":
+            system += content
+        elif message.role == "assistant":
+            if content:
+                end_user_turn()
+                rendered.append({"role": "assistant", "content": content})
         else:
-            body["system"] = ir.system
+            user += content
+    end_user_turn()
+    if system:
+        # The conversation ends on an assistant turn, where no system message can follow.
+        for block in system:
+            block["text"] = f"System: {block['text']}"
+        rendered.append(_user_message(system))
+    return rendered
 
-    pending_tool_results: list[dict[str, Any]] = []
 
-    for msg in ir.messages:
-        if msg.role == "system":
-            continue
+def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
+    max_tokens = limits.max_output_tokens(ir, target) or target.default_max_tokens
+    body: dict[str, Any] = {"model": ir.model, "max_tokens": max_tokens}
 
-        if msg.role == "tool":
-            for part in msg.parts:
-                if isinstance(part, ToolResultPart):
-                    pending_tool_results.append(_render_content_part(part))
-            continue
+    system, messages = turns.arranged(ir, target)
+    blocks = _RequestBlocks(target)
+    if rendered_system := blocks.render(turns.as_text(system)):
+        body["system"] = rendered_system
+    body["messages"] = _render_messages(messages, blocks)
 
-        rendered = [_render_content_part(p) for p in msg.parts]
-
-        if msg.role == "user":
-            content = pending_tool_results + rendered
-            pending_tool_results = []
-            content = _enforce_tool_result_ordering(content)
-            body["messages"].append({"role": "user", "content": content})
-        elif msg.role == "assistant":
-            if pending_tool_results:
-                body["messages"].append(
-                    {
-                        "role": "user",
-                        "content": _enforce_tool_result_ordering(pending_tool_results),
-                    }
-                )
-                pending_tool_results = []
-            body["messages"].append({"role": "assistant", "content": rendered})
-
-    if pending_tool_results:
-        body["messages"].append(
-            {"role": "user", "content": _enforce_tool_result_ordering(pending_tool_results)}
-        )
-
-    if ir.tools:
-        tools: list[dict[str, Any]] = []
-        for t in ir.tools:
-            tool_body: dict[str, Any] = {}
-            if hasattr(t, "_raw") and isinstance(t._raw, dict):
-                tool_body.update(t._raw)
-            tool_body["name"] = t.name
-            tool_body["description"] = t.description
-            tool_body["input_schema"] = t.input_schema or {"type": "object", "properties": {}}
-            tool_body.pop("cache_control", None)
-            if t.cache_control is not None:
-                tool_body["cache_control"] = t.cache_control.to_wire()
-            tools.append(tool_body)
-        body["tools"] = tools
-        body["tool_choice"] = _render_tool_choice(ir.tool_choice)
-
-    if ir.sampling.temperature is not None:
-        body["temperature"] = ir.sampling.temperature
-    if ir.sampling.top_p is not None:
-        body["top_p"] = ir.sampling.top_p
-    if ir.sampling.top_k is not None:
-        body["top_k"] = ir.sampling.top_k
+    body.update(_render_tools(ir, target))
 
     if ir.stop_sequences:
         body["stop_sequences"] = ir.stop_sequences
 
-    # Reasoning / thinking
-    if ir.reasoning.thinking_type == "disabled":
-        body["thinking"] = {"type": "disabled"}
-    elif ir.reasoning.budget_tokens or ir.reasoning.thinking_type:
-        thinking_obj: dict[str, Any] = {"type": ir.reasoning.thinking_type or "enabled"}
-        if ir.reasoning.budget_tokens:
-            thinking_obj["budget_tokens"] = ir.reasoning.budget_tokens
-        body["thinking"] = thinking_obj
-    if ir.reasoning.effort:
-        body.setdefault("output_config", {})["effort"] = ir.reasoning.effort
+    choice = body.get("tool_choice", {}).get("type")
+    body.update(
+        effort.for_anthropic(
+            ir,
+            target,
+            max_tokens=max_tokens,
+            forced_tool=choice in ("any", "tool"),
+        )
+    )
+    thinking = body.get("thinking", {}).get("type") in ("adaptive", "enabled")
+    body.update(limits.anthropic_sampling(ir, target, thinking=thinking))
+    if (output_format := response_format.to_anthropic(ir, target)) is not None:
+        body.setdefault("output_config", {})["format"] = output_format
 
+    if (user_id := anthropic_user_id(ir, target)) is not None:
+        body["metadata"] = {"user_id": user_id}
     if ir.metadata:
-        body["metadata"] = ir.metadata
+        target.drop("metadata")
+    if ir.prompt_cache_key is not None:
+        target.drop("prompt_cache_key")
     if ir.stream:
         body["stream"] = True
+    if target.prompt_cache and not ir.has_cache_control():
+        # Anthropic then keeps the breakpoint on the conversation's last block.
+        body["cache_control"] = {"type": "ephemeral"}
 
-    for k, v in extras_for(ir, "anthropic").items():
-        body.setdefault(k, v)
+    target.drop(*ir.untranslated, *ir.openai.to_wire())
 
     return body
 
 
-def _render_tool_choice(tool_choice: Any) -> Any:
-    if isinstance(tool_choice, dict):
-        raw = dict(tool_choice)
-        if raw.get("type") == "function":
-            name = (raw.get("function") or {}).get("name")
-            raw = {"type": "tool", "name": name} if name else {"type": "auto"}
-        if "disable_parallel_tool_use" in raw:
-            raw.setdefault("type", "auto")
-        return raw
-    if tool_choice == "auto":
-        return {"type": "auto"}
-    if tool_choice in ("any", "required"):
-        return {"type": "any"}
-    if tool_choice == "none":
-        return {"type": "none"}
-    return tool_choice
+_CLIENT_TOOL_FIELDS = ("type", "name", "description", "input_schema", "strict", "cache_control")
+_WEB_SEARCH_FIELDS = (
+    "type",
+    "name",
+    "allowed_domains",
+    "blocked_domains",
+    "user_location",
+    "cache_control",
+)
+# The oldest version, which every model with web search accepts.
+_WEB_SEARCH_TYPE = "web_search_20250305"
+
+
+def _parse_tool(tool: dict[str, Any]) -> Tool:
+    cc = CacheControl.from_wire(tool.get("cache_control"))
+    tool_type = tool.get("type") or "custom"
+    if tool_type == "custom":
+        return Tool(
+            name=tool.get("name", ""),
+            description=tool.get("description") or "",
+            input_schema=tool.get("input_schema") or {},
+            strict=tool.get("strict"),
+            untranslated=tool_rules.unknown_fields(tool, _CLIENT_TOOL_FIELDS),
+            cache_control=cc,
+        )
+    return Tool(
+        name=tool_rules.hosted_name(tool_type, tool.get("name")),
+        hosted_type=tool_type,
+        web_search=tool_rules.web_search(tool_type, tool, tool),
+        untranslated=tool_rules.unknown_fields(tool, _WEB_SEARCH_FIELDS),
+        cache_control=cc,
+    )
+
+
+def _render_tool(tool: Tool) -> dict[str, Any]:
+    body: dict[str, Any]
+    if tool.web_search is not None:
+        settings = tool.web_search.model_dump(exclude_none=True)
+        body = {"type": _WEB_SEARCH_TYPE, "name": tool.name, **settings}
+    else:
+        body = {
+            "name": tool.name,
+            "input_schema": tool.input_schema or {"type": "object", "properties": {}},
+        }
+        if tool.description:
+            body["description"] = tool.description
+        if tool.strict:
+            body["strict"] = True
+    if tool.cache_control is not None:
+        body["cache_control"] = tool.cache_control.to_wire()
+    return body
+
+
+def _parse_tool_choice(value: object) -> ToolChoice | None:
+    if not isinstance(value, dict):
+        return None
+    if value.get("type") == "tool":
+        return ToolChoice(mode="tool", name=value.get("name"))
+    return ToolChoice(mode=tool_rules.mode(value.get("type")))
+
+
+def _render_tools(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
+    """`tools` and `tool_choice`; Anthropic has no `allowed` list, so only those tools are sent."""
+    tools, choice = tool_rules.selected(ir, target, searches=True)
+    if not tools:
+        return {}
+    rendered: dict[str, Any] | None = None
+    match choice:
+        case None:
+            pass
+        case ToolChoice(mode="tool"):
+            rendered = {"type": "tool", "name": choice.name}
+        case ToolChoice(mode="required"):
+            rendered = {"type": "any"}
+        case _:
+            rendered = {"type": choice.mode}
+    if choice is not None and choice.allowed is not None:
+        tools = [t for t in tools if t.name in choice.allowed]
+        if not tools:
+            return {}
+    if ir.parallel_tool_calls is False and (choice is None or choice.mode != "none"):
+        rendered = {**(rendered or {"type": "auto"}), "disable_parallel_tool_use": True}
+    body: dict[str, Any] = {"tools": [_render_tool(t) for t in tools]}
+    return body if rendered is None else {**body, "tool_choice": rendered}
 
 
 def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
@@ -442,20 +507,22 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
     stop_reason = payload.get("stop_reason") or ""
     usage_data = payload.get("usage", {}) or {}
 
-    return with_raw(
-        CanonicalResponse(
-            id=str(payload.get("id") or ""),
-            model=str(payload.get("model") or ""),
-            output_messages=output_messages,
-            stop=from_anthropic(stop_reason, stop_sequence=payload.get("stop_sequence")),
-            usage=usage_rules.from_anthropic(usage_data),
-        ),
-        payload,
+    return CanonicalResponse(
+        id=str(payload.get("id") or ""),
+        model=str(payload.get("model") or ""),
+        output_messages=output_messages,
+        stop=from_anthropic(stop_reason, stop_sequence=payload.get("stop_sequence")),
+        usage=usage_rules.from_anthropic(usage_data),
     )
 
 
 def render_response(ir: CanonicalResponse) -> dict[str, Any]:
-    content = [_render_content_part(part) for msg in ir.output_messages for part in msg.parts]
+    parts = [part for msg in ir.output_messages for part in msg.parts]
+    content = [block for part in parts if (block := _render_response_part(part)) is not None]
+    stop = ir.stop.reason
+    # Anthropic has no refusal content: a refusal is text, and the stop says refusal.
+    if stop is StopReason.END_TURN and any(isinstance(p, RefusalPart) for p in parts):
+        stop = StopReason.REFUSAL
 
     return {
         "id": ir.id,
@@ -463,7 +530,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
         "role": "assistant",
         "model": ir.model,
         "content": content,
-        "stop_reason": to_anthropic(ir.stop.reason),
+        "stop_reason": to_anthropic(stop),
         "stop_sequence": ir.stop.stop_sequence,
         "usage": usage_rules.to_anthropic(ir.usage),
     }

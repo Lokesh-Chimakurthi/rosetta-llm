@@ -60,6 +60,39 @@
     "Capabilities": {
       "additionalProperties": false,
       "properties": {
+        "adaptive_thinking": {
+          "default": true,
+          "title": "Adaptive Thinking",
+          "type": "boolean"
+        },
+        "effort_levels": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/EffortLevel"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Effort Levels"
+        },
+        "mid_conversation_system": {
+          "default": true,
+          "title": "Mid Conversation System",
+          "type": "boolean"
+        },
+        "sampling_params": {
+          "items": {
+            "$ref": "#/$defs/SamplingParam"
+          },
+          "title": "Sampling Params",
+          "type": "array"
+        },
         "structured_output": {
           "default": true,
           "title": "Structured Output",
@@ -83,6 +116,18 @@
       },
       "title": "Capabilities",
       "type": "object"
+    },
+    "EffortLevel": {
+      "enum": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
     },
     "JsonValue": {},
     "LimitsConfig": {
@@ -133,6 +178,19 @@
           ],
           "default": null,
           "title": "Forward Cache Control"
+        },
+        "max_output_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Output Tokens"
         },
         "request_defaults": {
           "additionalProperties": {
@@ -275,6 +333,22 @@
         "limits": {
           "$ref": "#/$defs/LimitsConfig"
         },
+        "prompt_cache": {
+          "anyOf": [
+            {
+              "enum": [
+                "auto",
+                "off"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt Cache"
+        },
         "request_defaults": {
           "additionalProperties": {
             "$ref": "#/$defs/JsonValue"
@@ -288,6 +362,11 @@
           },
           "title": "Request Overrides",
           "type": "object"
+        },
+        "responses_store": {
+          "default": false,
+          "title": "Responses Store",
+          "type": "boolean"
         },
         "timeout": {
           "$ref": "#/$defs/TimeoutConfig"
@@ -355,6 +434,15 @@
       },
       "title": "ProxyConfig",
       "type": "object"
+    },
+    "SamplingParam": {
+      "enum": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "seed"
+      ],
+      "type": "string"
     },
     "TimeoutConfig": {
       "additionalProperties": false,

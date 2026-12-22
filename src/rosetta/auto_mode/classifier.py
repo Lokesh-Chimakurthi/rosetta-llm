@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import orjson
@@ -26,7 +26,6 @@ from rosetta.auto_mode.instructions import (
 )
 from rosetta.codecs.registry import (
     PARSE_RESPONSE,
-    RENDER_FALLBACKS,
     RENDER_REQUEST,
     UPSTREAM_PATH,
 )
@@ -35,9 +34,11 @@ from rosetta.ir.request import (
     CanonicalRequest,
     Message,
     RefusalPart,
+    SystemBlock,
     TextPart,
     Tool,
     ToolCallPart,
+    ToolChoice,
 )
 from rosetta.observability import get_logger, sub_request_log
 from rosetta.routing import Route, resolve_model
@@ -129,7 +130,7 @@ _TOOLS = [
     )
 ]
 # Each codec renders this as its format's "call exactly this tool".
-_TOOL_CHOICE = {"type": "tool", "name": VERDICT_TOOL}
+_TOOL_CHOICE = ToolChoice(mode="tool", name=VERDICT_TOOL)
 
 
 class _ReplyVerdict(BaseModel):
@@ -223,9 +224,11 @@ class Classifier:
             return {}
         # The provider's request parameters apply here too: a field its gateway
         # requires is as required for the classifier's calls.
+        # No automatic caching: every call ends in a new transcript, so it would pay for a
+        # cache write that nothing reads.
+        target = replace(self.route.render_target(), prompt_cache=False)
         body, _ = self.route.request_body(
-            RENDER_REQUEST[self.route.provider.format](self._request(session, calls)),
-            RENDER_FALLBACKS[self.route.provider.format],
+            RENDER_REQUEST[self.route.provider.format](self._request(session, calls), target),
         )
         try:
             async with asyncio.timeout(self._timeout_s):
@@ -256,7 +259,7 @@ class Classifier:
         )
         return CanonicalRequest(
             model=self.route.upstream_name,
-            system=self.instructions.system_prompt,
+            system=[SystemBlock(text=self.instructions.system_prompt)],
             messages=[Message(role="user", parts=[TextPart(text=text)])],
             tools=_TOOLS,
             tool_choice=_TOOL_CHOICE,

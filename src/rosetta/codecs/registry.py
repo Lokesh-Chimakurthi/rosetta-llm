@@ -8,6 +8,7 @@ from typing import Any
 from rosetta.codecs import anthropic as ac_codec
 from rosetta.codecs import openai_chat as oc_codec
 from rosetta.codecs import openai_responses as or_codec
+from rosetta.codecs.target import RenderTarget
 from rosetta.config import Format
 from rosetta.ir.request import CanonicalRequest
 from rosetta.ir.response import CanonicalResponse
@@ -17,7 +18,7 @@ from rosetta.stream_codecs import openai_chat as oc_stream
 from rosetta.stream_codecs import openai_responses as or_stream
 
 type ParseRequest = Callable[[dict[str, Any]], CanonicalRequest]
-type RenderRequest = Callable[[CanonicalRequest], dict[str, Any]]
+type RenderRequest = Callable[[CanonicalRequest, RenderTarget], dict[str, Any]]
 type ParseResponse = Callable[[dict[str, Any]], CanonicalResponse]
 type RenderResponse = Callable[[CanonicalResponse], dict[str, Any]]
 type StreamParse = Callable[[AsyncGenerator[bytes]], AsyncGenerator[Any]]
@@ -32,14 +33,6 @@ RENDER_REQUEST: Mapping[Format, RenderRequest] = {
     "anthropic": ac_codec.render_request,
     "openai_chat": oc_codec.render_request,
     "openai_responses": or_codec.render_request,
-}
-# Fields a rendered request still needs when neither the client nor a
-# `request_defaults` entry sets them; `Route.request_body` merges them below
-# every other layer.
-RENDER_FALLBACKS: Mapping[Format, Mapping[str, Any]] = {
-    "anthropic": ac_codec.RENDER_FALLBACKS,
-    "openai_chat": {},
-    "openai_responses": {},
 }
 PARSE_RESPONSE: Mapping[Format, ParseResponse] = {
     "anthropic": ac_codec.parse_response,

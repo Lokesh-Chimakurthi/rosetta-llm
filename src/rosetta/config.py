@@ -32,6 +32,9 @@ from pydantic import (
 
 Format = Literal["openai_chat", "openai_responses", "anthropic"]
 LogLevel = Literal["debug", "info", "warning", "error"]
+# Reasoning effort, lowest first: OpenAI's and Anthropic's levels together.
+type EffortLevel = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+type SamplingParam = Literal["temperature", "top_p", "top_k", "seed"]
 # Who answers Claude Code's auto mode review for an `anthropic` provider.
 AutoModeReview = Literal["upstream", "rosetta"]
 
@@ -122,6 +125,19 @@ class Capabilities(_Table):
     vision: bool = True
     thinking: bool = True
     structured_output: bool = True
+    # System messages after the conversation has started. Some models refuse them (Claude
+    # Opus 4.7 and Sonnet 5, chat templates that want the system message first); false
+    # moves them to the start.
+    mid_conversation_system: bool = True
+    # The efforts the model accepts; any other is sent as the nearest of these. None: as the
+    # client sent it, but `max` as `xhigh` to OpenAI formats, where many models lack `max`.
+    effort_levels: Annotated[list[EffortLevel], Field(min_length=1)] | None = None
+    # `anthropic` only. false for Claude 4.5 and older, which think to a token budget.
+    adaptive_thinking: bool = True
+    # The sampling parameters the model accepts; the others are not sent to it.
+    sampling_params: list[SamplingParam] = Field(
+        default_factory=lambda: ["temperature", "top_p", "top_k", "seed"]
+    )
 
 
 # Rosetta owns these, or a request without them is not a request.
@@ -165,6 +181,9 @@ class ModelConfig(_RequestParams):
 
     upstream_name: Annotated[str, StringConstraints(min_length=1)] | None = None
     supports: Capabilities = Field(default_factory=Capabilities)
+    # The most output tokens the model can write. Translated requests asking for more get
+    # this; Anthropic, which requires a limit, gets it when the client sets none.
+    max_output_tokens: int | None = Field(default=None, ge=1)
     # `openai_chat` only; None inherits the provider's `forward_cache_control`.
     forward_cache_control: bool | None = None
 
@@ -240,6 +259,13 @@ class ProviderConfig(_RequestParams):
     # Opt a model out where its upstream rejects the field (strict Chat
     # servers) or fails on it (LiteLLM's Gemini route answers 404).
     forward_cache_control: bool = True
+    # `openai_responses` only: whether the provider may store translated responses. The
+    # clients of other formats cannot refer to a stored response, so nothing needs it.
+    responses_store: bool = False
+    # Caching a translated request the client set no breakpoints on: Anthropic's automatic
+    # caching, or a `prompt_cache_key` for OpenAI formats. None is `auto`, but `off` for
+    # `openai_chat`, where servers other than OpenAI often refuse the key.
+    prompt_cache: Literal["auto", "off"] | None = None
     # `rosetta` for Anthropic-format providers that cannot review tool calls
     # themselves; other formats are always reviewed by Rosetta.
     auto_mode_review: AutoModeReview = "upstream"
@@ -259,6 +285,10 @@ class ProviderConfig(_RequestParams):
                 "forward_cache_control applies only to 'openai_chat' providers; remove it "
                 "(anthropic providers always forward cache_control, openai_responses has "
                 "no such field)"
+            )
+        if self.responses_store and self.format != "openai_responses":
+            raise ValueError(
+                "responses_store applies only to 'openai_responses' providers; remove it"
             )
         return self
 
@@ -298,6 +328,13 @@ class ProviderConfig(_RequestParams):
         if self.forward_headers is None:
             return ("anthropic-*",) if self.format == "anthropic" else ()
         return tuple(pattern.lower() for pattern in self.forward_headers)
+
+    @property
+    def caches_prompts(self) -> bool:
+        """`prompt_cache`, or the format's default."""
+        if self.prompt_cache is None:
+            return self.format != "openai_chat"
+        return self.prompt_cache == "auto"
 
     @property
     def credential(self) -> str | None:

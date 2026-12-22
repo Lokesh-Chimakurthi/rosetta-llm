@@ -477,8 +477,29 @@ def test_responses_server_state_to_other_format_is_a_400_with_the_remedy(
         json={"model": "abc/m1", "input": "and then?", "previous_response_id": "resp_1"},
     )
     assert r.status_code == 400
-    assert "full conversation in 'input'" in r.json()["error"]["message"]
+    error = r.json()["error"]
+    assert "full conversation in 'input'" in error["message"]
+    assert (error["type"], error["code"], error["param"]) == (
+        "invalid_request",
+        "previous_response_not_found",
+        "previous_response_id",
+    )
     assert fake.requests == []
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_responses_store_reaches_the_provider(stored: bool) -> None:
+    fake = FakeUpstream()
+    fake.add_sse("resp", "/responses", "text")
+    provider = {
+        "format": "openai_responses",
+        "base_url": "https://resp.test/v1",
+        "responses_store": stored,
+    }
+    body = {"model": "resp/m", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
+    with build_client({"providers": {"resp": provider}}, fake) as client:
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+    assert fake.requests[-1].json()["store"] is stored
 
 
 _EPHEMERAL = {"type": "ephemeral"}
@@ -929,11 +950,18 @@ def test_translated_body_gets_configured_params(stream: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    ("client_max", "default_max", "sent_max"),
-    [(None, None, 4096), (None, 32000, 32000), (100, 32000, 100)],
+    ("client_max", "default_max", "model_max", "sent_max"),
+    [
+        (None, None, None, 4096),
+        (None, 32000, None, 32000),
+        (None, None, 64000, 64000),
+        (None, 32000, 64000, 32000),
+        (100, 32000, 64000, 100),
+        (64001, None, 64000, 64000),
+    ],
 )
-def test_anthropic_max_tokens_is_the_clients_else_the_default_else_4096(
-    client_max: int | None, default_max: int | None, sent_max: int
+def test_anthropic_max_tokens_is_the_clients_else_the_default_else_the_models_else_4096(
+    client_max: int | None, default_max: int | None, model_max: int | None, sent_max: int
 ) -> None:
     provider: dict[str, Any] = {"format": "anthropic", "base_url": "https://anth.test/v1"}
     if default_max is not None:
@@ -946,9 +974,49 @@ def test_anthropic_max_tokens_is_the_clients_else_the_default_else_4096(
     }
     if client_max is not None:
         body["max_tokens"] = client_max
-    with build_client({"providers": {"anth": provider}}, fake) as client:
+    config: dict[str, Any] = {"providers": {"anth": provider}}
+    if model_max is not None:
+        config["models"] = {"anth/claude": {"max_output_tokens": model_max}}
+    with build_client(config, fake) as client:
         assert client.post("/v1/chat/completions", json=body).status_code == 200
     assert fake.requests[-1].json()["max_tokens"] == sent_max
+
+
+def test_model_capabilities_shape_the_translated_request() -> None:
+    fake = FakeUpstream()
+    fake.add_json("anth", "POST", "/messages", 200, _ANTHROPIC_MESSAGE)
+    config: dict[str, Any] = {
+        "providers": {"anth": {"format": "anthropic", "base_url": "https://anth.test/v1"}},
+        "models": {
+            "anth/claude-haiku-4-5": {
+                "supports": {
+                    "adaptive_thinking": False,
+                    "mid_conversation_system": False,
+                    "sampling_params": ["top_k"],
+                },
+            }
+        },
+    }
+    body = {
+        "model": "anth/claude-haiku-4-5",
+        "max_tokens": 8000,
+        "temperature": 0.5,
+        "reasoning_effort": "low",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "be brief"},
+        ],
+    }
+    with build_client(config, fake) as client:
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+    assert fake.requests[-1].json() == {
+        "model": "claude-haiku-4-5",
+        "max_tokens": 8000,
+        "system": [{"type": "text", "text": "be brief"}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        "thinking": {"type": "enabled", "budget_tokens": 2048},
+        "cache_control": {"type": "ephemeral"},
+    }
 
 
 def test_count_tokens_ignores_configured_params() -> None:

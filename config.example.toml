@@ -37,6 +37,7 @@ format = "openai_responses"          # "openai_chat" | "openai_responses" | "ant
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"       # or api_key = "sk-..."; omit both for no credential
 discover = true                      # list the upstream's models on /v1/models
+responses_store = false              # may the provider store responses to translated requests
 
 [providers.anthropic]
 format = "anthropic"
@@ -45,6 +46,9 @@ api_key_env = "ANTHROPIC_API_KEY"
 discover = true
 # "upstream" (the provider reviews auto mode tool calls) or "rosetta" (auto_mode.classifier_model).
 auto_mode_review = "upstream"
+# Caching for translated requests whose client set no breakpoints: "auto" or "off"
+# (default "auto", but "off" for openai_chat). See README "Prompt caching".
+prompt_cache = "auto"
 
 [providers.gateway]
 format = "openai_chat"
@@ -73,11 +77,15 @@ base_url = "http://127.0.0.1:11434/v1"   # no key: no credential header is sent
 # --- Models: optional per-model settings, keyed by the id clients send. ---
 
 [models."openai/gpt-5"]
-supports = { tools = true, vision = true, thinking = true, structured_output = true }
+supports = { tools = true, vision = true, thinking = true, structured_output = true, effort_levels = ["minimal", "low", "medium", "high"] }
+
+[models."anthropic/claude-haiku-4-5"]
+supports = { adaptive_thinking = false, mid_conversation_system = false }
+max_output_tokens = 64000
 
 [models."gateway/kimi-k2.5"]
 upstream_name = "moonshotai/kimi-k2.5"   # the name sent upstream
-supports = { vision = false }
+supports = { vision = false, mid_conversation_system = false }   # see README "Model capabilities"
 forward_cache_control = false            # overrides the provider's
 request_overrides = { temperature = 0.6 }
 

@@ -25,7 +25,6 @@ from rosetta.ir.events import (
     PartStartEvent,
     PartStopEvent,
 )
-from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import Usage
 from rosetta.sse import OutboundEvent, sse_events
 from rosetta.stop_reasons import from_responses, to_responses
@@ -118,8 +117,7 @@ class _Parser:
             encrypted = item.get("encrypted_content")
             index = self._parts.get((item_index, "reasoning"))
             if index is not None and isinstance(encrypted, str) and encrypted:
-                # The <encrypted>@<id> carrier Anthropic clients send back as the signature.
-                signature = f"{encrypted}@{item.get('id') or ''}"
+                signature = reasoning_carrier.anthropic_signature(encrypted, item.get("id") or "")
                 events.append(PartDeltaEvent(index=index, delta_type="signature", text=signature))
         for (owner, _), index in sorted(self._parts.items(), key=lambda kv: kv[1]):
             if owner == item_index:
@@ -134,7 +132,7 @@ class _Parser:
             start = MessageStartEvent(
                 id=str(resp.get("id") or ""), model=str(resp.get("model") or "")
             )
-            return [with_raw(start, data)]
+            return [start]
         if kind == "response.output_item.added":
             item = data.get("item") or {}
             if item.get("type") == "function_call":
@@ -164,11 +162,11 @@ class _Parser:
         if kind == "response.failed":
             error = (data.get("response") or {}).get("error")
             fields = error if isinstance(error, dict) else {}
-            return [_error(fields.get("code"), fields.get("message"), data)]
+            return [_error(fields.get("code"), fields.get("message"))]
         if kind == "error":
             nested = data.get("error") if isinstance(data.get("error"), dict) else {}
             code = data.get("code") or nested.get("code") or nested.get("type")
-            return [_error(code, data.get("message") or nested.get("message"), data)]
+            return [_error(code, data.get("message") or nested.get("message"))]
         return []
 
     def _terminal(self, data: dict[str, Any]) -> list[CanonicalStreamEvent]:
@@ -186,12 +184,11 @@ class _Parser:
             stop=stop,
             usage=usage_rules.from_responses(usage) if isinstance(usage, dict) else None,
         )
-        return [with_raw(delta, data), MessageStopEvent()]
+        return [delta, MessageStopEvent()]
 
 
-def _error(code: object, message: object, raw: dict[str, Any]) -> ErrorEvent:
-    error = ErrorEvent(status=upstream_error_status(code), message=str(message or ""))
-    return with_raw(error, raw)
+def _error(code: object, message: object) -> ErrorEvent:
+    return ErrorEvent(status=upstream_error_status(code), message=str(message or ""))
 
 
 async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStreamEvent]:
@@ -249,7 +246,7 @@ class _Reasoning:
             "summary": [{"type": "summary_text", "text": self.summary}] if self.summary else [],
         }
         if self.signature:
-            encrypted, reasoning_id = reasoning_carrier.to_responses(
+            encrypted, reasoning_id = reasoning_carrier.responses_content(
                 self.signature, redacted=self.redacted
             )
             item["encrypted_content"] = encrypted

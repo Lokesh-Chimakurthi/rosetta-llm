@@ -23,7 +23,6 @@ from rosetta.ir.events import (
     PartStartEvent,
     PartStopEvent,
 )
-from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import Usage
 from rosetta.sse import OutboundEvent, sse_events
 from rosetta.stop_reasons import from_chat, to_chat
@@ -93,22 +92,16 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
 
             if not started:
                 started = True
-                yield with_raw(
-                    MessageStartEvent(
-                        id=str(data.get("id") or ""), model=str(data.get("model") or "")
-                    ),
-                    data,
+                yield MessageStartEvent(
+                    id=str(data.get("id") or ""), model=str(data.get("model") or "")
                 )
 
             if "error" in data and not data.get("choices"):
                 err = data["error"]
                 fields = err if isinstance(err, dict) else {"message": err}
-                yield with_raw(
-                    ErrorEvent(
-                        status=upstream_error_status(fields.get("code"), fields.get("type")),
-                        message=str(fields.get("message") or ""),
-                    ),
-                    data,
+                yield ErrorEvent(
+                    status=upstream_error_status(fields.get("code"), fields.get("type")),
+                    message=str(fields.get("message") or ""),
                 )
                 continue
 
@@ -137,9 +130,7 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
                         yield PartStopEvent(index=flowing[1])
                     flowing = (kind, next(indices))
                     yield PartStartEvent(index=flowing[1], part_type=kind)
-                yield with_raw(
-                    PartDeltaEvent(index=flowing[1], delta_type=kind, text=str(text)), data
-                )
+                yield PartDeltaEvent(index=flowing[1], delta_type=kind, text=str(text))
 
             for tc in delta.get("tool_calls") or []:
                 upstream_index = _tool_key(tc, last_tool, tool_ids, tool_indices)
@@ -151,21 +142,15 @@ async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStream
                         flowing = None
                     tools[upstream_index] = next(indices)
                     saw_tool_call = True
-                    yield with_raw(
-                        PartStartEvent(
-                            index=tools[upstream_index],
-                            part_type="tool_call",
-                            call_id=tc.get("id", ""),
-                            name=func.get("name", ""),
-                        ),
-                        data,
+                    yield PartStartEvent(
+                        index=tools[upstream_index],
+                        part_type="tool_call",
+                        call_id=tc.get("id", ""),
+                        name=func.get("name", ""),
                     )
                 args = func.get("arguments")
                 if args:
-                    yield with_raw(
-                        PartDeltaEvent(index=tools[upstream_index], delta_type="json", text=args),
-                        data,
-                    )
+                    yield PartDeltaEvent(index=tools[upstream_index], delta_type="json", text=args)
 
             finish = choice.get("finish_reason")
             if finish:

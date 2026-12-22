@@ -242,6 +242,10 @@ def test_invalid_key_or_value_is_rejected_by_its_dotted_path(
             {"providers": {"a": {**_CHAT, "format": "anthropic", "forward_cache_control": True}}},
             "providers.a: forward_cache_control applies only to 'openai_chat' providers",
         ),
+        (
+            {"providers": {"c": {**_CHAT, "responses_store": True}}},
+            "providers.c: responses_store applies only to 'openai_responses' providers",
+        ),
     ],
 )
 def test_invalid_reference_or_combination_fails_the_load(

@@ -477,8 +477,29 @@ def test_responses_server_state_to_other_format_is_a_400_with_the_remedy(
         json={"model": "abc/m1", "input": "and then?", "previous_response_id": "resp_1"},
     )
     assert r.status_code == 400
-    assert "full conversation in 'input'" in r.json()["error"]["message"]
+    error = r.json()["error"]
+    assert "full conversation in 'input'" in error["message"]
+    assert (error["type"], error["code"], error["param"]) == (
+        "invalid_request",
+        "previous_response_not_found",
+        "previous_response_id",
+    )
     assert fake.requests == []
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_responses_store_reaches_the_provider(stored: bool) -> None:
+    fake = FakeUpstream()
+    fake.add_sse("resp", "/responses", "text")
+    provider = {
+        "format": "openai_responses",
+        "base_url": "https://resp.test/v1",
+        "responses_store": stored,
+    }
+    body = {"model": "resp/m", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
+    with build_client({"providers": {"resp": provider}}, fake) as client:
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+    assert fake.requests[-1].json()["store"] is stored
 
 
 _EPHEMERAL = {"type": "ephemeral"}

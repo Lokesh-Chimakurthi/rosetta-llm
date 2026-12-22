@@ -53,6 +53,7 @@ class Route:
             supports=model.supports,
             max_output_tokens=model.max_output_tokens,
             prompt_cache=self.provider.caches_prompts,
+            responses_store=self.provider.responses_store,
             session_id=session_id,
         )
         if isinstance(configured, int):

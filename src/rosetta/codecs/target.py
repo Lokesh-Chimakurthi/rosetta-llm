@@ -25,6 +25,8 @@ class RenderTarget:
     default_max_tokens: int = 4096
     # Whether to set up prompt caching the client did not (`prompt_cache`).
     prompt_cache: bool = False
+    # Whether a Responses provider may store the response (`responses_store`).
+    responses_store: bool = False
     # Claude Code's session, when the request names one.
     session_id: str | None = None
     dropped: set[str] = field(default_factory=set)

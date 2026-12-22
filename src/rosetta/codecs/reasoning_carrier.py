@@ -177,11 +177,14 @@ def _to_item(part: ReasoningPart) -> dict[str, Any]:
     return item
 
 
-def for_provider(fmt: Format, part: ReasoningPart) -> dict[str, Any] | None:
+def for_provider(
+    fmt: Format, part: ReasoningPart, *, stored: bool = False
+) -> dict[str, Any] | None:
     """`part` in a request to a `fmt` provider; None when that provider would refuse it.
 
     Another vendor's reasoning, or reasoning without its proof, is a 400. The
     conversation goes on without it. Chat servers take the text of any.
+    `stored`: a Responses provider keeps its responses, so an item's id is proof enough.
     """
     # `decode` sets each vendor's proof on that vendor's reasoning only.
     match fmt:
@@ -190,5 +193,5 @@ def for_provider(fmt: Format, part: ReasoningPart) -> dict[str, Any] | None:
         case "anthropic":
             proven = part.signature
         case "openai_responses":
-            proven = part.encrypted_content
+            proven = part.encrypted_content or (stored and part.reasoning_id)
     return for_client(fmt, part) if proven else None

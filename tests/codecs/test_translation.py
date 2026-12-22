@@ -234,7 +234,7 @@ _MAPPED: list[tuple[Format, Format, dict[str, Any], dict[str, Any], set[str]]] =
         {"top_k", "stop_sequences"},
     ),
 ]
-# What the plain request of `_USER` always becomes.
+# What the plain request of `_USER` always becomes. `store` is only added for Responses.
 _BASE_KEYS = {
     "model",
     "messages",
@@ -249,6 +249,8 @@ def test_request_parameters(
     source: Format, to: Format, fields: dict[str, Any], expected: dict[str, Any], lost: set[str]
 ) -> None:
     body, dropped = translate(source, to, {**_USER[source], **fields})
+    if to == "openai_responses":
+        assert body.pop("store") is False
     assert {k: v for k, v in body.items() if k not in _BASE_KEYS} == expected
     assert dropped == lost
 
@@ -295,7 +297,8 @@ def test_one_tool_call_at_a_time(
     body, dropped = translate(
         source, to, {**_USER[source], "tools": [_TOOL[source]], **one_at_a_time}
     )
-    assert {k: v for k, v in body.items() if k not in {*_BASE_KEYS, "tools"}} == expected
+    ignored = {*_BASE_KEYS, "tools", "store"}
+    assert {k: v for k, v in body.items() if k not in ignored} == expected
     assert dropped == set()
 
 

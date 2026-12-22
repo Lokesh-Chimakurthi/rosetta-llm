@@ -87,12 +87,13 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 - **cache_control**: the LiteLLM/OpenRouter extension. Parsed from content parts, `tool_calls` entries and tools. Rendered on system and message content parts, tool-message content, `tool_calls` entries and tools whenever the IR carries a breakpoint; the system prompt is a part list only then, a string otherwise.
 
 ### OpenAI Responses codec
-- **Input items**: message, function_call, function_call_output, reasoning, compaction, item_reference.
+- **Input items**: message, function_call, function_call_output, reasoning, compaction; any other type (hosted and custom tool items) is an `OpaquePart`.
 - **Output items**: message, function_call, reasoning, compaction.
 - **Reasoning**: see the Anthropic codec's reasoning carriers. `summary` accepts concise/detailed/auto; an item with an empty `summary` is read from its `content` (open-weight servers).
-- **Phase markers** (commentary/final_answer): not translated yet.
+- **Phase markers** (commentary/final_answer): dropped. Only Responses has them, and a Responses request to a Responses provider is never parsed.
 - **String input**: a string `input` is one user message.
-- **Server-side state**: a non-null `previous_response_id` or `conversation` refers to state stored on an OpenAI Responses server. Translating it raises a 400 with the remedy instead of answering without the history; same-format requests pass through unparsed.
+- **Server-side state**: a non-null `previous_response_id` or `conversation`, or an `item_reference` item (its `type` is optional: an item with an id and no role), refers to state stored on an OpenAI Responses server. Translating it raises a 400 with the remedy, a code and a param instead of answering without the history; same-format requests pass through unparsed.
+- **Statelessness**: requests to Responses providers always carry `store`: true only when `responses_store` allows it and the client did not refuse. `include: ["reasoning.encrypted_content"]` is sent only when the request sets an effort or holds Responses reasoning, since models that do not reason answer it with a 400. With `store: false` OpenAI returns encrypted reasoning unasked.
 
 ### Cross-format request fields
 - **Structured output** (`codecs/response_format.py`, the one home): `response_format` ↔ `text.format` ↔ `output_config.format`. `json_object` to Anthropic is a 400 naming the provider. OpenAI needs a schema name; one from Anthropic is `response`.
@@ -177,6 +178,7 @@ limits = { max_connections = 100, max_keepalive_connections = 20, keepalive_expi
 tls = { verify = true }              # ca_bundle = "<pem>" replaces the trust store
 forward_cache_control = true         # openai_chat only
 prompt_cache = "auto"                # auto | off; off is the openai_chat default
+responses_store = false              # openai_responses only
 auto_mode_review = "upstream"        # anthropic only: upstream | rosetta
 
 [models."<key>/<model>"]             # optional; keyed by the id clients send
@@ -206,6 +208,7 @@ Model id format: `<provider_key>/<model_name>` (e.g., `anthropic/claude-opus-4-7
 - `tests/codecs/test_reasoning.py` — reasoning returns to its vendor unchanged (streamed and not, old carriers included) and reaches no other.
 - `tests/codecs/test_effort.py` — effort, budgets, thinking types and summaries by what the model supports.
 - `tests/codecs/test_limits.py` — output limits and sampling per target and model.
+- `tests/codecs/test_responses_state.py` — `store`, `include` and refused references to stored state.
 - `tests/codecs/test_translation.py` — what a request becomes in another format, as tables: every field mapped, or dropped and named in `dropped_fields`. `tests/support/render.py` holds `target()` and `translate(source, to, body)`.
 - `tests/stream_codecs/test_matrix.py` — every upstream fixture translated for every other client format through the app: the client format's validator, then text, reasoning, refusal, tool calls, stop and usage against hand-derived expectations. Failing pairs are strict xfails naming the task that fixes them (`0006` for every Responses client).
 - `tests/stream_codecs/test_terminal.py` — each `ensure_terminal` rule; `tests/stream_codecs/test_parse.py` — parser properties on every fixture (unique part indices); `tests/test_sse.py` — the decoder against the WHATWG examples, any chunking, and the validators' `parse_sse`; `tests/stream_codecs/test_runaway.py` — the whitespace guard's boundary and string rules, and an undrained, closed upstream end to end; `tests/stream_codecs/test_keepalive.py` — on a source the test releases chunk by chunk, so no rule depends on timing: comments before the first event, pings after it for Anthropic clients, the exact count, 0 disabling, the queue bound and closing; app tests only prove the stage is wired in; `tests/stream_codecs/test_teardown.py` — a client gone mid-stream (ASGI 2.3 and 2.4, passthrough and translated) closes the upstream undrained.

@@ -140,6 +140,7 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[providers.<key>] tls` | `{ verify = true }` | `ca_bundle`: a PEM file (a relative path is relative to the config file) that replaces the system trust store (as `SSL_CERT_FILE` does), checked at load; `verify = false` accepts any certificate and logs `tls_verification_disabled` at startup |
 | `[providers.<key>] forward_cache_control` | `true` | `openai_chat` only; see [Prompt caching](#prompt-caching) |
 | `[providers.<key>] prompt_cache` | `"auto"`; `"off"` for `openai_chat` | Caching for translated requests without breakpoints; see [Prompt caching](#prompt-caching) |
+| `[providers.<key>] responses_store` | `false` | `openai_responses` only: let the provider store the responses to translated requests. Nothing needs it; a client's `store: false` always wins |
 | `[providers.<key>] auto_mode_review` | `"upstream"` | `anthropic` only; see [Auto mode classifier](#auto-mode-classifier) |
 | `[models."<p>/<m>"] upstream_name` | the model name | Name sent upstream |
 | `[models."<p>/<m>"] supports` | all `true` | `tools`, `vision`, `thinking`, `structured_output`, reported on `/v1/models`; and [model capabilities](#model-capabilities) that change translation |
@@ -442,7 +443,7 @@ The proxy automatically translates between formats:
 | `/v1/responses` | anthropic | translate via IR |
 | `/v1/responses` | openai_chat | translate via IR |
 
-A translated `/v1/responses` request must carry the whole conversation in `input`. `previous_response_id` and `conversation` point at history that only an OpenAI Responses server stores, so Rosetta answers them with a `400` instead of replying without that history.
+A translated `/v1/responses` request must carry the whole conversation in `input`. `previous_response_id`, `conversation` and `item_reference` input items point at history that only an OpenAI Responses server stores, so Rosetta answers them with a `400` (`previous_response_not_found`, `conversation_not_supported`, `item_reference_not_supported`) instead of replying without that history.
 
 ### What crosses between formats
 
@@ -455,7 +456,8 @@ A field both formats have is mapped. A field the target cannot express is droppe
 | `safety_identifier`, `user` | `safety_identifier`, `user` (hashed when over 128 characters) | `metadata.user_id`; not sent to Chat providers, which often reject the field |
 | `prompt_cache_key` | `prompt_cache_key` | dropped; see [Prompt caching](#prompt-caching) |
 | `metadata` (sent only with `store: true`, as OpenAI requires) | `metadata` | dropped |
-| `service_tier`, `store`, `prompt_cache_options`, `prompt_cache_retention` | the same | dropped |
+| `service_tier`, `prompt_cache_options`, `prompt_cache_retention` | the same | dropped |
+| `store` | `store`, always sent: `false` unless the provider's `responses_store` allows it | dropped |
 | text, images, PDF and text files, in messages | the same | the same |
 | the same in tool results, except images and PDFs | the same | the same |
 | `system` and `developer` messages, at the start and later | `instructions`, `developer` items | `system` blocks, later ones as `role: "system"` messages |

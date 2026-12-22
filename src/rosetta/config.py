@@ -259,6 +259,9 @@ class ProviderConfig(_RequestParams):
     # Opt a model out where its upstream rejects the field (strict Chat
     # servers) or fails on it (LiteLLM's Gemini route answers 404).
     forward_cache_control: bool = True
+    # `openai_responses` only: whether the provider may store translated responses. The
+    # clients of other formats cannot refer to a stored response, so nothing needs it.
+    responses_store: bool = False
     # Caching a translated request the client set no breakpoints on: Anthropic's automatic
     # caching, or a `prompt_cache_key` for OpenAI formats. None is `auto`, but `off` for
     # `openai_chat`, where servers other than OpenAI often refuse the key.
@@ -282,6 +285,10 @@ class ProviderConfig(_RequestParams):
                 "forward_cache_control applies only to 'openai_chat' providers; remove it "
                 "(anthropic providers always forward cache_control, openai_responses has "
                 "no such field)"
+            )
+        if self.responses_store and self.format != "openai_responses":
+            raise ValueError(
+                "responses_store applies only to 'openai_responses' providers; remove it"
             )
         return self
 

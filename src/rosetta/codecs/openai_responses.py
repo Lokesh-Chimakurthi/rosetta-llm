@@ -73,7 +73,23 @@ _TRANSLATED_NESTED = {"reasoning": ("effort", "summary"), "text": ("format",)}
 # format can read it, and translating without it silently loses the
 # conversation. parse_request only runs when translating: a request to an
 # openai_responses provider passes through without being parsed.
-_SERVER_STATE_KEYS = ("previous_response_id", "conversation")
+# Field -> error code; the first is the one the Open Responses spec gives:
+# https://www.openresponses.org/specification#previous_response_id
+_SERVER_STATE = {
+    "previous_response_id": "previous_response_not_found",
+    "conversation": "conversation_not_supported",
+}
+_ENCRYPTED_REASONING = "reasoning.encrypted_content"
+
+
+def _stored_state(subject: str, *, code: str, param: str) -> UntranslatableRequest:
+    return UntranslatableRequest(
+        f"{subject} refers to conversation state stored by an OpenAI Responses server, "
+        "which this model's provider cannot read; send the full conversation in "
+        "'input' instead, or use a model whose provider format is openai_responses",
+        code=code,
+        param=param,
+    )
 
 
 def _parse_reasoning_item(item: dict[str, Any]) -> Message:
@@ -117,7 +133,8 @@ def _parse_content(content: object) -> list[ContentPart]:
 
 
 def _parse_input_item(item: dict[str, Any]) -> Message:
-    item_type = item.get("type") or "message"
+    # An `item_reference` may leave out its type; a message always has a role.
+    item_type = item.get("type") or ("message" if "role" in item else "item_reference")
     if item_type == "message":
         role = item.get("role", "user")
         return Message(
@@ -134,7 +151,9 @@ def _parse_input_item(item: dict[str, Any]) -> Message:
     if item_type in ("reasoning", "compaction"):
         return _parse_reasoning_item(item)
     if item_type == "item_reference":
-        return Message(role="user")
+        raise _stored_state(
+            "an 'item_reference' input item", code="item_reference_not_supported", param="input"
+        )
     # Hosted and custom tool items: `<tool>_call`, and what the client answered it with.
     role = "user" if item_type.endswith("_output") else "assistant"
     return Message(role=role, parts=[OpaquePart(block_type=item_type)])
@@ -212,13 +231,9 @@ def _render_output(part: ToolResultPart, target: RenderTarget) -> str | list[dic
 
 
 def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
-    for key in _SERVER_STATE_KEYS:
+    for key, code in _SERVER_STATE.items():
         if payload.get(key) is not None:
-            raise UntranslatableRequest(
-                f"'{key}' refers to conversation state stored by an OpenAI Responses server, "
-                "which this model's provider cannot read; send the full conversation in "
-                "'input' instead, or use a model whose provider format is openai_responses"
-            )
+            raise _stored_state(f"'{key}'", code=code, param=key)
     messages: list[Message] = []
     raw_input = payload.get("input")
     if isinstance(raw_input, str):
@@ -306,7 +321,9 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
                 if message_content:
                     body["input"].append(_message_item(msg.role, message_content))
                     message_content = []
-                item = reasoning_carrier.for_provider("openai_responses", part)
+                item = reasoning_carrier.for_provider(
+                    "openai_responses", part, stored=target.responses_store
+                )
                 if item is not None:
                     body["input"].append(item)
             elif (content := _render_content_part(part, msg.role, target)) is not None:
@@ -338,6 +355,15 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         target.drop("stop" if ir.source_format == "openai_chat" else "stop_sequences")
 
     body.update(ir.openai.to_wire())
+    # Always sent: Responses stores by default, and the other formats do not. A client
+    # that refuses storage is never overruled.
+    body["store"] = target.responses_store and ir.openai.store is not False
+    if ir.openai.store and not body["store"]:
+        target.drop("store")
+    # Asked for only once the request shows the model reasons; one that does not
+    # answers the field with a 400.
+    if level not in (None, "none") or any(i["type"] == "reasoning" for i in body["input"]):
+        body["include"] = [_ENCRYPTED_REASONING]
     target.drop(*ir.untranslated)
 
     return body

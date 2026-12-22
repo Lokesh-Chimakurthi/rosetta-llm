@@ -363,6 +363,11 @@
           "title": "Request Overrides",
           "type": "object"
         },
+        "responses_store": {
+          "default": false,
+          "title": "Responses Store",
+          "type": "boolean"
+        },
         "timeout": {
           "$ref": "#/$defs/TimeoutConfig"
         },

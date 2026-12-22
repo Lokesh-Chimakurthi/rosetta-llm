@@ -37,6 +37,7 @@ format = "openai_responses"          # "openai_chat" | "openai_responses" | "ant
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"       # or api_key = "sk-..."; omit both for no credential
 discover = true                      # list the upstream's models on /v1/models
+responses_store = false              # may the provider store responses to translated requests
 
 [providers.anthropic]
 format = "anthropic"

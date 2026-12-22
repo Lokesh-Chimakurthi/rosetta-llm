@@ -259,6 +259,10 @@ class ProviderConfig(_RequestParams):
     # Opt a model out where its upstream rejects the field (strict Chat
     # servers) or fails on it (LiteLLM's Gemini route answers 404).
     forward_cache_control: bool = True
+    # Caching a translated request the client set no breakpoints on: Anthropic's automatic
+    # caching, or a `prompt_cache_key` for OpenAI formats. None is `auto`, but `off` for
+    # `openai_chat`, where servers other than OpenAI often refuse the key.
+    prompt_cache: Literal["auto", "off"] | None = None
     # `rosetta` for Anthropic-format providers that cannot review tool calls
     # themselves; other formats are always reviewed by Rosetta.
     auto_mode_review: AutoModeReview = "upstream"
@@ -317,6 +321,13 @@ class ProviderConfig(_RequestParams):
         if self.forward_headers is None:
             return ("anthropic-*",) if self.format == "anthropic" else ()
         return tuple(pattern.lower() for pattern in self.forward_headers)
+
+    @property
+    def caches_prompts(self) -> bool:
+        """`prompt_cache`, or the format's default."""
+        if self.prompt_cache is None:
+            return self.format != "openai_chat"
+        return self.prompt_cache == "auto"
 
     @property
     def credential(self) -> str | None:

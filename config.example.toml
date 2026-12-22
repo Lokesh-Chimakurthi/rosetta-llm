@@ -45,6 +45,9 @@ api_key_env = "ANTHROPIC_API_KEY"
 discover = true
 # "upstream" (the provider reviews auto mode tool calls) or "rosetta" (auto_mode.classifier_model).
 auto_mode_review = "upstream"
+# Caching for translated requests whose client set no breakpoints: "auto" or "off"
+# (default "auto", but "off" for openai_chat). See README "Prompt caching".
+prompt_cache = "auto"
 
 [providers.gateway]
 format = "openai_chat"

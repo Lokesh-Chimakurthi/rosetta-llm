@@ -44,7 +44,7 @@ class Route:
             case unreachable:
                 assert_never(unreachable)
 
-    def render_target(self) -> RenderTarget:
+    def render_target(self, *, session_id: str | None = None) -> RenderTarget:
         """What this route's request renderer needs to know about the provider."""
         model = self.model or ModelConfig()
         configured = {**self.provider.request_defaults, **model.request_defaults}.get("max_tokens")
@@ -52,6 +52,8 @@ class Route:
             provider_key=self.provider_key,
             supports=model.supports,
             max_output_tokens=model.max_output_tokens,
+            prompt_cache=self.provider.caches_prompts,
+            session_id=session_id,
         )
         if isinstance(configured, int):
             target.default_max_tokens = configured

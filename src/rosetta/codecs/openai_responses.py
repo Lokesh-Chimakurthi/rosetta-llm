@@ -10,7 +10,11 @@ from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
 from rosetta.codecs import effort, limits, reasoning_carrier, response_format, turns
 from rosetta.codecs import tools as tool_rules
-from rosetta.codecs.request_fields import responses_safety_identifier, untranslated
+from rosetta.codecs.request_fields import (
+    prompt_cache_key,
+    responses_safety_identifier,
+    untranslated,
+)
 from rosetta.codecs.target import RenderTarget
 from rosetta.errors import upstream_error_status
 from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
@@ -326,8 +330,8 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         body["text"] = {"format": response_format.to_responses(ir.response_format)}
     if (identifier := responses_safety_identifier(ir)) is not None:
         body["safety_identifier"] = identifier
-    if ir.prompt_cache_key is not None:
-        body["prompt_cache_key"] = ir.prompt_cache_key
+    if (cache_key := prompt_cache_key(ir, target)) is not None:
+        body["prompt_cache_key"] = cache_key
     if ir.metadata:
         body["metadata"] = ir.metadata
     if ir.stop_sequences:

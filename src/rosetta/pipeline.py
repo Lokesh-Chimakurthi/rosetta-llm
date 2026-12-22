@@ -425,7 +425,7 @@ async def _translate(
 ) -> Response:
     try:
         ir = PARSE_REQUEST[inbound_format](payload)
-        target = route.render_target()
+        target = route.render_target(session_id=client_headers.get("x-claude-code-session-id"))
         if not route.forwards_cache_control and ir.has_cache_control():
             ir = ir.without_cache_control()
             target.drop("cache_control")

@@ -36,6 +36,19 @@ def _user_id_field(ir: CanonicalRequest) -> str:
     return "metadata.user_id" if ir.source_format == "anthropic" else "user_id"
 
 
+def prompt_cache_key(ir: CanonicalRequest, target: RenderTarget) -> str | None:
+    """The client's key, else one per session or user.
+
+    OpenAI routes requests with the same key to the same cache:
+    https://developers.openai.com/api/docs/guides/prompt-caching
+    """
+    if ir.prompt_cache_key is not None or not target.prompt_cache:
+        return ir.prompt_cache_key
+    owner = target.session_id or ir.user_id
+    # Hashed: the id may name a person or a device.
+    return f"rosetta-{hashlib.sha256(owner.encode()).hexdigest()[:32]}" if owner else None
+
+
 def anthropic_user_id(ir: CanonicalRequest, target: RenderTarget) -> str | None:
     if ir.user_id is not None and len(ir.user_id) > _MAX_ANTHROPIC_USER_ID:
         target.drop(_user_id_field(ir))

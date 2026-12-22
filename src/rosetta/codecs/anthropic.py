@@ -401,6 +401,9 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         target.drop("prompt_cache_key")
     if ir.stream:
         body["stream"] = True
+    if target.prompt_cache and not ir.has_cache_control():
+        # Anthropic then keeps the breakpoint on the conversation's last block.
+        body["cache_control"] = {"type": "ephemeral"}
 
     target.drop(*ir.untranslated, *ir.openai.to_wire())
 

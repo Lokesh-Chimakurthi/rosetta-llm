@@ -994,6 +994,7 @@ def test_model_capabilities_shape_the_translated_request() -> None:
         "system": [{"type": "text", "text": "be brief"}],
         "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
         "thinking": {"type": "enabled", "budget_tokens": 2048},
+        "cache_control": {"type": "ephemeral"},
     }
 
 

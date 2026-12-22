@@ -139,6 +139,7 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[providers.<key>] limits` | `{ max_connections = 100, max_keepalive_connections = 20, keepalive_expiry = 5 }` | Connection pool; past `max_connections`, a request waits up to `timeout.pool`, then fails as a timeout |
 | `[providers.<key>] tls` | `{ verify = true }` | `ca_bundle`: a PEM file (a relative path is relative to the config file) that replaces the system trust store (as `SSL_CERT_FILE` does), checked at load; `verify = false` accepts any certificate and logs `tls_verification_disabled` at startup |
 | `[providers.<key>] forward_cache_control` | `true` | `openai_chat` only; see [Prompt caching](#prompt-caching) |
+| `[providers.<key>] prompt_cache` | `"auto"`; `"off"` for `openai_chat` | Caching for translated requests without breakpoints; see [Prompt caching](#prompt-caching) |
 | `[providers.<key>] auto_mode_review` | `"upstream"` | `anthropic` only; see [Auto mode classifier](#auto-mode-classifier) |
 | `[models."<p>/<m>"] upstream_name` | the model name | Name sent upstream |
 | `[models."<p>/<m>"] supports` | all `true` | `tools`, `vision`, `thinking`, `structured_output`, reported on `/v1/models`; and [model capabilities](#model-capabilities) that change translation |
@@ -179,7 +180,7 @@ request_overrides = { temperature = 0.6 } # replaces the client's value
 
 - Precedence (top level only, right side wins): provider `request_defaults`, model `request_defaults`, the request, provider `request_overrides`, model `request_overrides`. Then every `drop_params` key of either is removed and recorded as `dropped_params`.
 - Applied to inference requests (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`; passthrough and translated, streaming or not) and to the auto mode classifier's calls, not to `count_tokens` or model discovery. The classifier needs `tools`, `tool_choice` and its output-token limit for its forced verdict call, so startup fails when `request_overrides` or `drop_params` of its provider or `[models]` entry change one of them.
-- On a translated request, "the request" is the translated body. A field the target format requires but the client did not send comes from `request_defaults`, else from Rosetta: an `anthropic` provider receives the client's `max_tokens`, else a `request_defaults` value, else 4096.
+- On a translated request, "the request" is the translated body. A field the target format requires but the client did not send comes from `request_defaults`, else from Rosetta: an `anthropic` provider receives the client's `max_tokens`, else a `request_defaults` value, else the model's `max_output_tokens`, else 4096.
 - `model` and `stream` cannot be set; `model`, `stream`, `messages` and `input` cannot be dropped; a table cannot both set and drop the same key (load errors).
 
 ### Migrating from JSON
@@ -343,6 +344,15 @@ discover = true                 # keep discovering models
 forward_cache_control = false
 ```
 
+A translated request whose client set no breakpoints still gets caching, per provider with `prompt_cache`:
+
+| Provider format | `prompt_cache` default | What `"auto"` adds |
+|-----------------|------------------------|--------------------|
+| `anthropic` | `"auto"` | `cache_control: {"type": "ephemeral"}` at the top level: Anthropic keeps a breakpoint at the end of the conversation. A cache write costs 1.25 times the input price and a read a tenth or less, so set `"off"` for one-shot requests, and for Amazon Bedrock's `bedrock-runtime`, which refuses the field |
+| `openai_responses` | `"auto"` | A `prompt_cache_key` derived from the Claude Code session, else the user id, hashed. OpenAI caches by itself; the key sends a session's requests to the same cache |
+| `openai_chat` | `"off"` | The same key. Off because servers other than OpenAI often refuse it (LiteLLM does for Bedrock and Gemini) |
+
+- A client's own breakpoints or `prompt_cache_key` always win. `ttl: "1h"` has no OpenAI counterpart Rosetta sets for you: `prompt_cache_retention` depends on the model and changes how long OpenAI keeps data, so set it in `request_defaults` if you want it.
 - A model entry's `forward_cache_control` overrides the provider's.
 - With `discover`, `[models]` entries configure discovered models without adding to the list `/v1/models` returns.
 - `openai_responses` providers never receive breakpoints; setting `forward_cache_control` on them or on `anthropic` providers is a config error.
@@ -443,7 +453,7 @@ A field both formats have is mapped. A field the target cannot express is droppe
 | `response_format` | `text.format` | `output_config.format`; `json_object` is a `400`, Anthropic needs a schema |
 | `parallel_tool_calls` | `parallel_tool_calls` | `tool_choice.disable_parallel_tool_use` |
 | `safety_identifier`, `user` | `safety_identifier`, `user` (hashed when over 128 characters) | `metadata.user_id`; not sent to Chat providers, which often reject the field |
-| `prompt_cache_key` | `prompt_cache_key` | dropped |
+| `prompt_cache_key` | `prompt_cache_key` | dropped; see [Prompt caching](#prompt-caching) |
 | `metadata` (sent only with `store: true`, as OpenAI requires) | `metadata` | dropped |
 | `service_tier`, `store`, `prompt_cache_options`, `prompt_cache_retention` | the same | dropped |
 | text, images, PDF and text files, in messages | the same | the same |

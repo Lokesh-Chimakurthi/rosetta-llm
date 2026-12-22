@@ -324,3 +324,13 @@ def test_schemaless_json_is_refused_for_anthropic(
         "response_format json_object is not supported by provider 'up'; use json_schema"
     )
     assert refused.value.param == param
+
+
+def test_a_clients_cache_key_wins_over_the_derived_one() -> None:
+    body, _ = translate(
+        "openai_chat",
+        "openai_responses",
+        {**_USER["openai_chat"], "prompt_cache_key": "mine", "user": "u-1"},
+        prompt_cache=True,
+    )
+    assert body["prompt_cache_key"] == "mine"

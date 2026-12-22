@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import orjson
@@ -224,10 +224,11 @@ class Classifier:
             return {}
         # The provider's request parameters apply here too: a field its gateway
         # requires is as required for the classifier's calls.
+        # No automatic caching: every call ends in a new transcript, so it would pay for a
+        # cache write that nothing reads.
+        target = replace(self.route.render_target(), prompt_cache=False)
         body, _ = self.route.request_body(
-            RENDER_REQUEST[self.route.provider.format](
-                self._request(session, calls), self.route.render_target()
-            ),
+            RENDER_REQUEST[self.route.provider.format](self._request(session, calls), target),
         )
         try:
             async with asyncio.timeout(self._timeout_s):

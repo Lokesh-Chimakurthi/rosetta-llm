@@ -11,7 +11,7 @@ from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
 from rosetta.codecs import effort, limits, reasoning_carrier, response_format, turns
 from rosetta.codecs import tools as tool_rules
-from rosetta.codecs.request_fields import chat_safety_identifier, untranslated
+from rosetta.codecs.request_fields import chat_safety_identifier, prompt_cache_key, untranslated
 from rosetta.codecs.target import RenderTarget
 from rosetta.ir.request import (
     Base64Source,
@@ -349,8 +349,8 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         body["response_format"] = response_format.to_chat(ir.response_format)
     if (identifier := chat_safety_identifier(ir, target)) is not None:
         body["safety_identifier"] = identifier
-    if ir.prompt_cache_key is not None:
-        body["prompt_cache_key"] = ir.prompt_cache_key
+    if (cache_key := prompt_cache_key(ir, target)) is not None:
+        body["prompt_cache_key"] = cache_key
 
     body.update(ir.openai.to_wire())
     # OpenAI answers a 400 to metadata on a Chat request that is not stored.

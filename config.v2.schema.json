@@ -333,6 +333,22 @@
         "limits": {
           "$ref": "#/$defs/LimitsConfig"
         },
+        "prompt_cache": {
+          "anyOf": [
+            {
+              "enum": [
+                "auto",
+                "off"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt Cache"
+        },
         "request_defaults": {
           "additionalProperties": {
             "$ref": "#/$defs/JsonValue"

@@ -12,8 +12,8 @@ import uuid
 from typing import Any, Literal
 
 from rosetta import usage as usage_rules
-from rosetta.codecs import reasoning_carrier
-from rosetta.codecs.request_fields import untranslated
+from rosetta.codecs import reasoning_carrier, response_format
+from rosetta.codecs.request_fields import responses_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
 from rosetta.errors import upstream_error_status
 from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
@@ -47,14 +47,18 @@ _TRANSLATED_FIELDS = frozenset(
         "max_output_tokens",
         "temperature",
         "top_p",
-        "seed",
         "reasoning",
+        "text",
         "stream",
         "include",
         "metadata",
+        "parallel_tool_calls",
+        "safety_identifier",
         "user",
+        "prompt_cache_key",
     }
 )
+_TRANSLATED_NESTED = {"reasoning": ("effort", "summary"), "text": ("format",)}
 
 # Point at conversation state an OpenAI Responses server stores; no other
 # format can read it, and translating without it silently loses the
@@ -251,13 +255,17 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         sampling=SamplingConfig(
             temperature=payload.get("temperature"),
             top_p=payload.get("top_p"),
-            seed=payload.get("seed"),
         ),
         reasoning=reasoning,
         stream=bool(payload.get("stream", False)),
+        response_format=response_format.from_responses((payload.get("text") or {}).get("format")),
+        parallel_tool_calls=payload.get("parallel_tool_calls"),
+        # `user` is the deprecated name of `safety_identifier`.
+        user_id=payload.get("safety_identifier") or payload.get("user"),
+        prompt_cache_key=payload.get("prompt_cache_key"),
         metadata=payload.get("metadata") or {},
         openai=OpenAIParams.model_validate(payload),
-        untranslated=untranslated(payload, _TRANSLATED_FIELDS),
+        untranslated=untranslated(payload, _TRANSLATED_FIELDS, _TRANSLATED_NESTED),
     )
 
 
@@ -363,6 +371,10 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
             for t in ir.tools
         ]
         body["tool_choice"] = _render_tool_choice(ir.tool_choice)
+        if ir.parallel_tool_calls is not None:
+            body["parallel_tool_calls"] = ir.parallel_tool_calls
+    elif ir.parallel_tool_calls is not None:
+        target.drop("parallel_tool_calls")
 
     if ir.max_output_tokens:
         body["max_output_tokens"] = ir.max_output_tokens
@@ -382,6 +394,21 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         body["include"] = ["reasoning.encrypted_content"]
     if ir.stream:
         body["stream"] = True
+
+    if ir.response_format is not None:
+        body["text"] = {"format": response_format.to_responses(ir.response_format)}
+    if (identifier := responses_safety_identifier(ir)) is not None:
+        body["safety_identifier"] = identifier
+    if ir.prompt_cache_key is not None:
+        body["prompt_cache_key"] = ir.prompt_cache_key
+    if ir.metadata:
+        body["metadata"] = ir.metadata
+    if ir.sampling.seed is not None:
+        target.drop("seed")
+    if ir.sampling.top_k is not None:
+        target.drop("top_k")
+    if ir.stop_sequences:
+        target.drop("stop" if ir.source_format == "openai_chat" else "stop_sequences")
 
     body.update(ir.openai.to_wire())
     target.drop(*ir.untranslated)

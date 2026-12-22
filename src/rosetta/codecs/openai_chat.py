@@ -8,7 +8,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from rosetta import usage as usage_rules
-from rosetta.codecs.request_fields import untranslated
+from rosetta.codecs import response_format
+from rosetta.codecs.request_fields import chat_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
 from rosetta.ir.request import (
     CacheControl,
@@ -44,7 +45,12 @@ _TRANSLATED_FIELDS = frozenset(
         "stop",
         "reasoning_effort",
         "stream",
+        "response_format",
+        "parallel_tool_calls",
+        "safety_identifier",
         "user",
+        "prompt_cache_key",
+        "metadata",
     }
 )
 
@@ -197,7 +203,12 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         stop_sequences=stop_sequences,
         reasoning=reasoning,
         stream=bool(payload.get("stream", False)),
-        metadata={"user": payload["user"]} if isinstance(payload.get("user"), str) else {},
+        response_format=response_format.from_chat(payload.get("response_format")),
+        parallel_tool_calls=payload.get("parallel_tool_calls"),
+        # `user` is the deprecated name of `safety_identifier`.
+        user_id=payload.get("safety_identifier") or payload.get("user"),
+        prompt_cache_key=payload.get("prompt_cache_key"),
+        metadata=payload.get("metadata") or {},
         openai=OpenAIParams.model_validate(payload),
         untranslated=untranslated(payload, _TRANSLATED_FIELDS),
     )
@@ -335,6 +346,10 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
             for t in ir.tools
         ]
         body["tool_choice"] = _render_tool_choice(ir.tool_choice)
+        if ir.parallel_tool_calls is not None:
+            body["parallel_tool_calls"] = ir.parallel_tool_calls
+    elif ir.parallel_tool_calls is not None:
+        target.drop("parallel_tool_calls")
 
     if ir.max_output_tokens:
         body["max_tokens"] = ir.max_output_tokens
@@ -350,10 +365,21 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         body["reasoning_effort"] = ir.reasoning.effort
     if ir.stream:
         body["stream"] = True
-    if isinstance(ir.metadata.get("user"), str):
-        body["user"] = ir.metadata["user"]
+    if ir.response_format is not None:
+        body["response_format"] = response_format.to_chat(ir.response_format)
+    if (identifier := chat_safety_identifier(ir, target)) is not None:
+        body["safety_identifier"] = identifier
+    if ir.prompt_cache_key is not None:
+        body["prompt_cache_key"] = ir.prompt_cache_key
+    if ir.sampling.top_k is not None:
+        target.drop("top_k")
 
     body.update(ir.openai.to_wire())
+    # OpenAI answers a 400 to metadata on a Chat request that is not stored.
+    if ir.metadata and ir.openai.store:
+        body["metadata"] = ir.metadata
+    elif ir.metadata:
+        target.drop("metadata")
     target.drop(*ir.untranslated)
 
     # Chat servers send the usage chunk only when asked, and reject the field

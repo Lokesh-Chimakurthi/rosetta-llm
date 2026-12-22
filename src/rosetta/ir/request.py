@@ -135,6 +135,16 @@ class SamplingConfig(BaseModel):
     seed: int | None = None
 
 
+class ResponseFormat(BaseModel):
+    """Structured output; `json_schema` is the schema itself, set for that kind only."""
+
+    kind: Literal["text", "json_object", "json_schema"]
+    name: str | None = None
+    description: str | None = None
+    json_schema: dict[str, Any] | None = None
+    strict: bool | None = None
+
+
 class OpenAIParams(BaseModel):
     """Fields Chat Completions and Responses define identically and Anthropic does not.
 
@@ -143,11 +153,8 @@ class OpenAIParams(BaseModel):
     Anthropic's `service_tier` takes other values.
     """
 
-    parallel_tool_calls: bool | None = None
-    prompt_cache_key: str | None = None
     prompt_cache_options: dict[str, Any] | None = None
     prompt_cache_retention: str | None = None
-    safety_identifier: str | None = None
     service_tier: str | None = None
     store: bool | None = None
 
@@ -168,7 +175,14 @@ class CanonicalRequest(BaseModel):
     stop_sequences: list[str] = Field(default_factory=list)
     reasoning: ReasoningConfig = Field(default_factory=ReasoningConfig)
     stream: bool = False
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    response_format: ResponseFormat | None = None
+    # None: the provider's default, which is to allow them.
+    parallel_tool_calls: bool | None = None
+    # The end user, for abuse detection.
+    user_id: str | None = None
+    prompt_cache_key: str | None = None
+    # OpenAI's key-value tags; Anthropic's `metadata` holds only `user_id`.
+    metadata: dict[str, str] = Field(default_factory=dict)
     openai: OpenAIParams = Field(default_factory=OpenAIParams)
     # Names of the request's top-level fields no IR field holds; never their values.
     untranslated: tuple[str, ...] = ()

@@ -13,8 +13,8 @@ from typing import Any
 import orjson
 
 from rosetta import usage as usage_rules
-from rosetta.codecs import reasoning_carrier
-from rosetta.codecs.request_fields import untranslated
+from rosetta.codecs import reasoning_carrier, response_format
+from rosetta.codecs.request_fields import anthropic_user_id, untranslated
 from rosetta.codecs.target import RenderTarget
 from rosetta.ir.request import (
     CacheControl,
@@ -57,6 +57,13 @@ _TRANSLATED_FIELDS = frozenset(
         "metadata",
     }
 )
+
+
+_TRANSLATED_NESTED = {
+    "metadata": ("user_id",),
+    "output_config": ("effort", "format"),
+    "thinking": ("type", "budget_tokens"),
+}
 
 
 def _arguments_to_text(input_value: Any) -> str:
@@ -262,11 +269,17 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         budget = thinking.get("budget_tokens")
         if isinstance(budget, int):
             reasoning.budget_tokens = budget
-    output_config = payload.get("output_config")
-    if isinstance(output_config, dict):
-        effort = output_config.get("effort")
-        if effort in ("low", "medium", "high", "xhigh", "max"):
-            reasoning.effort = effort
+    output_config = payload.get("output_config") or {}
+    effort = output_config.get("effort")
+    if effort in ("low", "medium", "high", "xhigh", "max"):
+        reasoning.effort = effort
+
+    tool_choice = payload.get("tool_choice", "auto")
+    parallel: bool | None = None
+    if isinstance(tool_choice, dict) and "disable_parallel_tool_use" in tool_choice:
+        tool_choice = dict(tool_choice)
+        if tool_choice.pop("disable_parallel_tool_use"):
+            parallel = False
 
     return CanonicalRequest(
         source_format="anthropic",
@@ -274,7 +287,8 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         messages=messages,
         system=system,
         tools=tools,
-        tool_choice=payload.get("tool_choice", "auto"),
+        tool_choice=tool_choice,
+        parallel_tool_calls=parallel,
         max_output_tokens=payload.get("max_tokens"),
         sampling=SamplingConfig(
             temperature=payload.get("temperature"),
@@ -284,8 +298,9 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         stop_sequences=list(payload.get("stop_sequences") or []),
         reasoning=reasoning,
         stream=bool(payload.get("stream", False)),
-        metadata=payload.get("metadata") or {},
-        untranslated=untranslated(payload, _TRANSLATED_FIELDS),
+        response_format=response_format.from_anthropic(output_config.get("format")),
+        user_id=(payload.get("metadata") or {}).get("user_id"),
+        untranslated=untranslated(payload, _TRANSLATED_FIELDS, _TRANSLATED_NESTED),
     )
 
 
@@ -356,6 +371,10 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
             tools.append(tool_body)
         body["tools"] = tools
         body["tool_choice"] = _render_tool_choice(ir.tool_choice)
+        if ir.parallel_tool_calls is False and body["tool_choice"]["type"] != "none":
+            body["tool_choice"]["disable_parallel_tool_use"] = True
+    elif ir.parallel_tool_calls is False:
+        target.drop("parallel_tool_calls")
 
     if ir.sampling.temperature is not None:
         body["temperature"] = ir.sampling.temperature
@@ -378,8 +397,17 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
     if ir.reasoning.effort:
         body.setdefault("output_config", {})["effort"] = ir.reasoning.effort
 
+    if (output_format := response_format.to_anthropic(ir, target)) is not None:
+        body.setdefault("output_config", {})["format"] = output_format
+
+    if (user_id := anthropic_user_id(ir, target)) is not None:
+        body["metadata"] = {"user_id": user_id}
     if ir.metadata:
-        body["metadata"] = ir.metadata
+        target.drop("metadata")
+    if ir.prompt_cache_key is not None:
+        target.drop("prompt_cache_key")
+    if ir.sampling.seed is not None:
+        target.drop("seed")
     if ir.stream:
         body["stream"] = True
 
@@ -394,8 +422,6 @@ def _render_tool_choice(tool_choice: Any) -> Any:
         if raw.get("type") == "function":
             name = (raw.get("function") or {}).get("name")
             raw = {"type": "tool", "name": name} if name else {"type": "auto"}
-        if "disable_parallel_tool_use" in raw:
-            raw.setdefault("type", "auto")
         return raw
     if tool_choice == "auto":
         return {"type": "auto"}

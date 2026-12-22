@@ -437,7 +437,7 @@ async def _translate(
         )
     except UntranslatableRequest as e:
         log_translation_failed("request", e)
-        return error_response(inbound_format, 400, str(e))
+        return error_response(inbound_format, 400, str(e), code=e.code, param=e.param)
     except Exception as e:  # noqa: BLE001 - any codec failure on client input becomes a 400; logged
         log_translation_failed("request", e)
         return error_response(inbound_format, 400, REQUEST_UNTRANSLATABLE)

@@ -419,6 +419,22 @@ The proxy automatically translates between formats:
 
 A translated `/v1/responses` request must carry the whole conversation in `input`. `previous_response_id` and `conversation` point at history that only an OpenAI Responses server stores, so Rosetta answers them with a `400` instead of replying without that history.
 
+### What crosses between formats
+
+A field both formats have is mapped. A field the target cannot express is dropped, and its name (never its value) is listed in `dropped_fields` of the debug log. A field whose loss would change the answer's shape or lose the conversation is refused with a `400`.
+
+| Chat Completions | Responses | Anthropic Messages |
+|------------------|-----------|--------------------|
+| `response_format` | `text.format` | `output_config.format`; `json_object` is a `400`, Anthropic needs a schema |
+| `parallel_tool_calls` | `parallel_tool_calls` | `tool_choice.disable_parallel_tool_use` |
+| `safety_identifier`, `user` | `safety_identifier`, `user` (hashed when over 128 characters) | `metadata.user_id`; not sent to Chat providers, which often reject the field |
+| `prompt_cache_key` | `prompt_cache_key` | dropped |
+| `metadata` (sent only with `store: true`, as OpenAI requires) | `metadata` | dropped |
+| `service_tier`, `store`, `prompt_cache_options`, `prompt_cache_retention` | the same | dropped |
+| `stop` | dropped | `stop_sequences` |
+| `seed` | dropped | dropped |
+| dropped | dropped | `top_k` |
+
 ## Usage Examples
 
 ### Anthropic client -> OpenAI-backed model
@@ -494,7 +510,7 @@ With `log_completed`, each request also logs `request_completed` — at `info` f
 
 ### Debug
 
-Adds `upstream_request` and `upstream_response`; with `log_completed`, `request_completed` also carries `cache_read_tokens`, `cache_creation_tokens`, `reasoning_tokens`, `upstream_stop_reason`, `upstream_status`, `session_id` (from `x-claude-code-session-id`), `dropped_fields` and `dropped_params` (keys removed by `drop_params`; see [Request parameters](#request-parameters)). `dropped_fields` lists, by name only, the request fields translation dropped because the target format doesn't define them, and `cache_control` when the target model does not accept prompt-cache breakpoints (see [Prompt caching](#prompt-caching)). Between Chat and Responses, Rosetta forwards only the fields both define the same way: `parallel_tool_calls`, `prompt_cache_key`, `prompt_cache_options`, `prompt_cache_retention`, `safety_identifier`, `service_tier` and `store`. It forwards none between Anthropic and either OpenAI format.
+Adds `upstream_request` and `upstream_response`; with `log_completed`, `request_completed` also carries `cache_read_tokens`, `cache_creation_tokens`, `reasoning_tokens`, `upstream_stop_reason`, `upstream_status`, `session_id` (from `x-claude-code-session-id`), `dropped_fields` and `dropped_params` (keys removed by `drop_params`; see [Request parameters](#request-parameters)). `dropped_fields` lists, by name only, the request fields translation dropped because the target format doesn't define them, and `cache_control` when the target model does not accept prompt-cache breakpoints (see [Prompt caching](#prompt-caching)). See [What crosses between formats](#what-crosses-between-formats).
 
 ```json
 {"ts":"2026-09-30T13:31:17.664Z","level":"debug","event":"upstream_request","request_id":"b4f81a35294d4639","provider":"octo","path":"/v1/chat/completions","upstream_model":"deepseek-v4.1-flash","stream":true,"body_bytes":48211}

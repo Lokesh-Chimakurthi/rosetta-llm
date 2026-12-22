@@ -9,7 +9,7 @@ from typing import Any, assert_never
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
-from rosetta.codecs import reasoning_carrier, response_format, turns
+from rosetta.codecs import effort, reasoning_carrier, response_format, turns
 from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import chat_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
@@ -203,11 +203,6 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
     system, messages = turns.split_system(messages)
     tools = [_parse_tool(t) for t in payload.get("tools") or [] if isinstance(t, dict)]
 
-    reasoning = ReasoningConfig()
-    effort = payload.get("reasoning_effort")
-    if effort in ("low", "medium", "high", "xhigh"):
-        reasoning.effort = effort
-
     stop_raw = payload.get("stop")
     stop_sequences: list[str]
     if isinstance(stop_raw, str):
@@ -231,7 +226,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
             seed=payload.get("seed"),
         ),
         stop_sequences=stop_sequences,
-        reasoning=reasoning,
+        reasoning=ReasoningConfig(effort=effort.level(payload.get("reasoning_effort"))),
         stream=bool(payload.get("stream", False)),
         response_format=response_format.from_chat(payload.get("response_format")),
         parallel_tool_calls=payload.get("parallel_tool_calls"),
@@ -240,7 +235,10 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         prompt_cache_key=payload.get("prompt_cache_key"),
         metadata=payload.get("metadata") or {},
         openai=OpenAIParams.model_validate(payload),
-        untranslated=untranslated(payload, _TRANSLATED_FIELDS),
+        untranslated=(
+            *untranslated(payload, _TRANSLATED_FIELDS),
+            *effort.unknown("reasoning_effort", payload.get("reasoning_effort")),
+        ),
     )
 
 
@@ -346,8 +344,10 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         body["seed"] = ir.sampling.seed
     if ir.stop_sequences:
         body["stop"] = ir.stop_sequences if len(ir.stop_sequences) > 1 else ir.stop_sequences[0]
-    if ir.reasoning.effort:
-        body["reasoning_effort"] = ir.reasoning.effort
+    if ir.reasoning.summary is not None:
+        target.drop("reasoning.summary")
+    if (level := effort.for_openai(ir, target)) is not None:
+        body["reasoning_effort"] = level
     if ir.stream:
         body["stream"] = True
     if ir.response_format is not None:

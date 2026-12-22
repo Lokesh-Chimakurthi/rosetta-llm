@@ -60,6 +60,27 @@
     "Capabilities": {
       "additionalProperties": false,
       "properties": {
+        "adaptive_thinking": {
+          "default": true,
+          "title": "Adaptive Thinking",
+          "type": "boolean"
+        },
+        "effort_levels": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/EffortLevel"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Effort Levels"
+        },
         "mid_conversation_system": {
           "default": true,
           "title": "Mid Conversation System",
@@ -88,6 +109,18 @@
       },
       "title": "Capabilities",
       "type": "object"
+    },
+    "EffortLevel": {
+      "enum": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
     },
     "JsonValue": {},
     "LimitsConfig": {

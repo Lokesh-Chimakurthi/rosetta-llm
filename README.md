@@ -156,6 +156,9 @@ These `supports` settings of a `[models."<provider>/<model>"]` entry tell Rosett
 | `supports` key | Default | Set it when |
 |----------------|---------|-------------|
 | `mid_conversation_system` | `true` | `false` for models that refuse a system message after the conversation has started (Claude Opus 4.7 and Sonnet 5 answer `400`; so do chat templates that want the system message first). Later system messages then move to the start |
+| `thinking` | `true` | `false` for models that cannot reason: effort and thinking settings are dropped |
+| `effort_levels` | as sent, but `max` as `xhigh` to OpenAI formats | The efforts the model accepts, out of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; any other is sent as the nearest one. List them without `none` for Claude models that cannot stop thinking (Opus 5.5 and 5.6, Sonnet 5.5 and 5.6, Fable 5): they answer `thinking: disabled` with a `400` |
+| `adaptive_thinking` | `true` | `anthropic` only; `false` for Claude 4.5 and older, which take a token budget instead: `minimal` 1024, `low` 2048, `medium` 12288, `high` 24576, `xhigh` 36864, `max` 49152, less when `max_tokens` leaves the answer under 1024 |
 
 ### Request parameters
 
@@ -445,6 +448,8 @@ A field both formats have is mapped. A field the target cannot express is droppe
 | function tools, `strict` | the same | the same |
 | `tool_choice`, `allowed_tools` included | the same | `tool_choice`; for `allowed_tools`, only the allowed tools are sent |
 | dropped (no hosted tools) | hosted `web_search` (domains allowed, location) | `web_search_*` (domains allowed or blocked, location) |
+| `reasoning_effort` | `reasoning.effort` | `output_config.effort` with adaptive thinking; `none` is `thinking: disabled`; a `budget_tokens` counts as the nearest effort |
+| dropped | `reasoning.summary` | `thinking.display: summarized` |
 | `stop` | dropped | `stop_sequences` |
 | `seed` | dropped | dropped |
 | dropped | dropped | `top_k` |

@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from rosetta.config import Format
+from rosetta.config import EffortLevel, Format
 from rosetta.ir.errors import UntranslatableRequest
 
 
@@ -200,11 +200,12 @@ class ToolChoice(BaseModel):
 
 
 class ReasoningConfig(BaseModel):
-    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
-    budget_tokens: int | None = None
-    thinking_type: Literal["enabled", "adaptive", "disabled"] | None = None
+    model_config = ConfigDict(frozen=True)
+
+    # None: the model's default.
+    effort: EffortLevel | None = None
+    # The client wants to read a summary of the reasoning, in this much detail.
     summary: Literal["auto", "detailed", "concise"] | None = None
-    include_encrypted: bool = False
 
 
 class SamplingConfig(BaseModel):

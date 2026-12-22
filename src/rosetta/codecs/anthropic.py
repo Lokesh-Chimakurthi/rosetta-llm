@@ -11,7 +11,7 @@ import orjson
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
-from rosetta.codecs import reasoning_carrier, response_format, turns
+from rosetta.codecs import effort, reasoning_carrier, response_format, turns
 from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import anthropic_user_id, untranslated
 from rosetta.codecs.target import RenderTarget
@@ -292,20 +292,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
 
     tools = [_parse_tool(t) for t in payload.get("tools") or [] if isinstance(t, dict)]
 
-    reasoning = ReasoningConfig()
-    thinking = payload.get("thinking")
-    if isinstance(thinking, dict):
-        ttype = thinking.get("type")
-        if ttype in ("enabled", "adaptive", "disabled"):
-            reasoning.thinking_type = ttype
-        budget = thinking.get("budget_tokens")
-        if isinstance(budget, int):
-            reasoning.budget_tokens = budget
     output_config = payload.get("output_config") or {}
-    effort = output_config.get("effort")
-    if effort in ("low", "medium", "high", "xhigh", "max"):
-        reasoning.effort = effort
-
     tool_choice = payload.get("tool_choice")
     one_at_a_time = isinstance(tool_choice, dict) and tool_choice.get("disable_parallel_tool_use")
 
@@ -324,11 +311,14 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
             top_k=payload.get("top_k"),
         ),
         stop_sequences=list(payload.get("stop_sequences") or []),
-        reasoning=reasoning,
+        reasoning=ReasoningConfig(effort=effort.from_anthropic(payload)),
         stream=bool(payload.get("stream", False)),
         response_format=response_format.from_anthropic(output_config.get("format")),
         user_id=(payload.get("metadata") or {}).get("user_id"),
-        untranslated=untranslated(payload, _TRANSLATED_FIELDS, _TRANSLATED_NESTED),
+        untranslated=(
+            *untranslated(payload, _TRANSLATED_FIELDS, _TRANSLATED_NESTED),
+            *effort.unknown("output_config.effort", output_config.get("effort")),
+        ),
     )
 
 
@@ -401,17 +391,15 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
     if ir.stop_sequences:
         body["stop_sequences"] = ir.stop_sequences
 
-    # Reasoning / thinking
-    if ir.reasoning.thinking_type == "disabled":
-        body["thinking"] = {"type": "disabled"}
-    elif ir.reasoning.budget_tokens or ir.reasoning.thinking_type:
-        thinking_obj: dict[str, Any] = {"type": ir.reasoning.thinking_type or "enabled"}
-        if ir.reasoning.budget_tokens:
-            thinking_obj["budget_tokens"] = ir.reasoning.budget_tokens
-        body["thinking"] = thinking_obj
-    if ir.reasoning.effort:
-        body.setdefault("output_config", {})["effort"] = ir.reasoning.effort
-
+    choice = body.get("tool_choice", {}).get("type")
+    body.update(
+        effort.for_anthropic(
+            ir,
+            target,
+            max_tokens=body.get("max_tokens", RENDER_FALLBACKS["max_tokens"]),
+            forced_tool=choice in ("any", "tool"),
+        )
+    )
     if (output_format := response_format.to_anthropic(ir, target)) is not None:
         body.setdefault("output_config", {})["format"] = output_format
 

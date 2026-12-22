@@ -73,7 +73,10 @@ base_url = "http://127.0.0.1:11434/v1"   # no key: no credential header is sent
 # --- Models: optional per-model settings, keyed by the id clients send. ---
 
 [models."openai/gpt-5"]
-supports = { tools = true, vision = true, thinking = true, structured_output = true }
+supports = { tools = true, vision = true, thinking = true, structured_output = true, effort_levels = ["minimal", "low", "medium", "high"] }
+
+[models."anthropic/claude-haiku-4-5"]
+supports = { adaptive_thinking = false, mid_conversation_system = false }
 
 [models."gateway/kimi-k2.5"]
 upstream_name = "moonshotai/kimi-k2.5"   # the name sent upstream

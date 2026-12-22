@@ -8,7 +8,7 @@ from typing import Any, assert_never
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
-from rosetta.codecs import reasoning_carrier, response_format, turns
+from rosetta.codecs import effort, reasoning_carrier, response_format, turns
 from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import responses_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
@@ -227,20 +227,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
 
     tools = [_parse_tool(t) for t in payload.get("tools") or [] if isinstance(t, dict)]
 
-    reasoning = ReasoningConfig()
-    reasoning_data = payload.get("reasoning")
-    if isinstance(reasoning_data, dict):
-        effort = reasoning_data.get("effort")
-        if effort in ("low", "medium", "high", "xhigh"):
-            reasoning.effort = effort
-        summary = reasoning_data.get("summary")
-        if summary in ("auto", "detailed", "concise"):
-            reasoning.summary = summary
-
-    include = payload.get("include")
-    if isinstance(include, list):
-        reasoning.include_encrypted = "reasoning.encrypted_content" in include
-
+    reasoning = payload.get("reasoning") or {}
     instructions = payload.get("instructions")
     leading = [SystemBlock(text=instructions)] if isinstance(instructions, str) else []
     system, messages = turns.split_system(messages)
@@ -257,7 +244,9 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
             temperature=payload.get("temperature"),
             top_p=payload.get("top_p"),
         ),
-        reasoning=reasoning,
+        reasoning=ReasoningConfig(
+            effort=effort.level(reasoning.get("effort")), summary=reasoning.get("summary")
+        ),
         stream=bool(payload.get("stream", False)),
         response_format=response_format.from_responses((payload.get("text") or {}).get("format")),
         parallel_tool_calls=payload.get("parallel_tool_calls"),
@@ -266,7 +255,10 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         prompt_cache_key=payload.get("prompt_cache_key"),
         metadata=payload.get("metadata") or {},
         openai=OpenAIParams.model_validate(payload),
-        untranslated=untranslated(payload, _TRANSLATED_FIELDS, _TRANSLATED_NESTED),
+        untranslated=(
+            *untranslated(payload, _TRANSLATED_FIELDS, _TRANSLATED_NESTED),
+            *effort.unknown("reasoning.effort", reasoning.get("effort")),
+        ),
     )
 
 
@@ -326,15 +318,8 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
     if ir.sampling.top_p is not None:
         body["top_p"] = ir.sampling.top_p
 
-    if ir.reasoning.effort or ir.reasoning.summary:
-        reasoning_obj: dict[str, Any] = {}
-        if ir.reasoning.effort:
-            reasoning_obj["effort"] = ir.reasoning.effort
-        if ir.reasoning.summary:
-            reasoning_obj["summary"] = ir.reasoning.summary
-        body["reasoning"] = reasoning_obj
-    if ir.reasoning.include_encrypted:
-        body["include"] = ["reasoning.encrypted_content"]
+    if (level := effort.for_openai(ir, target)) is not None:
+        body["reasoning"] = {"effort": level}
     if ir.stream:
         body["stream"] = True
 

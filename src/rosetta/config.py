@@ -32,6 +32,8 @@ from pydantic import (
 
 Format = Literal["openai_chat", "openai_responses", "anthropic"]
 LogLevel = Literal["debug", "info", "warning", "error"]
+# Reasoning effort, lowest first: OpenAI's and Anthropic's levels together.
+type EffortLevel = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 # Who answers Claude Code's auto mode review for an `anthropic` provider.
 AutoModeReview = Literal["upstream", "rosetta"]
 
@@ -126,6 +128,11 @@ class Capabilities(_Table):
     # Opus 4.7 and Sonnet 5, chat templates that want the system message first); false
     # moves them to the start.
     mid_conversation_system: bool = True
+    # The efforts the model accepts; any other is sent as the nearest of these. None: as the
+    # client sent it, but `max` as `xhigh` to OpenAI formats, where many models lack `max`.
+    effort_levels: Annotated[list[EffortLevel], Field(min_length=1)] | None = None
+    # `anthropic` only. false for Claude 4.5 and older, which think to a token budget.
+    adaptive_thinking: bool = True
 
 
 # Rosetta owns these, or a request without them is not a request.

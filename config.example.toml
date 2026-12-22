@@ -77,7 +77,7 @@ supports = { tools = true, vision = true, thinking = true, structured_output = t
 
 [models."gateway/kimi-k2.5"]
 upstream_name = "moonshotai/kimi-k2.5"   # the name sent upstream
-supports = { vision = false }
+supports = { vision = false, mid_conversation_system = false }   # see README "Model capabilities"
 forward_cache_control = false            # overrides the provider's
 request_overrides = { temperature = 0.6 }
 

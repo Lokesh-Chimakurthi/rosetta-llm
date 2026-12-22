@@ -35,6 +35,7 @@ from rosetta.ir.request import (
     CanonicalRequest,
     Message,
     RefusalPart,
+    SystemBlock,
     TextPart,
     Tool,
     ToolCallPart,
@@ -259,7 +260,7 @@ class Classifier:
         )
         return CanonicalRequest(
             model=self.route.upstream_name,
-            system=self.instructions.system_prompt,
+            system=[SystemBlock(text=self.instructions.system_prompt)],
             messages=[Message(role="user", parts=[TextPart(text=text)])],
             tools=_TOOLS,
             tool_choice=_TOOL_CHOICE,

@@ -122,6 +122,10 @@ class Capabilities(_Table):
     vision: bool = True
     thinking: bool = True
     structured_output: bool = True
+    # System messages after the conversation has started. Some models refuse them (Claude
+    # Opus 4.7 and Sonnet 5, chat templates that want the system message first); false
+    # moves them to the start.
+    mid_conversation_system: bool = True
 
 
 # Rosetta owns these, or a request without them is not a request.

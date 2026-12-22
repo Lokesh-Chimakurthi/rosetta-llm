@@ -13,7 +13,7 @@ from typing import Any, assert_never
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
-from rosetta.codecs import reasoning_carrier, response_format
+from rosetta.codecs import reasoning_carrier, response_format, turns
 from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import responses_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
@@ -33,6 +33,7 @@ from rosetta.ir.request import (
     ReasoningPart,
     RefusalPart,
     SamplingConfig,
+    SystemBlock,
     TextPart,
     Tool,
     ToolCallPart,
@@ -141,7 +142,7 @@ def _parse_input_item(item: dict[str, Any]) -> Message:
     if item_type == "message":
         role = item.get("role", "user")
         return Message(
-            role=role if role in ("user", "assistant", "system") else "user",
+            role="system" if role in ("system", "developer") else role,
             parts=_parse_content(item.get("content")),
         )
     if item_type == "function_call":
@@ -282,12 +283,14 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         reasoning.include_encrypted = "reasoning.encrypted_content" in include
 
     instructions = payload.get("instructions")
+    leading = [SystemBlock(text=instructions)] if isinstance(instructions, str) else []
+    system, messages = turns.split_system(messages)
 
     return CanonicalRequest(
         source_format="openai_responses",
         model=payload.get("model", ""),
         messages=messages,
-        system=instructions if isinstance(instructions, str) and instructions else None,
+        system=[*leading, *system],
         tools=tools,
         tool_choice=_parse_tool_choice(payload.get("tool_choice")),
         max_output_tokens=payload.get("max_output_tokens"),
@@ -311,17 +314,11 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
 def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
     body: dict[str, Any] = {"model": ir.model, "input": []}
 
-    if ir.system is not None:
-        instructions = (
-            ir.system if isinstance(ir.system, str) else "\n\n".join(p.text for p in ir.system)
-        )
-        if instructions:
-            body["instructions"] = instructions
+    system, messages = turns.arranged(ir, target)
+    if instructions := "\n\n".join(block.text for block in system if block.text):
+        body["instructions"] = instructions
 
-    for msg in ir.messages:
-        if msg.role == "system":
-            continue
-
+    for msg in messages:
         message_content: list[dict[str, Any]] = []
 
         for part in msg.parts:
@@ -420,9 +417,12 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
 
 
 def _message_item(role: str, content: list[dict[str, Any]]) -> dict[str, Any]:
-    if role not in ("user", "assistant", "system"):
-        role = "user"
-    return {"type": "message", "role": role, "content": content}
+    # OpenAI's name for system text that is not `instructions`.
+    return {
+        "type": "message",
+        "role": "developer" if role == "system" else role,
+        "content": content,
+    }
 
 
 _FUNCTION_FIELDS = ("type", "name", "description", "parameters", "strict")

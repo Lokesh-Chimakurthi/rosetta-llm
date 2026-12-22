@@ -61,7 +61,7 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 ## Critical invariants
 
 ### Anthropic codec
-- **Tool-result ordering**: within a user message, all `tool_result` blocks MUST precede any `text` block. `_enforce_tool_result_ordering()` auto-repairs on render.
+- **Tool-result ordering**: within a user message, all `tool_result` blocks MUST precede any other block; `_user_message` orders them.
 - **Tool-use input**: Anthropic's `tool_use.input` is a JSON object. Serialize to `arguments_json_text` (string) in IR via orjson; deserialize back on render.
 - **Reasoning carriers** (`codecs/reasoning_carrier.py`, the one home): Responses reasoning inside an Anthropic `signature` is `f"{encrypted_content}@{reasoning_id}"`, split on the **last** `@` to decode; compaction items prefix with `cm1#`. Anthropic reasoning inside a Responses item's `encrypted_content` is `an1#t:<signature>` (thinking) or `an1#r:<data>` (redacted_thinking); the item id is only a handle (`rs_` + 24 hex of sha256 on whole responses, the stream's own id on streams). Both are lossless across Anthropic ↔ Responses round-trips, streamed or not.
 - **thinking.type**: parsed as `reasoning.thinking_type` (enabled/adaptive/disabled). Rendered back as `thinking: {type, budget_tokens}`.
@@ -71,12 +71,17 @@ On inference, the `claude-code/` prefix is stripped and the model resolves norma
 - **Tool ids**: `_RequestBlocks` is the one place ids become `[A-Za-z0-9_-]` (requests to Anthropic only; replies keep the upstream's, verdicts are keyed by them). Calls without an id pair with results without one in order.
 - **Blank text**: Anthropic refuses empty and whitespace-only text blocks, so requests leave them out, and messages with nothing left.
 
+### Conversation order (`codecs/turns.py`)
+- **System text**: what opens the conversation (`instructions`, Anthropic `system`, leading `system`/`developer` messages) is `CanonicalRequest.system`, a list of `SystemBlock`s; later system messages stay `role: "system"` in place, `developer` items for Responses. Anthropic gets blocks, never concatenated, so breakpoints survive; Chat and Responses get one text. `supports.mid_conversation_system = false` moves later ones to the start (`arranged`).
+- **Anthropic placement**: a later system message is only valid right after a user turn and before an assistant turn or the end; from anywhere else `_render_messages` holds it until the next user turn ends. After a final assistant turn it becomes a user turn starting with `System: `.
+- **Whole turns** (`coalesced`): adjacent assistant messages are joined for Chat and Anthropic, and a system message between a call and its result moves behind the results. Responses items split a turn, and OpenAI refuses a Chat tool call not directly followed by its results.
+
 ### Content parts
 - `ir.request.MediaSource` (base64, url, file, text) is what images and documents hold; `codecs/content.py` is the one home for `data:` URLs, file names, text documents and placeholders. A `file_id` only crosses between the two OpenAI formats.
 - What a format alone defines parses to `OpaquePart(block_type)`. Requests send `[<kind> omitted: not supported by provider '<key>']` in its place; replies leave it out, as streams do. Never `str(block)`.
 
 ### OpenAI Chat codec
-- **System/developer roles**: extracted from message list, concatenated with `\n\n`, stored as `system` on IR.
+- **System/developer roles**: both parse to `role: "system"`; see Conversation order.
 - **`tool`/`function` role**: each tool message emits one `role=tool` message in the rendered Chat body. Tool results are split from user messages.
 - **Stop**: `stop` field accepts string or array. Arrays map to `stop_sequences`; single strings also map.
 - **cache_control**: the LiteLLM/OpenRouter extension. Parsed from content parts, `tool_calls` entries and tools. Rendered on system and message content parts, tool-message content, `tool_calls` entries and tools whenever the IR carries a breakpoint; the system prompt is a part list only then, a string otherwise.
@@ -194,6 +199,7 @@ Model id format: `<provider_key>/<model_name>` (e.g., `anthropic/claude-opus-4-7
 - `tests/codecs/test_roundtrip.py` — codec property tests: Anthropic round-trip, tool-use input as object, tool-result ordering, Chat→Anthropic tool-call ID preservation, reasoning lossless round-trip (encrypted_content+id via signature; Anthropic thinking and redacted_thinking through a Responses client turn, streamed and not), response round-trip, streaming partial-JSON buffering, Chat `cache_control` reaching Anthropic.
 - `tests/codecs/test_content.py` — each content part and tool result in another format, placeholders, blank text, tool ids, tool input as an object.
 - `tests/codecs/test_tools.py` — function tools, web search, dropped hosted tools and every tool choice form in another format.
+- `tests/codecs/test_turns.py` — system text at the start and later, Anthropic's placement rule, whole assistant turns.
 - `tests/codecs/test_translation.py` — what a request becomes in another format, as tables: every field mapped, or dropped and named in `dropped_fields`. `tests/support/render.py` holds `target()` and `translate(source, to, body)`.
 - `tests/stream_codecs/test_matrix.py` — every upstream fixture translated for every other client format through the app: the client format's validator, then text, reasoning, refusal, tool calls, stop and usage against hand-derived expectations. Failing pairs are strict xfails naming the task that fixes them (`0006` for every Responses client).
 - `tests/stream_codecs/test_terminal.py` — each `ensure_terminal` rule; `tests/stream_codecs/test_parse.py` — parser properties on every fixture (unique part indices); `tests/test_sse.py` — the decoder against the WHATWG examples, any chunking, and the validators' `parse_sse`; `tests/stream_codecs/test_runaway.py` — the whitespace guard's boundary and string rules, and an undrained, closed upstream end to end; `tests/stream_codecs/test_keepalive.py` — on a source the test releases chunk by chunk, so no rule depends on timing: comments before the first event, pings after it for Anthropic clients, the exact count, 0 disabling, the queue bound and closing; app tests only prove the stage is wired in; `tests/stream_codecs/test_teardown.py` — a client gone mid-stream (ASGI 2.3 and 2.4, passthrough and translated) closes the upstream undrained.

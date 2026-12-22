@@ -60,6 +60,11 @@
     "Capabilities": {
       "additionalProperties": false,
       "properties": {
+        "mid_conversation_system": {
+          "default": true,
+          "title": "Mid Conversation System",
+          "type": "boolean"
+        },
         "structured_output": {
           "default": true,
           "title": "Structured Output",

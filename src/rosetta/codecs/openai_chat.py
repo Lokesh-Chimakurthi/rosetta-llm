@@ -9,7 +9,7 @@ from typing import Any, assert_never
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
-from rosetta.codecs import response_format
+from rosetta.codecs import response_format, turns
 from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import chat_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
@@ -150,7 +150,6 @@ def _render_document(part: DocumentPart) -> dict[str, Any] | None:
 
 def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
     messages: list[Message] = []
-    system_texts: list[str] = []
 
     for msg in payload.get("messages", []):
         if not isinstance(msg, dict):
@@ -158,13 +157,8 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         role = msg.get("role", "user")
         content = msg.get("content", "")
 
-        if role == "system" or role == "developer":
-            if isinstance(content, str):
-                system_texts.append(content)
-            elif isinstance(content, list):
-                for item in content:
-                    if isinstance(item, dict) and item.get("type") == "text":
-                        system_texts.append(item.get("text", ""))
+        if role in ("system", "developer"):
+            messages.append(Message(role="system", parts=_parse_content(content)))
             continue
 
         parts: list[ContentPart] = []
@@ -207,6 +201,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         # user (default)
         messages.append(Message(role="user", parts=_parse_content(content)))
 
+    system, messages = turns.split_system(messages)
     tools = [_parse_tool(t) for t in payload.get("tools") or [] if isinstance(t, dict)]
 
     reasoning = ReasoningConfig()
@@ -227,7 +222,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         source_format="openai_chat",
         model=payload.get("model", ""),
         messages=messages,
-        system="\n\n".join(system_texts) if system_texts else None,
+        system=system,
         tools=tools,
         tool_choice=_parse_tool_choice(payload.get("tool_choice")),
         max_output_tokens=payload.get("max_tokens") or payload.get("max_completion_tokens"),
@@ -273,26 +268,14 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
     """
     body: dict[str, Any] = {"model": ir.model, "messages": []}
 
-    if isinstance(ir.system, list) and any(p.cache_control for p in ir.system):
-        body["messages"].append(
-            {
-                "role": "system",
-                "content": [
-                    _cached({"type": "text", "text": p.text}, p.cache_control) for p in ir.system
-                ],
-            }
-        )
-    elif ir.system is not None:
-        system_text = (
-            ir.system if isinstance(ir.system, str) else "\n\n".join(p.text for p in ir.system)
-        )
-        if system_text:
-            body["messages"].append({"role": "system", "content": system_text})
+    system, messages = turns.arranged(ir, target)
+    if any(block.cache_control for block in system):
+        parts = [_render_content_part(part, target) for part in turns.as_text(system)]
+        body["messages"].append({"role": "system", "content": [p for p in parts if p]})
+    elif text := "\n\n".join(block.text for block in system if block.text):
+        body["messages"].append({"role": "system", "content": text})
 
-    for msg in ir.messages:
-        if msg.role == "system":
-            continue
-
+    for msg in turns.coalesced(messages):
         # Handle tool results: emit each as its own role=tool message first.
         for part in msg.parts:
             if isinstance(part, ToolResultPart):
@@ -348,13 +331,9 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
             if refusal_text:
                 assistant_msg["refusal"] = refusal_text
             body["messages"].append(assistant_msg)
-        elif msg.role == "user":
-            if not content_parts:
-                continue
-            if _collapsible(content_parts):
-                body["messages"].append({"role": "user", "content": content_parts[0]["text"]})
-            else:
-                body["messages"].append({"role": "user", "content": content_parts})
+        elif content_parts:
+            content = content_parts[0]["text"] if _collapsible(content_parts) else content_parts
+            body["messages"].append({"role": msg.role, "content": content})
 
     body.update(_render_tools(ir, target))
 

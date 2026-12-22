@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from rosetta.config import Capabilities
+
 
 @dataclass(slots=True)
 class RenderTarget:
@@ -15,6 +17,8 @@ class RenderTarget:
 
     # The provider's config key; client-facing messages name it.
     provider_key: str
+    # The model's `supports` settings.
+    supports: Capabilities = field(default_factory=Capabilities)
     dropped: set[str] = field(default_factory=set)
 
     def drop(self, *names: str) -> None:

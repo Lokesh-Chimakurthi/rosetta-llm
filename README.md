@@ -141,13 +141,21 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[providers.<key>] forward_cache_control` | `true` | `openai_chat` only; see [Prompt caching](#prompt-caching) |
 | `[providers.<key>] auto_mode_review` | `"upstream"` | `anthropic` only; see [Auto mode classifier](#auto-mode-classifier) |
 | `[models."<p>/<m>"] upstream_name` | the model name | Name sent upstream |
-| `[models."<p>/<m>"] supports` | all `true` | `tools`, `vision`, `thinking`, `structured_output`, reported on `/v1/models` |
+| `[models."<p>/<m>"] supports` | all `true` | `tools`, `vision`, `thinking`, `structured_output`, reported on `/v1/models`; and [model capabilities](#model-capabilities) that change translation |
 | `[models."<p>/<m>"] forward_cache_control` | the provider's | `openai_chat` only |
 | `[auto_mode]` | off | See [Auto mode classifier](#auto-mode-classifier) |
 
 - A provider key matches `^[A-Za-z0-9_.-]+$`; `claude-code` is reserved. A `[models]` key is `<existing provider>/<model name>`.
 - Every variable named by `api_keys_env`, `api_key_env` or `extra_headers_env` must be set and non-empty, or startup fails naming it. Keys never appear in logs, `check` output or error messages.
 - A model needs no `[models]` entry to be used: any name is forwarded to a known provider. Without `discover`, `/v1/models` lists the provider's `[models]` entries; with it, the upstream's list, and the entries only configure those models.
+
+### Model capabilities
+
+These `supports` settings of a `[models."<provider>/<model>"]` entry tell Rosetta what a model accepts, so a translated request does not fail on it. Passthrough requests are never changed by them.
+
+| `supports` key | Default | Set it when |
+|----------------|---------|-------------|
+| `mid_conversation_system` | `true` | `false` for models that refuse a system message after the conversation has started (Claude Opus 4.7 and Sonnet 5 answer `400`; so do chat templates that want the system message first). Later system messages then move to the start |
 
 ### Request parameters
 
@@ -433,6 +441,7 @@ A field both formats have is mapped. A field the target cannot express is droppe
 | `service_tier`, `store`, `prompt_cache_options`, `prompt_cache_retention` | the same | dropped |
 | text, images, PDF and text files, in messages | the same | the same |
 | the same in tool results, except images and PDFs | the same | the same |
+| `system` and `developer` messages, at the start and later | `instructions`, `developer` items | `system` blocks, later ones as `role: "system"` messages |
 | function tools, `strict` | the same | the same |
 | `tool_choice`, `allowed_tools` included | the same | `tool_choice`; for `allowed_tools`, only the allowed tools are sent |
 | dropped (no hosted tools) | hosted `web_search` (domains allowed, location) | `web_search_*` (domains allowed or blocked, location) |

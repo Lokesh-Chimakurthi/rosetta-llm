@@ -49,7 +49,8 @@ class Route:
 
     def render_target(self) -> RenderTarget:
         """What this route's request renderer needs to know about the provider."""
-        return RenderTarget(provider_key=self.provider_key)
+        model = self.model or ModelConfig()
+        return RenderTarget(provider_key=self.provider_key, supports=model.supports)
 
     def request_body(
         self, body: dict[str, Any], fallbacks: Mapping[str, Any] = _NO_FALLBACKS

@@ -148,7 +148,13 @@ ContentPart = Annotated[
 ]
 
 
+class SystemBlock(_Cacheable):
+    text: str
+
+
 class Message(BaseModel):
+    # `system` (Chat and Responses also say `developer`) is for system text after the
+    # conversation has started; what comes before it is `CanonicalRequest.system`.
     # `tool` role only appears in OpenAI Chat-style flow; Anthropic uses user-message tool_result blocks.
     role: Literal["system", "user", "assistant", "tool"]
     parts: list[ContentPart] = Field(default_factory=list)
@@ -236,7 +242,7 @@ class CanonicalRequest(BaseModel):
     source_format: Format | None = None
     model: str = ""
     messages: list[Message] = Field(default_factory=list)
-    system: str | list[TextPart] | None = None
+    system: list[SystemBlock] = Field(default_factory=list)
     tools: list[Tool] = Field(default_factory=list)
     # None: the client did not say, which every API reads as `auto`.
     tool_choice: ToolChoice | None = None
@@ -259,23 +265,19 @@ class CanonicalRequest(BaseModel):
 
     def has_cache_control(self) -> bool:
         """Whether any system block, tool or content part carries a breakpoint."""
-        system = self.system if isinstance(self.system, list) else []
         parts = [p for m in self.messages for p in m.parts]
         nested = [cp for p in parts if isinstance(p, ToolResultPart) for cp in p.content_parts]
-        items = [*system, *self.tools, *parts, *nested]
+        items = [*self.system, *self.tools, *parts, *nested]
         return any(i.cache_control is not None for i in items)
 
     def without_cache_control(self) -> CanonicalRequest:
         """A copy with every breakpoint removed."""
-        system = (
-            [_uncached(p) for p in self.system] if isinstance(self.system, list) else self.system
-        )
         messages = [
             m.model_copy(update={"parts": [_uncached(p) for p in m.parts]}) for m in self.messages
         ]
         return self.model_copy(
             update={
-                "system": system,
+                "system": [_uncached(b) for b in self.system],
                 "tools": [_uncached(t) for t in self.tools],
                 "messages": messages,
             }

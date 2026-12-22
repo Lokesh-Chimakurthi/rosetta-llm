@@ -16,7 +16,7 @@ import orjson
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
-from rosetta.codecs import reasoning_carrier, response_format
+from rosetta.codecs import reasoning_carrier, response_format, turns
 from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import anthropic_user_id, untranslated
 from rosetta.codecs.target import RenderTarget
@@ -35,6 +35,7 @@ from rosetta.ir.request import (
     ReasoningPart,
     RefusalPart,
     SamplingConfig,
+    SystemBlock,
     TextPart,
     TextSource,
     Tool,
@@ -140,14 +141,9 @@ def _parse_content_block(block: dict[str, Any]) -> ContentPart:
             cache_control=cc,
         )
     if block_type == "tool_result":
-        content = block.get("content") or []
         return ToolResultPart(
             call_id=block.get("tool_use_id", ""),
-            content_parts=(
-                [TextPart(text=content)]
-                if isinstance(content, str)
-                else [_parse_content_block(item) for item in content if isinstance(item, dict)]
-            ),
+            content_parts=_parse_content(block.get("content")),
             is_error=bool(block.get("is_error", False)),
             cache_control=cc,
         )
@@ -164,6 +160,15 @@ def _parse_content_block(block: dict[str, Any]) -> ContentPart:
     if block_type == "redacted_thinking":
         return ReasoningPart(visibility="redacted", signature=block.get("data", ""))
     return OpaquePart(block_type=block_type, cache_control=cc)
+
+
+def _parse_content(content: object) -> list[ContentPart]:
+    """`content` or `system`: a string or a list of blocks."""
+    if isinstance(content, str):
+        return [TextPart(text=content)]
+    if isinstance(content, list):
+        return [_parse_content_block(block) for block in content if isinstance(block, dict)]
+    return []
 
 
 def _tool_use_block(part: ToolCallPart, call_id: str) -> dict[str, Any]:
@@ -298,37 +303,16 @@ def _render_response_part(part: ContentPart) -> dict[str, Any] | None:
 
 
 def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
-    messages: list[Message] = []
-    for msg in payload.get("messages", []):
-        role = msg.get("role", "user")
-        if role not in ("user", "assistant"):
-            continue
-        content = msg.get("content", "")
-        parts: list[ContentPart] = []
-        if isinstance(content, str):
-            parts.append(TextPart(text=content))
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict):
-                    parts.append(_parse_content_block(block))
-        messages.append(Message(role=role, parts=parts))
-
-    system_raw = payload.get("system")
-    system: str | list[TextPart] | None
-    if isinstance(system_raw, str):
-        system = system_raw
-    elif isinstance(system_raw, list):
-        system = [
-            TextPart(
-                text=b.get("text", ""),
-                cache_control=CacheControl.from_wire(b.get("cache_control")),
-            )
-            if isinstance(b, dict)
-            else TextPart(text=str(b))
-            for b in system_raw
-        ]
-    else:
-        system = None
+    messages = [
+        Message(role=role, parts=_parse_content(msg.get("content")))
+        for msg in payload.get("messages") or []
+        if (role := msg.get("role", "user")) in ("user", "assistant", "system")
+    ]
+    system = [
+        SystemBlock(text=part.text, cache_control=part.cache_control)
+        for part in _parse_content(payload.get("system"))
+        if isinstance(part, TextPart)
+    ]
 
     tools = [_parse_tool(t) for t in payload.get("tools") or [] if isinstance(t, dict)]
 
@@ -372,11 +356,50 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
     )
 
 
-def _enforce_tool_result_ordering(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Anthropic requires tool_result blocks to precede text in user messages."""
-    tool_results = [p for p in parts if p.get("type") == "tool_result"]
-    others = [p for p in parts if p.get("type") != "tool_result"]
-    return tool_results + others
+def _user_message(content: list[dict[str, Any]]) -> dict[str, Any]:
+    """One user turn; Anthropic wants its tool results before everything else."""
+    ordered = sorted(content, key=lambda block: block["type"] != "tool_result")
+    return {"role": "user", "content": ordered}
+
+
+def _render_messages(messages: Sequence[Message], blocks: _RequestBlocks) -> list[dict[str, Any]]:
+    """The conversation, with system messages where Anthropic takes them.
+
+    That is right after a user turn, before the assistant's answer to it or
+    at the end; anywhere else is a 400:
+    https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
+    A system message from elsewhere waits for the end of the next user turn.
+    """
+    rendered: list[dict[str, Any]] = []
+    user: list[dict[str, Any]] = []
+    system: list[dict[str, Any]] = []
+
+    def end_user_turn() -> None:
+        if not user:
+            return
+        rendered.append(_user_message(user))
+        if system:
+            rendered.append({"role": "system", "content": [*system]})
+        user.clear()
+        system.clear()
+
+    for message in turns.coalesced(messages):
+        content = blocks.render(message.parts)
+        if message.role == "system":
+            system += content
+        elif message.role == "assistant":
+            if content:
+                end_user_turn()
+                rendered.append({"role": "assistant", "content": content})
+        else:
+            user += content
+    end_user_turn()
+    if system:
+        # The conversation ends on an assistant turn, where no system message can follow.
+        for block in system:
+            block["text"] = f"System: {block['text']}"
+        rendered.append(_user_message(system))
+    return rendered
 
 
 def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
@@ -384,46 +407,11 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
     if ir.max_output_tokens:
         body["max_tokens"] = ir.max_output_tokens
 
+    system, messages = turns.arranged(ir, target)
     blocks = _RequestBlocks(target)
-    pending_tool_results: list[dict[str, Any]] = []
-
-    if ir.system is not None:
-        if isinstance(ir.system, list):
-            body["system"] = blocks.render(ir.system)
-        else:
-            body["system"] = ir.system
-
-    for msg in ir.messages:
-        if msg.role == "system":
-            continue
-
-        if msg.role == "tool":
-            pending_tool_results += blocks.render(msg.parts)
-            continue
-
-        rendered = blocks.render(msg.parts)
-
-        if msg.role == "user":
-            content = pending_tool_results + rendered
-            pending_tool_results = []
-            content = _enforce_tool_result_ordering(content)
-            if content:
-                body["messages"].append({"role": "user", "content": content})
-        elif msg.role == "assistant" and rendered:
-            if pending_tool_results:
-                body["messages"].append(
-                    {
-                        "role": "user",
-                        "content": _enforce_tool_result_ordering(pending_tool_results),
-                    }
-                )
-                pending_tool_results = []
-            body["messages"].append({"role": "assistant", "content": rendered})
-
-    if pending_tool_results:
-        body["messages"].append(
-            {"role": "user", "content": _enforce_tool_result_ordering(pending_tool_results)}
-        )
+    if rendered_system := blocks.render(turns.as_text(system)):
+        body["system"] = rendered_system
+    body["messages"] = _render_messages(messages, blocks)
 
     body.update(_render_tools(ir, target))
 

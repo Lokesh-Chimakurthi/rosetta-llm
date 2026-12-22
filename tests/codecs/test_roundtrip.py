@@ -12,7 +12,7 @@ import pytest
 from rosetta.codecs import anthropic as ac
 from rosetta.codecs import openai_chat as oc
 from rosetta.codecs import openai_responses as orc
-from rosetta.ir.request import ReasoningPart
+from rosetta.ir.request import ReasoningPart, SystemBlock
 from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs import anthropic as ac_stream
 from rosetta.stream_codecs import openai_responses as or_stream
@@ -30,11 +30,11 @@ def test_anthropic_request_roundtrip_simple() -> None:
     ir = ac.parse_request(payload)
     assert ir.model == "claude-opus-4-7"
     assert ir.max_output_tokens == 256
-    assert ir.system == "You are concise."
+    assert ir.system == [SystemBlock(text="You are concise.")]
     rendered = ac.render_request(ir, target())
     assert rendered["model"] == "claude-opus-4-7"
     assert rendered["max_tokens"] == 256
-    assert rendered["system"] == "You are concise."
+    assert rendered["system"] == [{"type": "text", "text": "You are concise."}]
     assert rendered["messages"][0]["role"] == "user"
 
 

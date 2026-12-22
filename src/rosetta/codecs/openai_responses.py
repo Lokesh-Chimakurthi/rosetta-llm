@@ -133,8 +133,9 @@ def _parse_content(content: object) -> list[ContentPart]:
 
 
 def _parse_input_item(item: dict[str, Any]) -> Message:
-    # An `item_reference` may leave out its type; a message always has a role.
-    item_type = item.get("type") or ("message" if "role" in item else "item_reference")
+    # An `item_reference` may leave out its type, and is then only an id.
+    is_reference = {k for k, v in item.items() if v is not None} == {"id"}
+    item_type = item.get("type") or ("item_reference" if is_reference else "message")
     if item_type == "message":
         role = item.get("role", "user")
         return Message(

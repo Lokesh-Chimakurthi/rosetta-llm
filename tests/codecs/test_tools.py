@@ -31,6 +31,36 @@ def _function(fmt: Format, name: str = "f", **fields: Any) -> dict[str, Any]:
     return {"type": "function", **function}
 
 
+_CLOSED = {**_PARAMS, "required": ["q"], "additionalProperties": False}
+
+
+@pytest.mark.parametrize(
+    ("schema", "strict"),
+    [
+        (_CLOSED, True),
+        ({**_CLOSED, "required": []}, None),
+        ({**_CLOSED, "additionalProperties": True}, None),
+        # The rule holds at every depth.
+        (
+            {
+                "type": "object",
+                "properties": {"rows": {"type": "array", "items": _PARAMS}},
+                "required": ["rows"],
+                "additionalProperties": False,
+            },
+            None,
+        ),
+    ],
+)
+def test_strict_from_anthropic_reaches_openai_only_with_a_schema_it_accepts(
+    schema: dict[str, Any], strict: bool | None
+) -> None:
+    tool = {"name": "f", "input_schema": schema, "strict": True}
+    [sent], _, dropped = _send(_A, _C, [tool])
+    assert sent["function"].get("strict") is strict
+    assert dropped == (set() if strict else {"tool_field:strict"})
+
+
 def _send(
     source: Format, to: Format, tools: list[dict[str, Any]], choice: Any = None
 ) -> tuple[Any, Any, set[str]]:

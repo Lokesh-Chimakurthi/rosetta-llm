@@ -88,6 +88,7 @@ _SCHEMA = {
     "required": ["city"],
     "additionalProperties": False,
 }
+_OPTIONAL: dict[str, Any] = {**_SCHEMA, "required": []}
 _CHAT_FORMAT = {
     "type": "json_schema",
     "json_schema": {"name": "place", "description": "A place.", "schema": _SCHEMA, "strict": True},
@@ -154,9 +155,17 @@ _MAPPED: list[tuple[Format, Format, dict[str, Any], dict[str, Any], set[str]]] =
         {
             "response_format": {
                 "type": "json_schema",
-                "json_schema": {"name": "response", "schema": _SCHEMA},
+                "json_schema": {"name": "response", "schema": _SCHEMA, "strict": True},
             }
         },
+        set(),
+    ),
+    # An optional property: Anthropic enforces such a schema, OpenAI's strict mode refuses it.
+    (
+        "anthropic",
+        "openai_responses",
+        {"output_config": {"format": {"type": "json_schema", "schema": _OPTIONAL}}},
+        {"text": {"format": {"type": "json_schema", "name": "response", "schema": _OPTIONAL}}},
         set(),
     ),
     # The end user.

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
+from rosetta.codecs.strict_schema import fits_openai
 from rosetta.codecs.target import RenderTarget
 from rosetta.ir.errors import UntranslatableRequest
 from rosetta.ir.request import CanonicalRequest, Tool, ToolChoice, WebSearch
@@ -56,8 +57,15 @@ def selected(
     lost: set[str] = set()
     for tool in ir.tools:
         if tool.hosted_type is None or (searches and tool.web_search is not None):
-            tools.append(tool)
             target.drop(*(f"tool_field:{name}" for name in tool.untranslated))
+            if (
+                tool.strict
+                and ir.source_format == "anthropic"
+                and not fits_openai(tool.input_schema)
+            ):
+                tool = tool.model_copy(update={"strict": None})
+                target.drop("tool_field:strict")
+            tools.append(tool)
         else:
             lost.add(tool.name)
             target.drop(f"tool:{tool.hosted_type}")

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from rosetta.codecs.strict_schema import fits_openai
 from rosetta.codecs.target import RenderTarget
 from rosetta.ir.errors import UntranslatableRequest
 from rosetta.ir.request import CanonicalRequest, ResponseFormat
@@ -35,7 +36,11 @@ def from_responses(value: object) -> ResponseFormat | None:
 
 
 def from_anthropic(value: object) -> ResponseFormat | None:
-    return from_responses(value)
+    """Anthropic always enforces the schema; OpenAI can only when it fits its strict mode."""
+    fmt = from_responses(value)
+    if fmt is None or not fits_openai(fmt.json_schema):
+        return fmt
+    return fmt.model_copy(update={"strict": True})
 
 
 def _json_schema(fields: dict[str, Any]) -> ResponseFormat:

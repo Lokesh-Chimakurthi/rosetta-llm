@@ -399,5 +399,5 @@ def test_responses_reasoning_reaches_anthropic_clients_with_its_encrypted_conten
         if (data := orjson.loads(ev.data))["type"] == "content_block_delta"
         and data["delta"]["type"] == "signature_delta"
     ]
-    # The fixture's reasoning item: encrypted_content then id, in the <encrypted>@<id> carrier.
-    assert signatures == ["gAAAAABoENCRYPTEDREASONING01@rs_enc_01"]
+    # The fixture's reasoning item: encrypted_content then id, in the `rs1#` carrier.
+    assert signatures == ["rs1#gAAAAABoENCRYPTEDREASONING01@rs_enc_01"]

@@ -1,9 +1,4 @@
-"""OpenAI Responses API codec — parse/render to/from canonical IR.
-
-Reasoning crossing to and from Anthropic uses the carriers in
-`codecs/reasoning_carrier.py`. Compaction items use a `cm1#<encrypted>@<id>`
-carrier prefix.
-"""
+"""OpenAI Responses API codec: parse and render to and from canonical IR."""
 
 from __future__ import annotations
 
@@ -76,29 +71,7 @@ _SERVER_STATE_KEYS = ("previous_response_id", "conversation")
 
 
 def _parse_reasoning_item(item: dict[str, Any]) -> Message:
-    encrypted = item.get("encrypted_content", "") or ""
-    rid = item.get("id", "") or ""
-    summary_text = "".join(
-        s.get("text", "")
-        for s in item.get("summary", []) or []
-        if isinstance(s, dict) and s.get("type") == "summary_text"
-    )
-    if (anthropic := reasoning_carrier.from_responses(encrypted)) is not None:
-        # Anthropic reasoning a Responses client sends back: its block, signature intact.
-        signature, redacted = anthropic
-        part = ReasoningPart(
-            visibility="redacted" if redacted else "visible",
-            text="" if redacted else summary_text,
-            signature=signature,
-        )
-    else:
-        part = ReasoningPart(
-            visibility="redacted" if encrypted and not summary_text else "visible",
-            text=summary_text,
-            encrypted_content=encrypted,
-            reasoning_id=rid,
-        )
-    return Message(role="assistant", parts=[part])
+    return Message(role="assistant", parts=[reasoning_carrier.decode("openai_responses", item)])
 
 
 def _parse_content_part(part: dict[str, Any]) -> ContentPart:
@@ -152,10 +125,8 @@ def _parse_input_item(item: dict[str, Any]) -> Message:
             call_id=item.get("call_id", ""), content_parts=_parse_content(item.get("output"))
         )
         return Message(role="tool", parts=[result])
-    if item_type == "reasoning":
+    if item_type in ("reasoning", "compaction"):
         return _parse_reasoning_item(item)
-    if item_type == "compaction":
-        return _parse_compaction_item(item)
     if item_type == "item_reference":
         return Message(role="user")
     # Hosted and custom tool items: `<tool>_call`, and what the client answered it with.
@@ -169,18 +140,6 @@ def _parse_function_call(item: dict[str, Any]) -> ToolCallPart:
         name=item.get("name", ""),
         arguments_json_text=item.get("arguments", "") or "{}",
     )
-
-
-def _parse_compaction_item(item: dict[str, Any]) -> Message:
-    encrypted = item.get("encrypted_content", "") or ""
-    rid = item.get("id", "") or ""
-    part = ReasoningPart(
-        visibility="redacted",
-        signature=f"cm1#{encrypted}@{rid}",
-        encrypted_content=encrypted,
-        reasoning_id=rid,
-    )
-    return Message(role="assistant", parts=[part])
 
 
 def _render_content_part(
@@ -349,24 +308,8 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
                 if message_content:
                     body["input"].append(_message_item(msg.role, message_content))
                     message_content = []
-                if part.signature.startswith("cm1#"):
-                    body["input"].append(
-                        {
-                            "type": "compaction",
-                            "id": part.reasoning_id,
-                            "encrypted_content": part.encrypted_content,
-                        }
-                    )
-                else:
-                    item: dict[str, Any] = {"type": "reasoning"}
-                    if part.reasoning_id:
-                        item["id"] = part.reasoning_id
-                    if part.encrypted_content:
-                        item["encrypted_content"] = part.encrypted_content
-                    summary: list[dict[str, str]] = (
-                        [{"type": "summary_text", "text": part.text}] if part.text else []
-                    )
-                    item["summary"] = summary
+                item = reasoning_carrier.for_provider("openai_responses", part)
+                if item is not None:
                     body["input"].append(item)
             elif (content := _render_content_part(part, msg.role, target)) is not None:
                 message_content.append(content)
@@ -531,10 +474,8 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
 
         elif item_type == "function_call":
             output_messages.append(Message(role="assistant", parts=[_parse_function_call(item)]))
-        elif item_type == "reasoning":
+        elif item_type in ("reasoning", "compaction"):
             output_messages.append(_parse_reasoning_item(item))
-        elif item_type == "compaction":
-            output_messages.append(_parse_compaction_item(item))
 
     status = payload.get("status", "completed") or "completed"
     incomplete_reason = (payload.get("incomplete_details") or {}).get("reason")
@@ -562,24 +503,6 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
     )
 
 
-def _reasoning_output_item(part: ReasoningPart) -> dict[str, Any]:
-    """A reasoning output item; Anthropic reasoning rides `encrypted_content` tagged."""
-    item: dict[str, Any] = {"type": "reasoning"}
-    if part.signature:
-        encrypted, reasoning_id = reasoning_carrier.to_responses(
-            part.signature, redacted=part.visibility == "redacted"
-        )
-        item["id"] = reasoning_id or reasoning_carrier.item_id(part.signature)
-        item["encrypted_content"] = encrypted
-    else:
-        if part.reasoning_id:
-            item["id"] = part.reasoning_id
-        if part.encrypted_content:
-            item["encrypted_content"] = part.encrypted_content
-    item["summary"] = [{"type": "summary_text", "text": part.text}] if part.text else []
-    return item
-
-
 def render_response(ir: CanonicalResponse) -> dict[str, Any]:
     output: list[dict[str, Any]] = []
     for msg in ir.output_messages:
@@ -599,7 +522,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
                     }
                 )
             elif isinstance(part, ReasoningPart):
-                output.append(_reasoning_output_item(part))
+                output.append(reasoning_carrier.for_client("openai_responses", part))
             elif isinstance(part, RefusalPart):
                 text_parts.append({"type": "refusal", "refusal": part.text})
 

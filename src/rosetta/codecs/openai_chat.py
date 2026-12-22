@@ -9,7 +9,7 @@ from typing import Any, assert_never
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
-from rosetta.codecs import response_format, turns
+from rosetta.codecs import reasoning_carrier, response_format, turns
 from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import chat_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
@@ -175,6 +175,9 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
             continue
 
         if role == "assistant":
+            # Reasoning comes before the answer it led to.
+            if msg.get("reasoning_content") or msg.get("reasoning"):
+                parts.append(reasoning_carrier.decode("openai_chat", msg))
             parts += _parse_content(content)
             for tc in msg.get("tool_calls") or []:
                 func = tc.get("function", {}) or {}
@@ -186,10 +189,6 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
                         cache_control=CacheControl.from_wire(tc.get("cache_control")),
                     )
                 )
-
-            reasoning = msg.get("reasoning_content") or msg.get("reasoning")
-            if reasoning:
-                parts.append(ReasoningPart(visibility="visible", text=str(reasoning)))
 
             refusal = msg.get("refusal")
             if refusal:
@@ -477,6 +476,9 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
     msg = choice.get("message", {}) or {}
     parts: list[ContentPart] = []
 
+    if msg.get("reasoning_content") or msg.get("reasoning"):
+        parts.append(reasoning_carrier.decode("openai_chat", msg))
+
     content = msg.get("content")
     if isinstance(content, str) and content:
         parts.append(TextPart(text=content))
@@ -484,10 +486,6 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
         for item in content:
             if isinstance(item, dict):
                 parts.append(_parse_content_part(item))
-
-    reasoning = msg.get("reasoning_content") or msg.get("reasoning")
-    if reasoning:
-        parts.append(ReasoningPart(visibility="visible", text=str(reasoning)))
 
     for tc in msg.get("tool_calls") or []:
         func = tc.get("function", {}) or {}

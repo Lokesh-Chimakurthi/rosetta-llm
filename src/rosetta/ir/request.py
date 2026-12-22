@@ -109,14 +109,18 @@ class ToolResultPart(_Cacheable):
 
 
 class ReasoningPart(_Cacheable):
+    """A model's reasoning; `codecs.reasoning_carrier` reads and writes every wire form of it."""
+
     type: Literal["reasoning"] = "reasoning"
-    visibility: Literal["visible", "redacted"] = "visible"
+    # The API that made it, the only one that accepts it back.
+    origin: Format
+    kind: Literal["thinking", "redacted", "summary", "compaction"]
     text: str = ""
-    signature: str = ""
-    encrypted_content: str = ""
-    # Provider-side reasoning item id (Responses `id`, Anthropic-encoded as <enc>@<id>).
-    reasoning_id: str = ""
-    summary: str = ""
+    # Anthropic: a thinking block's signature, or a redacted block's `data`.
+    signature: str | None = None
+    # Responses: the item's `encrypted_content` and `id`.
+    encrypted_content: str | None = None
+    reasoning_id: str | None = None
 
 
 class RefusalPart(_Cacheable):

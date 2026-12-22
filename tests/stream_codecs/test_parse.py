@@ -148,7 +148,9 @@ async def test_responses_reasoning_signature_precedes_its_stop() -> None:
     ][-2:]
     assert tail == [
         PartDeltaEvent(
-            index=reasoning, delta_type="signature", text="gAAAAABoENCRYPTEDREASONING01@rs_enc_01"
+            index=reasoning,
+            delta_type="signature",
+            text="rs1#gAAAAABoENCRYPTEDREASONING01@rs_enc_01",
         ),
         PartStopEvent(index=reasoning),
     ]

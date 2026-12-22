@@ -1,9 +1,4 @@
-"""Anthropic Messages API codec — parse/render to/from canonical IR.
-
-Lossless reasoning round-trip: Responses' `(encrypted_content, id)` pair is
-encoded into Anthropic's `signature` field as `<encrypted>@<id>`. Decoded
-on parse by splitting on the *last* `@`.
-"""
+"""Anthropic Messages API codec: parse and render to and from canonical IR."""
 
 from __future__ import annotations
 
@@ -147,18 +142,8 @@ def _parse_content_block(block: dict[str, Any]) -> ContentPart:
             is_error=bool(block.get("is_error", False)),
             cache_control=cc,
         )
-    if block_type == "thinking":
-        signature = block.get("signature", "")
-        encrypted, rid = reasoning_carrier.decode_signature(signature)
-        return ReasoningPart(
-            visibility="visible",
-            text=block.get("thinking", ""),
-            signature=signature,
-            encrypted_content=encrypted,
-            reasoning_id=rid,
-        )
-    if block_type == "redacted_thinking":
-        return ReasoningPart(visibility="redacted", signature=block.get("data", ""))
+    if block_type in ("thinking", "redacted_thinking"):
+        return reasoning_carrier.decode("anthropic", block)
     return OpaquePart(block_type=block_type, cache_control=cc)
 
 
@@ -178,15 +163,6 @@ def _tool_use_block(part: ToolCallPart, call_id: str) -> dict[str, Any]:
         "name": part.name,
         "input": _arguments_from_text(part.arguments_json_text),
     }
-
-
-def _reasoning_block(part: ReasoningPart) -> dict[str, Any]:
-    if part.visibility == "redacted":
-        return {"type": "redacted_thinking", "data": part.signature}
-    signature = part.signature or reasoning_carrier.encode_signature(
-        part.encrypted_content, part.reasoning_id
-    )
-    return {"type": "thinking", "thinking": part.text, "signature": signature}
 
 
 def _text_block(text: str) -> dict[str, Any] | None:
@@ -263,7 +239,7 @@ class _RequestBlocks:
                 self._unnamed_results += not part.call_id
                 block = self._tool_result(part, _tool_id(part.call_id, self._unnamed_results))
             case ReasoningPart():
-                return _reasoning_block(part)
+                return reasoning_carrier.for_provider("anthropic", part)
             case OpaquePart():
                 block = self._omitted(part)
             case unreachable:
@@ -297,7 +273,7 @@ def _render_response_part(part: ContentPart) -> dict[str, Any] | None:
             # Verbatim: the client's tool results and auto mode verdicts name it.
             return _tool_use_block(part, part.call_id)
         case ReasoningPart():
-            return _reasoning_block(part)
+            return reasoning_carrier.for_client("anthropic", part)
         case _:
             return None
 

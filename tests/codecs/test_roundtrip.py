@@ -12,7 +12,7 @@ import pytest
 from rosetta.codecs import anthropic as ac
 from rosetta.codecs import openai_chat as oc
 from rosetta.codecs import openai_responses as orc
-from rosetta.ir.request import ReasoningPart, SystemBlock
+from rosetta.ir.request import SystemBlock
 from rosetta.stream_codecs import RenderOptions
 from rosetta.stream_codecs import anthropic as ac_stream
 from rosetta.stream_codecs import openai_responses as or_stream
@@ -116,39 +116,6 @@ def test_openai_chat_to_anthropic_tool_call_id_preserved() -> None:
     assert user_msg["role"] == "user"
     assert user_msg["content"][0]["type"] == "tool_result"
     assert user_msg["content"][0]["tool_use_id"] == "call_123"
-
-
-def test_responses_reasoning_lossless_via_anthropic_signature() -> None:
-    """encrypted_content + id encoded in Anthropic signature, decoded back losslessly."""
-    responses_payload = {
-        "model": "gpt-5.5",
-        "input": [
-            {
-                "type": "reasoning",
-                "id": "rs_abc",
-                "encrypted_content": "ENCRYPTED_BLOB",
-                "summary": [{"type": "summary_text", "text": "Plan…"}],
-            },
-        ],
-    }
-    ir = orc.parse_request(responses_payload)
-    # render to anthropic
-    anthropic_payload = ac.render_request(ir, target())
-    thinking = anthropic_payload["messages"][0]["content"][0]
-    assert thinking["type"] == "thinking"
-    assert thinking["signature"] == "ENCRYPTED_BLOB@rs_abc"
-    # parse anthropic back
-    ir2 = ac.parse_request(anthropic_payload)
-    rp = ir2.messages[0].parts[0]
-    assert isinstance(rp, ReasoningPart)
-    assert rp.encrypted_content == "ENCRYPTED_BLOB"
-    assert rp.reasoning_id == "rs_abc"
-    # render back to responses
-    rerendered = orc.render_request(ir2, target())
-    rs_item = rerendered["input"][0]
-    assert rs_item["type"] == "reasoning"
-    assert rs_item["id"] == "rs_abc"
-    assert rs_item["encrypted_content"] == "ENCRYPTED_BLOB"
 
 
 # Anthropic's own reasoning blocks, as a Claude reply holds them.

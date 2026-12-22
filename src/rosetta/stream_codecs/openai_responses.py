@@ -117,8 +117,7 @@ class _Parser:
             encrypted = item.get("encrypted_content")
             index = self._parts.get((item_index, "reasoning"))
             if index is not None and isinstance(encrypted, str) and encrypted:
-                # The <encrypted>@<id> carrier Anthropic clients send back as the signature.
-                signature = f"{encrypted}@{item.get('id') or ''}"
+                signature = reasoning_carrier.anthropic_signature(encrypted, item.get("id") or "")
                 events.append(PartDeltaEvent(index=index, delta_type="signature", text=signature))
         for (owner, _), index in sorted(self._parts.items(), key=lambda kv: kv[1]):
             if owner == item_index:
@@ -247,7 +246,7 @@ class _Reasoning:
             "summary": [{"type": "summary_text", "text": self.summary}] if self.summary else [],
         }
         if self.signature:
-            encrypted, reasoning_id = reasoning_carrier.to_responses(
+            encrypted, reasoning_id = reasoning_carrier.responses_content(
                 self.signature, redacted=self.redacted
             )
             item["encrypted_content"] = encrypted

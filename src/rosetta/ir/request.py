@@ -50,17 +50,47 @@ class TextPart(_Cacheable):
     text: str
 
 
+class Base64Source(BaseModel):
+    type: Literal["base64"] = "base64"
+    media_type: str
+    data: str
+
+
+class UrlSource(BaseModel):
+    type: Literal["url"] = "url"
+    url: str
+
+
+class FileSource(BaseModel):
+    """A file uploaded to one vendor's Files API; the id means nothing to another's."""
+
+    type: Literal["file"] = "file"
+    file_id: str
+    origin: Format
+
+
+class TextSource(BaseModel):
+    type: Literal["text"] = "text"
+    text: str
+
+
+type MediaSource = Annotated[
+    Base64Source | UrlSource | FileSource | TextSource, Field(discriminator="type")
+]
+
+
 class ImagePart(_Cacheable):
     type: Literal["image"] = "image"
-    source_type: Literal["url", "base64"] = "base64"
-    media_type: str = "image/png"
-    data: str = ""
+    source: MediaSource
+    # OpenAI's resolution hint; Anthropic has none.
+    detail: str | None = None
 
 
 class DocumentPart(_Cacheable):
     type: Literal["document"] = "document"
-    media_type: str = "application/pdf"
-    data: str = ""
+    source: MediaSource
+    filename: str | None = None
+    title: str | None = None
 
 
 class ToolCallPart(_Cacheable):
@@ -94,6 +124,17 @@ class RefusalPart(_Cacheable):
     text: str
 
 
+class OpaquePart(_Cacheable):
+    """Content only its own format defines (server-tool blocks, audio…).
+
+    Requests to another format carry a short text in its place
+    (`codecs.content.omitted`); responses leave it out, as streams do.
+    """
+
+    type: Literal["opaque"] = "opaque"
+    block_type: str
+
+
 ContentPart = Annotated[
     TextPart
     | ImagePart
@@ -101,7 +142,8 @@ ContentPart = Annotated[
     | ToolCallPart
     | ToolResultPart
     | ReasoningPart
-    | RefusalPart,
+    | RefusalPart
+    | OpaquePart,
     Field(discriminator="type"),
 ]
 

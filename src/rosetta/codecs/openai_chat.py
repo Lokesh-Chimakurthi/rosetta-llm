@@ -5,18 +5,23 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, assert_never
 
 from rosetta import usage as usage_rules
+from rosetta.codecs import content as shared
 from rosetta.codecs import response_format
 from rosetta.codecs.request_fields import chat_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
 from rosetta.ir.request import (
+    Base64Source,
     CacheControl,
     CanonicalRequest,
     ContentPart,
+    DocumentPart,
+    FileSource,
     ImagePart,
     Message,
+    OpaquePart,
     OpenAIParams,
     ReasoningConfig,
     ReasoningPart,
@@ -60,22 +65,85 @@ def _parse_content_part(part: dict[str, Any]) -> ContentPart:
     cc = CacheControl.from_wire(part.get("cache_control"))
     if part_type == "text":
         return TextPart(text=part.get("text", ""), cache_control=cc)
+    if part_type == "refusal":
+        return RefusalPart(text=part.get("refusal", ""), cache_control=cc)
     if part_type == "image_url":
-        url_data = part.get("image_url", {}) or {}
-        url = url_data.get("url", "") if isinstance(url_data, dict) else str(url_data)
-        if url.startswith("data:"):
-            header, _, b64 = url[5:].partition(",")
-            media_type = header.split(";")[0] or "image/png"
-            return ImagePart(
-                source_type="base64", media_type=media_type, data=b64, cache_control=cc
-            )
-        return ImagePart(source_type="url", media_type="image/png", data=url, cache_control=cc)
-    if part_type == "input_audio":
-        return TextPart(text="[Audio input not supported by target]", cache_control=cc)
-    if part_type == "file":
-        filename = part.get("filename", "file")
-        return TextPart(text=f"[File attached: {filename}]", cache_control=cc)
-    return TextPart(text=part.get("text") or str(part), cache_control=cc)
+        image = part.get("image_url") or {}
+        # Some clients send the URL itself instead of the object.
+        fields = image if isinstance(image, dict) else {"url": str(image)}
+        return ImagePart(
+            source=shared.url_source(fields.get("url", "")),
+            detail=fields.get("detail"),
+            cache_control=cc,
+        )
+    file = part.get("file")
+    if part_type == "file" and isinstance(file, dict):
+        filename = file.get("filename")
+        file_data = file.get("file_data")
+        return DocumentPart(
+            source=shared.file_source(file_data, filename)
+            if file_data
+            else FileSource(file_id=file.get("file_id", ""), origin="openai_chat"),
+            filename=filename,
+            cache_control=cc,
+        )
+    return OpaquePart(block_type=part_type, cache_control=cc)
+
+
+def _parse_content(content: object) -> list[ContentPart]:
+    """Message content: a string or a list of parts."""
+    if isinstance(content, str):
+        return [TextPart(text=content)]
+    if isinstance(content, list):
+        return [_parse_content_part(item) for item in content if isinstance(item, dict)]
+    return []
+
+
+def _render_content_part(part: ContentPart, target: RenderTarget) -> dict[str, Any] | None:
+    """A message content part; None for empty text and for what a message holds outside `content`."""
+    rendered: dict[str, Any] | None
+    match part:
+        case TextPart():
+            rendered = {"type": "text", "text": part.text} if part.text else None
+        case ImagePart():
+            rendered = _render_image(part) or _omitted(part, target)
+        case DocumentPart():
+            rendered = _render_document(part) or _omitted(part, target)
+        case OpaquePart():
+            rendered = _omitted(part, target)
+        case ToolCallPart() | ToolResultPart() | ReasoningPart() | RefusalPart():
+            return None
+        case unreachable:
+            assert_never(unreachable)
+    return None if rendered is None else _cached(rendered, part.cache_control)
+
+
+def _omitted(part: ContentPart, target: RenderTarget) -> dict[str, Any]:
+    return {"type": "text", "text": shared.omitted(part, target)}
+
+
+def _render_image(part: ImagePart) -> dict[str, Any] | None:
+    url = shared.media_url(part.source)
+    if url is None:
+        return None
+    detail = {} if part.detail is None else {"detail": part.detail}
+    return {"type": "image_url", "image_url": {"url": url, **detail}}
+
+
+def _render_document(part: DocumentPart) -> dict[str, Any] | None:
+    if text := shared.titled_text(part):
+        return {"type": "text", "text": text}
+    match part.source:
+        case Base64Source() as source:
+            file = {
+                "filename": shared.document_filename(part, source.media_type),
+                "file_data": shared.data_url(source),
+            }
+        case FileSource(file_id=file_id, origin=origin) if origin != "anthropic":
+            file = {"file_id": file_id}
+        case _:
+            return None
+    return {"type": "file", "file": file}
 
 
 def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
@@ -100,25 +168,18 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         parts: list[ContentPart] = []
 
         if role in ("tool", "function"):
-            text = content if isinstance(content, str) else str(content)
             call_id = str(msg.get("tool_call_id") or msg.get("function_call_id") or "")
             parts.append(
                 ToolResultPart(
                     call_id=call_id,
-                    content_parts=[TextPart(text=text)],
+                    content_parts=_parse_content(content),
                 )
             )
             messages.append(Message(role="tool", parts=parts))
             continue
 
         if role == "assistant":
-            if isinstance(content, str) and content:
-                parts.append(TextPart(text=content))
-            elif isinstance(content, list):
-                for item in content:
-                    if isinstance(item, dict):
-                        parts.append(_parse_content_part(item))
-
+            parts += _parse_content(content)
             for tc in msg.get("tool_calls") or []:
                 func = tc.get("function", {}) or {}
                 parts.append(
@@ -142,14 +203,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
             continue
 
         # user (default)
-        if isinstance(content, str):
-            parts.append(TextPart(text=content))
-        elif isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict):
-                    parts.append(_parse_content_part(item))
-        if parts:
-            messages.append(Message(role="user", parts=parts))
+        messages.append(Message(role="user", parts=_parse_content(content)))
 
     tools: list[Tool] = []
     for t in payload.get("tools") or []:
@@ -260,7 +314,7 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         # Handle tool results: emit each as its own role=tool message first.
         for part in msg.parts:
             if isinstance(part, ToolResultPart):
-                body["messages"].append(_render_tool_message(part))
+                body["messages"].append(_render_tool_message(part, target))
 
         if msg.role == "tool":
             continue
@@ -271,19 +325,8 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         refusal_text = ""
 
         for part in msg.parts:
-            if isinstance(part, TextPart):
-                content_parts.append(
-                    _cached({"type": "text", "text": part.text}, part.cache_control)
-                )
-            elif isinstance(part, ImagePart):
-                url = (
-                    part.data
-                    if part.source_type == "url"
-                    else f"data:{part.media_type};base64,{part.data}"
-                )
-                content_parts.append(
-                    _cached({"type": "image_url", "image_url": {"url": url}}, part.cache_control)
-                )
+            if (content_part := _render_content_part(part, target)) is not None:
+                content_parts.append(content_part)
             elif isinstance(part, ToolCallPart):
                 tool_calls.append(
                     _cached(
@@ -306,6 +349,8 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
             # ToolResultPart already handled above
 
         if msg.role == "assistant":
+            if not (content_parts or tool_calls or reasoning_text or refusal_text):
+                continue
             assistant_msg: dict[str, Any] = {"role": "assistant"}
             if content_parts:
                 if _collapsible(content_parts):
@@ -390,14 +435,14 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
     return body
 
 
-def _render_tool_message(part: ToolResultPart) -> dict[str, Any]:
+def _render_tool_message(part: ToolResultPart, target: RenderTarget) -> dict[str, Any]:
     """One `role=tool` message; content is a text part only when it carries a breakpoint.
 
     The content is flattened to one text, so a breakpoint on the result itself
     or on any of its parts lands at the end of that text; the result's own wins.
     """
     message: dict[str, Any] = {"role": "tool", "tool_call_id": part.call_id}
-    text = _tool_result_to_text(part)
+    text = shared.result_text(part.content_parts, target)
     inner = [cp.cache_control for cp in part.content_parts if cp.cache_control is not None]
     cache_control = part.cache_control or (inner[-1] if inner else None)
     if cache_control is None:
@@ -405,14 +450,6 @@ def _render_tool_message(part: ToolResultPart) -> dict[str, Any]:
     else:
         message["content"] = [_cached({"type": "text", "text": text}, cache_control)]
     return message
-
-
-def _tool_result_to_text(part: ToolResultPart) -> str:
-    chunks: list[str] = []
-    for cp in part.content_parts:
-        if isinstance(cp, TextPart):
-            chunks.append(cp.text)
-    return "\n\n".join(chunks)
 
 
 def _render_tool_choice(tool_choice: Any) -> Any:

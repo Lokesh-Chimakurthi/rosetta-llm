@@ -9,20 +9,24 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Any, Literal
+from typing import Any, Literal, assert_never
 
 from rosetta import usage as usage_rules
+from rosetta.codecs import content as shared
 from rosetta.codecs import reasoning_carrier, response_format
 from rosetta.codecs.request_fields import responses_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
 from rosetta.errors import upstream_error_status
 from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
 from rosetta.ir.request import (
+    Base64Source,
     CanonicalRequest,
     ContentPart,
     DocumentPart,
+    FileSource,
     ImagePart,
     Message,
+    OpaquePart,
     OpenAIParams,
     ReasoningConfig,
     ReasoningPart,
@@ -32,6 +36,7 @@ from rosetta.ir.request import (
     Tool,
     ToolCallPart,
     ToolResultPart,
+    UrlSource,
 )
 from rosetta.ir.response import CanonicalResponse
 from rosetta.stop_reasons import from_responses, to_responses
@@ -93,101 +98,149 @@ def _parse_reasoning_item(item: dict[str, Any]) -> Message:
     return Message(role="assistant", parts=[part])
 
 
-def _parse_input_item(item: dict[str, Any]) -> Message | None:
-    item_type = item.get("type", "")
-    role = item.get("role", "user")
+def _parse_content_part(part: dict[str, Any]) -> ContentPart:
+    part_type = part.get("type", "")
+    if part_type in ("input_text", "output_text", "text"):
+        return TextPart(text=part.get("text", ""))
+    if part_type == "refusal":
+        return RefusalPart(text=part.get("refusal", ""))
+    if part_type == "input_image":
+        url = part.get("image_url")
+        return ImagePart(
+            source=shared.url_source(url)
+            if url
+            else FileSource(file_id=part.get("file_id") or "", origin="openai_responses"),
+            detail=part.get("detail"),
+        )
+    if part_type == "input_file":
+        filename = part.get("filename")
+        if file_data := part.get("file_data"):
+            return DocumentPart(source=shared.file_source(file_data, filename), filename=filename)
+        if file_url := part.get("file_url"):
+            return DocumentPart(source=shared.url_source(file_url), filename=filename)
+        file_id = part.get("file_id") or ""
+        return DocumentPart(
+            source=FileSource(file_id=file_id, origin="openai_responses"), filename=filename
+        )
+    return OpaquePart(block_type=part_type)
 
-    if item_type == "message" or item_type == "":
-        content = item.get("content", "")
-        parts: list[ContentPart] = []
-        if isinstance(content, str):
-            parts.append(TextPart(text=content))
-        elif isinstance(content, list):
-            for c in content:
-                if not isinstance(c, dict):
-                    continue
-                ctype = c.get("type", "")
-                if ctype in ("input_text", "output_text"):
-                    parts.append(TextPart(text=c.get("text", "")))
-                elif ctype == "input_image":
-                    url = c.get("image_url", "") or ""
-                    if isinstance(url, str) and url.startswith("data:"):
-                        header, _, b64 = url[5:].partition(",")
-                        media_type = header.split(";")[0] or "image/png"
-                        parts.append(
-                            ImagePart(source_type="base64", media_type=media_type, data=b64)
-                        )
-                    else:
-                        parts.append(
-                            ImagePart(source_type="url", media_type="image/png", data=url)
-                        )
-                elif ctype == "input_file":
-                    parts.append(
-                        DocumentPart(
-                            media_type="application/pdf",
-                            data=c.get("file_data", "") or c.get("file_id", ""),
-                        )
-                    )
-                elif ctype == "input_video":
-                    parts.append(TextPart(text="[Video input not supported by target]"))
-                elif ctype == "refusal":
-                    parts.append(RefusalPart(text=c.get("refusal", "")))
-        if role not in ("user", "assistant", "system"):
-            role = "user"
-        return Message(role=role, parts=parts)
 
+def _parse_content(content: object) -> list[ContentPart]:
+    """Message content or tool output: a string or a list of parts."""
+    if isinstance(content, str):
+        return [TextPart(text=content)]
+    if isinstance(content, list):
+        return [_parse_content_part(part) for part in content if isinstance(part, dict)]
+    return []
+
+
+def _parse_input_item(item: dict[str, Any]) -> Message:
+    item_type = item.get("type") or "message"
+    if item_type == "message":
+        role = item.get("role", "user")
+        return Message(
+            role=role if role in ("user", "assistant", "system") else "user",
+            parts=_parse_content(item.get("content")),
+        )
     if item_type == "function_call":
-        return Message(
-            role="assistant",
-            parts=[
-                ToolCallPart(
-                    call_id=item.get("call_id", ""),
-                    name=item.get("name", ""),
-                    arguments_json_text=item.get("arguments", "") or "{}",
-                ),
-            ],
-        )
-
+        return Message(role="assistant", parts=[_parse_function_call(item)])
     if item_type == "function_call_output":
-        output = item.get("output", "")
-        if isinstance(output, list):
-            content_parts: list[ContentPart] = []
-            for c in output:
-                if isinstance(c, dict) and c.get("type") in ("input_text", "output_text"):
-                    content_parts.append(TextPart(text=c.get("text", "")))
-        else:
-            content_parts = [TextPart(text=output if isinstance(output, str) else str(output))]
-        return Message(
-            role="tool",
-            parts=[
-                ToolResultPart(call_id=item.get("call_id", ""), content_parts=content_parts),
-            ],
+        result = ToolResultPart(
+            call_id=item.get("call_id", ""), content_parts=_parse_content(item.get("output"))
         )
-
+        return Message(role="tool", parts=[result])
     if item_type == "reasoning":
         return _parse_reasoning_item(item)
-
     if item_type == "compaction":
-        encrypted = item.get("encrypted_content", "") or ""
-        rid = item.get("id", "") or ""
-        return Message(
-            role="assistant",
-            parts=[
-                ReasoningPart(
-                    visibility="redacted",
-                    text="",
-                    signature=f"cm1#{encrypted}@{rid}",
-                    encrypted_content=encrypted,
-                    reasoning_id=rid,
-                ),
-            ],
-        )
-
+        return _parse_compaction_item(item)
     if item_type == "item_reference":
-        # Reference to another item by id — proxy can't resolve; preserve raw.
-        return Message(role="user", parts=[TextPart(text="")])
+        return Message(role="user")
+    # Hosted and custom tool items: `<tool>_call`, and what the client answered it with.
+    role = "user" if item_type.endswith("_output") else "assistant"
+    return Message(role=role, parts=[OpaquePart(block_type=item_type)])
 
+
+def _parse_function_call(item: dict[str, Any]) -> ToolCallPart:
+    return ToolCallPart(
+        call_id=item.get("call_id", ""),
+        name=item.get("name", ""),
+        arguments_json_text=item.get("arguments", "") or "{}",
+    )
+
+
+def _parse_compaction_item(item: dict[str, Any]) -> Message:
+    encrypted = item.get("encrypted_content", "") or ""
+    rid = item.get("id", "") or ""
+    part = ReasoningPart(
+        visibility="redacted",
+        signature=f"cm1#{encrypted}@{rid}",
+        encrypted_content=encrypted,
+        reasoning_id=rid,
+    )
+    return Message(role="assistant", parts=[part])
+
+
+def _render_content_part(
+    part: ContentPart, role: str, target: RenderTarget
+) -> dict[str, Any] | None:
+    """A message content part; None for empty text and for what is an item of its own."""
+    # Assistant messages hold only output_text and refusal parts.
+    assistant = role == "assistant"
+    text_type = "output_text" if assistant else "input_text"
+    match part:
+        case TextPart():
+            return {"type": text_type, "text": part.text} if part.text else None
+        case RefusalPart():
+            return {"type": "refusal", "refusal": part.text} if part.text else None
+        case ImagePart():
+            rendered = None if assistant else _render_image(part)
+        case DocumentPart():
+            rendered = None if assistant else _render_document(part)
+        case OpaquePart():
+            rendered = None
+        case ToolCallPart() | ToolResultPart() | ReasoningPart():
+            return None
+        case unreachable:
+            assert_never(unreachable)
+    return rendered or {"type": text_type, "text": shared.omitted(part, target)}
+
+
+def _render_image(part: ImagePart) -> dict[str, Any] | None:
+    # Required by the API; "auto" is its default.
+    detail = part.detail or "auto"
+    if (url := shared.media_url(part.source)) is not None:
+        return {"type": "input_image", "image_url": url, "detail": detail}
     return None
+
+
+def _render_document(part: DocumentPart) -> dict[str, Any] | None:
+    if text := shared.titled_text(part):
+        return {"type": "input_text", "text": text}
+    match part.source:
+        case Base64Source() as source:
+            return {
+                "type": "input_file",
+                "filename": shared.document_filename(part, source.media_type),
+                "file_data": shared.data_url(source),
+            }
+        case UrlSource(url=url):
+            return {"type": "input_file", "file_url": url}
+        case FileSource(file_id=file_id, origin=origin) if origin != "anthropic":
+            return {"type": "input_file", "file_id": file_id}
+        case _:
+            return None
+
+
+def _render_output(part: ToolResultPart, target: RenderTarget) -> str | list[dict[str, Any]]:
+    """`function_call_output.output`: one string, or parts when it holds media."""
+    rendered = [
+        block
+        for inner in part.content_parts
+        if (block := _render_content_part(inner, "user", target)) is not None
+    ]
+    if all(block["type"] == "input_text" for block in rendered):
+        return shared.result_text(part.content_parts, target)
+    return rendered
 
 
 def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
@@ -208,9 +261,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         for item in raw_input or []:
             if not isinstance(item, dict):
                 continue
-            msg = _parse_input_item(item)
-            if msg is not None:
-                messages.append(msg)
+            messages.append(_parse_input_item(item))
 
     tools: list[Tool] = []
     for t in payload.get("tools") or []:
@@ -302,14 +353,11 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
                 if message_content:
                     body["input"].append(_message_item(msg.role, message_content))
                     message_content = []
-                output_text = "".join(
-                    cp.text for cp in part.content_parts if isinstance(cp, TextPart)
-                )
                 body["input"].append(
                     {
                         "type": "function_call_output",
                         "call_id": part.call_id,
-                        "output": output_text,
+                        "output": _render_output(part, target),
                     }
                 )
             elif isinstance(part, ReasoningPart):
@@ -335,26 +383,8 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
                     )
                     item["summary"] = summary
                     body["input"].append(item)
-            elif isinstance(part, TextPart):
-                ctype = "input_text" if msg.role == "user" else "output_text"
-                message_content.append({"type": ctype, "text": part.text})
-            elif isinstance(part, ImagePart):
-                url = (
-                    part.data
-                    if part.source_type == "url"
-                    else f"data:{part.media_type};base64,{part.data}"
-                )
-                message_content.append({"type": "input_image", "image_url": url, "detail": "auto"})
-            elif isinstance(part, DocumentPart):
-                message_content.append(
-                    {
-                        "type": "input_file",
-                        "file_data": f"data:{part.media_type};base64,{part.data}",
-                        "filename": "document.pdf",
-                    }
-                )
-            elif isinstance(part, RefusalPart):
-                message_content.append({"type": "refusal", "refusal": part.text})
+            elif (content := _render_content_part(part, msg.role, target)) is not None:
+                message_content.append(content)
 
         if message_content:
             body["input"].append(_message_item(msg.role, message_content))
@@ -460,39 +490,11 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
                 output_messages.append(Message(role="assistant", parts=parts))
 
         elif item_type == "function_call":
-            output_messages.append(
-                Message(
-                    role="assistant",
-                    parts=[
-                        ToolCallPart(
-                            call_id=item.get("call_id", ""),
-                            name=item.get("name", ""),
-                            arguments_json_text=item.get("arguments", "") or "{}",
-                        ),
-                    ],
-                )
-            )
-
+            output_messages.append(Message(role="assistant", parts=[_parse_function_call(item)]))
         elif item_type == "reasoning":
             output_messages.append(_parse_reasoning_item(item))
-
         elif item_type == "compaction":
-            encrypted = item.get("encrypted_content", "") or ""
-            rid = item.get("id", "") or ""
-            output_messages.append(
-                Message(
-                    role="assistant",
-                    parts=[
-                        ReasoningPart(
-                            visibility="redacted",
-                            text="",
-                            signature=f"cm1#{encrypted}@{rid}",
-                            encrypted_content=encrypted,
-                            reasoning_id=rid,
-                        ),
-                    ],
-                )
-            )
+            output_messages.append(_parse_compaction_item(item))
 
     status = payload.get("status", "completed") or "completed"
     incomplete_reason = (payload.get("incomplete_details") or {}).get("reason")

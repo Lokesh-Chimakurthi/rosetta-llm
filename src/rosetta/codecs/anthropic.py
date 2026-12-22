@@ -7,33 +7,42 @@ on parse by splitting on the *last* `@`.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+import hashlib
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any, assert_never
 
 import orjson
 
 from rosetta import usage as usage_rules
+from rosetta.codecs import content as shared
 from rosetta.codecs import reasoning_carrier, response_format
 from rosetta.codecs.request_fields import anthropic_user_id, untranslated
 from rosetta.codecs.target import RenderTarget
 from rosetta.ir.request import (
+    Base64Source,
     CacheControl,
     CanonicalRequest,
     ContentPart,
     DocumentPart,
+    FileSource,
     ImagePart,
+    MediaSource,
     Message,
+    OpaquePart,
     ReasoningConfig,
     ReasoningPart,
     RefusalPart,
     SamplingConfig,
     TextPart,
+    TextSource,
     Tool,
     ToolCallPart,
     ToolResultPart,
+    UrlSource,
 )
 from rosetta.ir.response import CanonicalResponse
-from rosetta.stop_reasons import from_anthropic, to_anthropic
+from rosetta.stop_reasons import StopReason, from_anthropic, to_anthropic
 
 # Anthropic requires max_tokens. `Route.request_body` adds this below the
 # configured defaults, so a `request_defaults` value replaces it.
@@ -74,14 +83,39 @@ def _arguments_to_text(input_value: Any) -> str:
     return orjson.dumps(input_value).decode()
 
 
-def _arguments_from_text(text: str) -> Any:
+def _arguments_from_text(text: str) -> dict[str, Any]:
+    """Tool arguments as the object Anthropic requires; anything else is kept under `raw_arguments`."""
     if not text:
-        empty: dict[str, Any] = {}
-        return empty
+        return {}
     try:
-        return orjson.loads(text)
+        arguments = orjson.loads(text)
     except orjson.JSONDecodeError:
-        return {"raw_arguments": text}
+        arguments = None
+    return arguments if isinstance(arguments, dict) else {"raw_arguments": text}
+
+
+def _parse_source(source: Mapping[str, Any]) -> MediaSource | None:
+    match source.get("type"):
+        case "base64":
+            return Base64Source(
+                media_type=source.get("media_type", ""), data=source.get("data", "")
+            )
+        case "url":
+            return UrlSource(url=source.get("url", ""))
+        case "file":
+            return FileSource(file_id=source.get("file_id", ""), origin="anthropic")
+        case "text":
+            return TextSource(text=source.get("data", ""))
+        case "content":
+            content = source.get("content")
+            if isinstance(content, str):
+                return TextSource(text=content)
+            blocks = [b for b in content or [] if isinstance(b, dict)]
+            if all(b.get("type") == "text" for b in blocks):
+                return TextSource(text="\n\n".join(b.get("text", "") for b in blocks))
+            return None
+        case _:
+            return None
 
 
 def _parse_content_block(block: dict[str, Any]) -> ContentPart:
@@ -89,21 +123,13 @@ def _parse_content_block(block: dict[str, Any]) -> ContentPart:
     cc = CacheControl.from_wire(block.get("cache_control"))
     if block_type == "text":
         return TextPart(text=block.get("text", ""), cache_control=cc)
-    if block_type == "image":
-        source = block.get("source", {})
-        return ImagePart(
-            source_type="url" if source.get("type") == "url" else "base64",
-            media_type=source.get("media_type", "image/png"),
-            data=source.get("url") or source.get("data", ""),
-            cache_control=cc,
-        )
-    if block_type == "document":
-        source = block.get("source", {})
-        return DocumentPart(
-            media_type=source.get("media_type", "application/pdf"),
-            data=source.get("data", ""),
-            cache_control=cc,
-        )
+    if block_type in ("image", "document"):
+        source = _parse_source(block.get("source") or {})
+        if source is None:
+            return OpaquePart(block_type=block_type, cache_control=cc)
+        if block_type == "image":
+            return ImagePart(source=source, cache_control=cc)
+        return DocumentPart(source=source, title=block.get("title"), cache_control=cc)
     if block_type == "tool_use":
         return ToolCallPart(
             call_id=block.get("id", ""),
@@ -112,17 +138,14 @@ def _parse_content_block(block: dict[str, Any]) -> ContentPart:
             cache_control=cc,
         )
     if block_type == "tool_result":
-        content = block.get("content", "")
-        parts: list[ContentPart] = []
-        if isinstance(content, str):
-            parts.append(TextPart(text=content))
-        elif isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict):
-                    parts.append(_parse_content_block(item))
+        content = block.get("content") or []
         return ToolResultPart(
             call_id=block.get("tool_use_id", ""),
-            content_parts=parts,
+            content_parts=(
+                [TextPart(text=content)]
+                if isinstance(content, str)
+                else [_parse_content_block(item) for item in content if isinstance(item, dict)]
+            ),
             is_error=bool(block.get("is_error", False)),
             cache_control=cc,
         )
@@ -135,85 +158,141 @@ def _parse_content_block(block: dict[str, Any]) -> ContentPart:
             signature=signature,
             encrypted_content=encrypted,
             reasoning_id=rid,
-            cache_control=cc,
         )
     if block_type == "redacted_thinking":
-        return ReasoningPart(
-            visibility="redacted",
-            text="",
-            signature=block.get("data", ""),
-        )
-    if block_type == "refusal":
-        return RefusalPart(text=block.get("refusal", "") or block.get("text", ""))
-    return TextPart(text=str(block))
+        return ReasoningPart(visibility="redacted", signature=block.get("data", ""))
+    return OpaquePart(block_type=block_type, cache_control=cc)
 
 
-def _render_content_part(part: ContentPart) -> dict[str, Any]:
-    cc = part.cache_control.to_wire() if part.cache_control is not None else None
-    if isinstance(part, TextPart):
-        block: dict[str, Any] = {"type": "text", "text": part.text}
-        if cc:
-            block["cache_control"] = cc
+def _tool_use_block(part: ToolCallPart, call_id: str) -> dict[str, Any]:
+    return {
+        "type": "tool_use",
+        "id": call_id,
+        "name": part.name,
+        "input": _arguments_from_text(part.arguments_json_text),
+    }
+
+
+def _reasoning_block(part: ReasoningPart) -> dict[str, Any]:
+    if part.visibility == "redacted":
+        return {"type": "redacted_thinking", "data": part.signature}
+    signature = part.signature or reasoning_carrier.encode_signature(
+        part.encrypted_content, part.reasoning_id
+    )
+    return {"type": "thinking", "thinking": part.text, "signature": signature}
+
+
+def _text_block(text: str) -> dict[str, Any] | None:
+    # Anthropic refuses empty and whitespace-only text blocks.
+    return {"type": "text", "text": text} if text.strip() else None
+
+
+def _image_block(part: ImagePart) -> dict[str, Any] | None:
+    match part.source:
+        case Base64Source() | UrlSource() as source:
+            return {"type": "image", "source": source.model_dump()}
+        case FileSource() | TextSource():
+            return None
+        case unreachable:
+            assert_never(unreachable)
+
+
+def _document_block(part: DocumentPart) -> dict[str, Any] | None:
+    source: dict[str, Any]
+    if (text := shared.plain_text(part)) is not None:
+        source = {"type": "text", "media_type": "text/plain", "data": text}
+    elif isinstance(part.source, UrlSource) or (
+        isinstance(part.source, Base64Source) and part.source.media_type == "application/pdf"
+    ):
+        source = part.source.model_dump()
+    else:
+        return None
+    block: dict[str, Any] = {"type": "document", "source": source}
+    if title := part.title or part.filename:
+        block["title"] = title
+    return block
+
+
+_INVALID_ID_CHARACTER = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _tool_id(call_id: str, unnamed: int) -> str:
+    """`call_id` as Anthropic accepts it; `unnamed` counts the calls so far without an id."""
+    if not call_id:
+        return "toolu_" + hashlib.sha256(f"unnamed:{unnamed}".encode()).hexdigest()[:16]
+    return _INVALID_ID_CHARACTER.sub("_", call_id)
+
+
+class _RequestBlocks:
+    """Renders the content blocks of one request.
+
+    Holds the request's tool ids: Anthropic takes only `[A-Za-z0-9_-]` in
+    them, and some servers issue others (`functions.f:0`). A call and its
+    result go through the same rule, so they still match; calls without an
+    id pair up in order with the results without one.
+    """
+
+    def __init__(self, target: RenderTarget) -> None:
+        self._target = target
+        self._unnamed_calls = 0
+        self._unnamed_results = 0
+
+    def render(self, parts: Sequence[ContentPart]) -> list[dict[str, Any]]:
+        return [block for part in parts if (block := self._block(part)) is not None]
+
+    def _block(self, part: ContentPart) -> dict[str, Any] | None:
+        block: dict[str, Any] | None
+        match part:
+            case TextPart() | RefusalPart():
+                block = _text_block(part.text)
+            case ImagePart():
+                block = _image_block(part) or self._omitted(part)
+            case DocumentPart():
+                block = _document_block(part) or self._omitted(part)
+            case ToolCallPart():
+                self._unnamed_calls += not part.call_id
+                block = _tool_use_block(part, _tool_id(part.call_id, self._unnamed_calls))
+            case ToolResultPart():
+                self._unnamed_results += not part.call_id
+                block = self._tool_result(part, _tool_id(part.call_id, self._unnamed_results))
+            case ReasoningPart():
+                return _reasoning_block(part)
+            case OpaquePart():
+                block = self._omitted(part)
+            case unreachable:
+                assert_never(unreachable)
+        if block is not None and part.cache_control is not None:
+            block["cache_control"] = part.cache_control.to_wire()
         return block
-    if isinstance(part, ImagePart):
-        if part.source_type == "url":
-            block = {"type": "image", "source": {"type": "url", "url": part.data}}
-        else:
-            block = {
-                "type": "image",
-                "source": {"type": "base64", "media_type": part.media_type, "data": part.data},
-            }
-        if cc:
-            block["cache_control"] = cc
-        return block
-    if isinstance(part, DocumentPart):
-        block = {
-            "type": "document",
-            "source": {"type": "base64", "media_type": part.media_type, "data": part.data},
+
+    def _omitted(self, part: ContentPart) -> dict[str, Any]:
+        return {"type": "text", "text": shared.omitted(part, self._target)}
+
+    def _tool_result(self, part: ToolResultPart, call_id: str) -> dict[str, Any]:
+        content: str | list[dict[str, Any]] = self.render(part.content_parts)
+        if len(part.content_parts) == 1 and isinstance(only := part.content_parts[0], TextPart):
+            content = only.text
+        block: dict[str, Any] = {
+            "type": "tool_result",
+            "tool_use_id": call_id,
+            "content": content,
         }
-        if cc:
-            block["cache_control"] = cc
-        return block
-    if isinstance(part, ToolCallPart):
-        block = {
-            "type": "tool_use",
-            "id": part.call_id,
-            "name": part.name,
-            "input": _arguments_from_text(part.arguments_json_text),
-        }
-        if cc:
-            block["cache_control"] = cc
-        return block
-    if isinstance(part, ToolResultPart):
-        if not part.content_parts:
-            content: str | list[dict[str, Any]] = ""
-        elif len(part.content_parts) == 1 and isinstance(part.content_parts[0], TextPart):
-            content = part.content_parts[0].text
-        else:
-            content = [
-                _render_content_part(cp)
-                for cp in part.content_parts
-                if isinstance(cp, TextPart | ImagePart | DocumentPart)
-            ]
-        block = {"type": "tool_result", "tool_use_id": part.call_id, "content": content}
-        if cc:
-            block["cache_control"] = cc
         if part.is_error:
             block["is_error"] = True
         return block
-    if isinstance(part, ReasoningPart):
-        if part.visibility == "redacted":
-            return {"type": "redacted_thinking", "data": part.signature}
-        signature = part.signature or reasoning_carrier.encode_signature(
-            part.encrypted_content, part.reasoning_id
-        )
-        block = {"type": "thinking", "thinking": part.text, "signature": signature}
-        if cc:
-            block["cache_control"] = cc
-        return block
-    if isinstance(part, RefusalPart):
-        return {"type": "refusal", "refusal": part.text}
-    return {"type": "text", "text": str(part)}
+
+
+def _render_response_part(part: ContentPart) -> dict[str, Any] | None:
+    match part:
+        case TextPart() | RefusalPart():
+            return {"type": "text", "text": part.text} if part.text else None
+        case ToolCallPart():
+            # Verbatim: the client's tool results and auto mode verdicts name it.
+            return _tool_use_block(part, part.call_id)
+        case ReasoningPart():
+            return _reasoning_block(part)
+        case _:
+            return None
 
 
 def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
@@ -316,32 +395,32 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
     if ir.max_output_tokens:
         body["max_tokens"] = ir.max_output_tokens
 
+    blocks = _RequestBlocks(target)
+    pending_tool_results: list[dict[str, Any]] = []
+
     if ir.system is not None:
         if isinstance(ir.system, list):
-            body["system"] = [_render_content_part(p) for p in ir.system]
+            body["system"] = blocks.render(ir.system)
         else:
             body["system"] = ir.system
-
-    pending_tool_results: list[dict[str, Any]] = []
 
     for msg in ir.messages:
         if msg.role == "system":
             continue
 
         if msg.role == "tool":
-            for part in msg.parts:
-                if isinstance(part, ToolResultPart):
-                    pending_tool_results.append(_render_content_part(part))
+            pending_tool_results += blocks.render(msg.parts)
             continue
 
-        rendered = [_render_content_part(p) for p in msg.parts]
+        rendered = blocks.render(msg.parts)
 
         if msg.role == "user":
             content = pending_tool_results + rendered
             pending_tool_results = []
             content = _enforce_tool_result_ordering(content)
-            body["messages"].append({"role": "user", "content": content})
-        elif msg.role == "assistant":
+            if content:
+                body["messages"].append({"role": "user", "content": content})
+        elif msg.role == "assistant" and rendered:
             if pending_tool_results:
                 body["messages"].append(
                     {
@@ -453,7 +532,12 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
 
 
 def render_response(ir: CanonicalResponse) -> dict[str, Any]:
-    content = [_render_content_part(part) for msg in ir.output_messages for part in msg.parts]
+    parts = [part for msg in ir.output_messages for part in msg.parts]
+    content = [block for part in parts if (block := _render_response_part(part)) is not None]
+    stop = ir.stop.reason
+    # Anthropic has no refusal content: a refusal is text, and the stop says refusal.
+    if stop is StopReason.END_TURN and any(isinstance(p, RefusalPart) for p in parts):
+        stop = StopReason.REFUSAL
 
     return {
         "id": ir.id,
@@ -461,7 +545,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
         "role": "assistant",
         "model": ir.model,
         "content": content,
-        "stop_reason": to_anthropic(ir.stop.reason),
+        "stop_reason": to_anthropic(stop),
         "stop_sequence": ir.stop.stop_sequence,
         "usage": usage_rules.to_anthropic(ir.usage),
     }

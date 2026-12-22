@@ -8,7 +8,7 @@ from typing import Any, assert_never
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
-from rosetta.codecs import effort, reasoning_carrier, response_format, turns
+from rosetta.codecs import effort, limits, reasoning_carrier, response_format, turns
 from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import responses_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
@@ -61,6 +61,8 @@ _TRANSLATED_FIELDS = frozenset(
         "prompt_cache_key",
     }
 )
+# The API refuses a smaller `max_output_tokens`.
+_MIN_OUTPUT_TOKENS = 16
 _TRANSLATED_NESTED = {"reasoning": ("effort", "summary"), "text": ("format",)}
 
 # Point at conversation state an OpenAI Responses server stores; no other
@@ -311,12 +313,9 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
 
     body.update(_render_tools(ir, target))
 
-    if ir.max_output_tokens:
-        body["max_output_tokens"] = ir.max_output_tokens
-    if ir.sampling.temperature is not None:
-        body["temperature"] = ir.sampling.temperature
-    if ir.sampling.top_p is not None:
-        body["top_p"] = ir.sampling.top_p
+    if (max_tokens := limits.max_output_tokens(ir, target)) is not None:
+        body["max_output_tokens"] = max(max_tokens, _MIN_OUTPUT_TOKENS)
+    body.update(limits.sampling(ir, target, defined=("temperature", "top_p")))
 
     if (level := effort.for_openai(ir, target)) is not None:
         body["reasoning"] = {"effort": level}
@@ -331,10 +330,6 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         body["prompt_cache_key"] = ir.prompt_cache_key
     if ir.metadata:
         body["metadata"] = ir.metadata
-    if ir.sampling.seed is not None:
-        target.drop("seed")
-    if ir.sampling.top_k is not None:
-        target.drop("top_k")
     if ir.stop_sequences:
         target.drop("stop" if ir.source_format == "openai_chat" else "stop_sequences")
 

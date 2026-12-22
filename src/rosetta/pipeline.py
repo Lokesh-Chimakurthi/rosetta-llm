@@ -35,7 +35,6 @@ from rosetta.codecs import openai_chat as oc_codec
 from rosetta.codecs.registry import (
     PARSE_REQUEST,
     PARSE_RESPONSE,
-    RENDER_FALLBACKS,
     RENDER_REQUEST,
     RENDER_RESPONSE,
     STREAM_PARSE,
@@ -172,11 +171,9 @@ async def handle(
     )
 
 
-def _with_request_params(
-    body: dict[str, Any], route: Route, fallbacks: Mapping[str, Any] | None = None
-) -> dict[str, Any]:
+def _with_request_params(body: dict[str, Any], route: Route) -> dict[str, Any]:
     """`Route.request_body`, recording the dropped keys on the request log."""
-    final, dropped = route.request_body(body, fallbacks or {})
+    final, dropped = route.request_body(body)
     if dropped:
         rec = request_log()
         rec.dropped_params = [*(rec.dropped_params or []), *dropped]
@@ -432,9 +429,7 @@ async def _translate(
         if not route.forwards_cache_control and ir.has_cache_control():
             ir = ir.without_cache_control()
             target.drop("cache_control")
-        upstream_body = _with_request_params(
-            RENDER_REQUEST[provider_format](ir, target), route, RENDER_FALLBACKS[provider_format]
-        )
+        upstream_body = _with_request_params(RENDER_REQUEST[provider_format](ir, target), route)
     except UntranslatableRequest as e:
         log_translation_failed("request", e)
         return error_response(inbound_format, 400, str(e), code=e.code, param=e.param)

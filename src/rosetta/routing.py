@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import Any, assert_never
 
 from rosetta.codecs.target import RenderTarget
 from rosetta.config import Config, ModelConfig, ProviderConfig
 
 CLAUDE_CODE_GW_PREFIX = "claude-code/"
-_NO_FALLBACKS: Mapping[str, Any] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,21 +47,25 @@ class Route:
     def render_target(self) -> RenderTarget:
         """What this route's request renderer needs to know about the provider."""
         model = self.model or ModelConfig()
-        return RenderTarget(provider_key=self.provider_key, supports=model.supports)
+        configured = {**self.provider.request_defaults, **model.request_defaults}.get("max_tokens")
+        target = RenderTarget(
+            provider_key=self.provider_key,
+            supports=model.supports,
+            max_output_tokens=model.max_output_tokens,
+        )
+        if isinstance(configured, int):
+            target.default_max_tokens = configured
+        elif model.max_output_tokens is not None:
+            target.default_max_tokens = model.max_output_tokens
+        return target
 
-    def request_body(
-        self, body: dict[str, Any], fallbacks: Mapping[str, Any] = _NO_FALLBACKS
-    ) -> tuple[dict[str, Any], list[str]]:
+    def request_body(self, body: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         """The final upstream body of an inference call, and the keys `drop_params` removed.
 
-        Precedence (top level only, right side wins): `fallbacks`, provider `request_defaults`, model `request_defaults`, the request, provider `request_overrides`, model `request_overrides`. Then every `drop_params` key of either is removed and recorded as `dropped_params`.
-
-        `fallbacks` are what a translated body still needs when nothing else sets
-        it (`RENDER_FALLBACKS`, Anthropic's `max_tokens`); passthrough has none.
+        Precedence (top level only, right side wins): provider `request_defaults`, model `request_defaults`, the request, provider `request_overrides`, model `request_overrides`. Then every `drop_params` key of either is removed and recorded as `dropped_params`.
         """
         provider, model = self.provider, self.model
         merged = {
-            **fallbacks,
             **provider.request_defaults,
             **(model.request_defaults if model else {}),
             **body,

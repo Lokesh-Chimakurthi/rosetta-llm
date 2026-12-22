@@ -9,7 +9,7 @@ from typing import Any, assert_never
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
-from rosetta.codecs import effort, reasoning_carrier, response_format, turns
+from rosetta.codecs import effort, limits, reasoning_carrier, response_format, turns
 from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import chat_safety_identifier, untranslated
 from rosetta.codecs.target import RenderTarget
@@ -334,14 +334,9 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
 
     body.update(_render_tools(ir, target))
 
-    if ir.max_output_tokens:
-        body["max_tokens"] = ir.max_output_tokens
-    if ir.sampling.temperature is not None:
-        body["temperature"] = ir.sampling.temperature
-    if ir.sampling.top_p is not None:
-        body["top_p"] = ir.sampling.top_p
-    if ir.sampling.seed is not None:
-        body["seed"] = ir.sampling.seed
+    if (max_tokens := limits.max_output_tokens(ir, target)) is not None:
+        body["max_tokens"] = max_tokens
+    body.update(limits.sampling(ir, target, defined=("temperature", "top_p", "seed")))
     if ir.stop_sequences:
         body["stop"] = ir.stop_sequences if len(ir.stop_sequences) > 1 else ir.stop_sequences[0]
     if ir.reasoning.summary is not None:
@@ -356,8 +351,6 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         body["safety_identifier"] = identifier
     if ir.prompt_cache_key is not None:
         body["prompt_cache_key"] = ir.prompt_cache_key
-    if ir.sampling.top_k is not None:
-        target.drop("top_k")
 
     body.update(ir.openai.to_wire())
     # OpenAI answers a 400 to metadata on a Chat request that is not stored.

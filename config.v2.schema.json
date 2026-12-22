@@ -86,6 +86,13 @@
           "title": "Mid Conversation System",
           "type": "boolean"
         },
+        "sampling_params": {
+          "items": {
+            "$ref": "#/$defs/SamplingParam"
+          },
+          "title": "Sampling Params",
+          "type": "array"
+        },
         "structured_output": {
           "default": true,
           "title": "Structured Output",
@@ -171,6 +178,19 @@
           ],
           "default": null,
           "title": "Forward Cache Control"
+        },
+        "max_output_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Output Tokens"
         },
         "request_defaults": {
           "additionalProperties": {
@@ -393,6 +413,15 @@
       },
       "title": "ProxyConfig",
       "type": "object"
+    },
+    "SamplingParam": {
+      "enum": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "seed"
+      ],
+      "type": "string"
     },
     "TimeoutConfig": {
       "additionalProperties": false,

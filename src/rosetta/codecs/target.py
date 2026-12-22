@@ -19,6 +19,10 @@ class RenderTarget:
     provider_key: str
     # The model's `supports` settings.
     supports: Capabilities = field(default_factory=Capabilities)
+    # The model's `max_output_tokens` setting.
+    max_output_tokens: int | None = None
+    # The limit for APIs that require one when the client sets none.
+    default_max_tokens: int = 4096
     dropped: set[str] = field(default_factory=set)
 
     def drop(self, *names: str) -> None:

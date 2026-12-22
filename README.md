@@ -142,6 +142,7 @@ Connection settings live under `[providers.<key>]`; per-model settings live in a
 | `[providers.<key>] auto_mode_review` | `"upstream"` | `anthropic` only; see [Auto mode classifier](#auto-mode-classifier) |
 | `[models."<p>/<m>"] upstream_name` | the model name | Name sent upstream |
 | `[models."<p>/<m>"] supports` | all `true` | `tools`, `vision`, `thinking`, `structured_output`, reported on `/v1/models`; and [model capabilities](#model-capabilities) that change translation |
+| `[models."<p>/<m>"] max_output_tokens` | none | Upper limit for translated requests; see [Model capabilities](#model-capabilities) |
 | `[models."<p>/<m>"] forward_cache_control` | the provider's | `openai_chat` only |
 | `[auto_mode]` | off | See [Auto mode classifier](#auto-mode-classifier) |
 
@@ -159,6 +160,9 @@ These `supports` settings of a `[models."<provider>/<model>"]` entry tell Rosett
 | `thinking` | `true` | `false` for models that cannot reason: effort and thinking settings are dropped |
 | `effort_levels` | as sent, but `max` as `xhigh` to OpenAI formats | The efforts the model accepts, out of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; any other is sent as the nearest one. List them without `none` for Claude models that cannot stop thinking (Opus 5.5 and 5.6, Sonnet 5.5 and 5.6, Fable 5): they answer `thinking: disabled` with a `400` |
 | `adaptive_thinking` | `true` | `anthropic` only; `false` for Claude 4.5 and older, which take a token budget instead: `minimal` 1024, `low` 2048, `medium` 12288, `high` 24576, `xhigh` 36864, `max` 49152, less when `max_tokens` leaves the answer under 1024 |
+| `sampling_params` | `["temperature", "top_p", "top_k", "seed"]` | List only those the model accepts; `[]` for Claude 4.7 and later, which take none |
+
+`max_output_tokens` in the same entry is the most the model can write: a translated request asking for more gets that, and an Anthropic model gets it when the client sets no limit.
 
 ### Request parameters
 
@@ -450,6 +454,8 @@ A field both formats have is mapped. A field the target cannot express is droppe
 | dropped (no hosted tools) | hosted `web_search` (domains allowed, location) | `web_search_*` (domains allowed or blocked, location) |
 | `reasoning_effort` | `reasoning.effort` | `output_config.effort` with adaptive thinking; `none` is `thinking: disabled`; a `budget_tokens` counts as the nearest effort |
 | dropped | `reasoning.summary` | `thinking.display: summarized` |
+| `max_tokens` | `max_output_tokens` (at least 16) | `max_tokens` (4096 when nothing sets it) |
+| `temperature` (0 to 2), `top_p` | the same | at most 1; not both, and only neutral values with thinking |
 | `stop` | dropped | `stop_sequences` |
 | `seed` | dropped | dropped |
 | dropped | dropped | `top_k` |

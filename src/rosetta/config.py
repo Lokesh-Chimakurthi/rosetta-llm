@@ -34,6 +34,7 @@ Format = Literal["openai_chat", "openai_responses", "anthropic"]
 LogLevel = Literal["debug", "info", "warning", "error"]
 # Reasoning effort, lowest first: OpenAI's and Anthropic's levels together.
 type EffortLevel = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+type SamplingParam = Literal["temperature", "top_p", "top_k", "seed"]
 # Who answers Claude Code's auto mode review for an `anthropic` provider.
 AutoModeReview = Literal["upstream", "rosetta"]
 
@@ -133,6 +134,10 @@ class Capabilities(_Table):
     effort_levels: Annotated[list[EffortLevel], Field(min_length=1)] | None = None
     # `anthropic` only. false for Claude 4.5 and older, which think to a token budget.
     adaptive_thinking: bool = True
+    # The sampling parameters the model accepts; the others are not sent to it.
+    sampling_params: list[SamplingParam] = Field(
+        default_factory=lambda: ["temperature", "top_p", "top_k", "seed"]
+    )
 
 
 # Rosetta owns these, or a request without them is not a request.
@@ -176,6 +181,9 @@ class ModelConfig(_RequestParams):
 
     upstream_name: Annotated[str, StringConstraints(min_length=1)] | None = None
     supports: Capabilities = Field(default_factory=Capabilities)
+    # The most output tokens the model can write. Translated requests asking for more get
+    # this; Anthropic, which requires a limit, gets it when the client sets none.
+    max_output_tokens: int | None = Field(default=None, ge=1)
     # `openai_chat` only; None inherits the provider's `forward_cache_control`.
     forward_cache_control: bool | None = None
 

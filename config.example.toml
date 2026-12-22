@@ -77,6 +77,7 @@ supports = { tools = true, vision = true, thinking = true, structured_output = t
 
 [models."anthropic/claude-haiku-4-5"]
 supports = { adaptive_thinking = false, mid_conversation_system = false }
+max_output_tokens = 64000
 
 [models."gateway/kimi-k2.5"]
 upstream_name = "moonshotai/kimi-k2.5"   # the name sent upstream

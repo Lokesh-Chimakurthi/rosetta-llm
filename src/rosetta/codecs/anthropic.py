@@ -11,7 +11,7 @@ import orjson
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import content as shared
-from rosetta.codecs import effort, reasoning_carrier, response_format, turns
+from rosetta.codecs import effort, limits, reasoning_carrier, response_format, turns
 from rosetta.codecs import tools as tool_rules
 from rosetta.codecs.request_fields import anthropic_user_id, untranslated
 from rosetta.codecs.target import RenderTarget
@@ -41,10 +41,6 @@ from rosetta.ir.request import (
 )
 from rosetta.ir.response import CanonicalResponse
 from rosetta.stop_reasons import StopReason, from_anthropic, to_anthropic
-
-# Anthropic requires max_tokens. `Route.request_body` adds this below the
-# configured defaults, so a `request_defaults` value replaces it.
-RENDER_FALLBACKS: Mapping[str, Any] = {"max_tokens": 4096}
 
 _TRANSLATED_FIELDS = frozenset(
     {
@@ -369,9 +365,8 @@ def _render_messages(messages: Sequence[Message], blocks: _RequestBlocks) -> lis
 
 
 def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
-    body: dict[str, Any] = {"model": ir.model, "messages": []}
-    if ir.max_output_tokens:
-        body["max_tokens"] = ir.max_output_tokens
+    max_tokens = limits.max_output_tokens(ir, target) or target.default_max_tokens
+    body: dict[str, Any] = {"model": ir.model, "max_tokens": max_tokens}
 
     system, messages = turns.arranged(ir, target)
     blocks = _RequestBlocks(target)
@@ -381,13 +376,6 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
 
     body.update(_render_tools(ir, target))
 
-    if ir.sampling.temperature is not None:
-        body["temperature"] = ir.sampling.temperature
-    if ir.sampling.top_p is not None:
-        body["top_p"] = ir.sampling.top_p
-    if ir.sampling.top_k is not None:
-        body["top_k"] = ir.sampling.top_k
-
     if ir.stop_sequences:
         body["stop_sequences"] = ir.stop_sequences
 
@@ -396,10 +384,12 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         effort.for_anthropic(
             ir,
             target,
-            max_tokens=body.get("max_tokens", RENDER_FALLBACKS["max_tokens"]),
+            max_tokens=max_tokens,
             forced_tool=choice in ("any", "tool"),
         )
     )
+    thinking = body.get("thinking", {}).get("type") in ("adaptive", "enabled")
+    body.update(limits.anthropic_sampling(ir, target, thinking=thinking))
     if (output_format := response_format.to_anthropic(ir, target)) is not None:
         body.setdefault("output_config", {})["format"] = output_format
 
@@ -409,8 +399,6 @@ def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]
         target.drop("metadata")
     if ir.prompt_cache_key is not None:
         target.drop("prompt_cache_key")
-    if ir.sampling.seed is not None:
-        target.drop("seed")
     if ir.stream:
         body["stream"] = True
 

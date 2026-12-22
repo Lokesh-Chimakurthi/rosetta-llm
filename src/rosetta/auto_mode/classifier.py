@@ -26,7 +26,6 @@ from rosetta.auto_mode.instructions import (
 )
 from rosetta.codecs.registry import (
     PARSE_RESPONSE,
-    RENDER_FALLBACKS,
     RENDER_REQUEST,
     UPSTREAM_PATH,
 )
@@ -229,7 +228,6 @@ class Classifier:
             RENDER_REQUEST[self.route.provider.format](
                 self._request(session, calls), self.route.render_target()
             ),
-            RENDER_FALLBACKS[self.route.provider.format],
         )
         try:
             async with asyncio.timeout(self._timeout_s):

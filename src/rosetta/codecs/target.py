@@ -1,0 +1,22 @@
+"""What a request renderer knows about the provider it renders for."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(slots=True)
+class RenderTarget:
+    """The provider a translated request goes to, and what it could not be sent.
+
+    A renderer reads the provider's settings here and calls `drop` for every
+    request field it leaves out; the pipeline logs the names as `dropped_fields`.
+    """
+
+    # The provider's config key; client-facing messages name it.
+    provider_key: str
+    dropped: set[str] = field(default_factory=set)
+
+    def drop(self, *names: str) -> None:
+        """Record fields the request had and the rendered body lacks: names only, never values."""
+        self.dropped.update(names)

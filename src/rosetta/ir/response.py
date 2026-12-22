@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
-
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field
 
 from rosetta.ir.request import Message
 from rosetta.stop_reasons import StopInfo
@@ -31,4 +29,3 @@ class CanonicalResponse(BaseModel):
     output_messages: list[Message] = Field(default_factory=list)
     stop: StopInfo
     usage: Usage = Field(default_factory=Usage)
-    _raw: dict[str, Any] | None = PrivateAttr(default=None)

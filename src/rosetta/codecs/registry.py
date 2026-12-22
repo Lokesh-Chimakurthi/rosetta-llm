@@ -8,6 +8,7 @@ from typing import Any
 from rosetta.codecs import anthropic as ac_codec
 from rosetta.codecs import openai_chat as oc_codec
 from rosetta.codecs import openai_responses as or_codec
+from rosetta.codecs.target import RenderTarget
 from rosetta.config import Format
 from rosetta.ir.request import CanonicalRequest
 from rosetta.ir.response import CanonicalResponse
@@ -17,7 +18,7 @@ from rosetta.stream_codecs import openai_chat as oc_stream
 from rosetta.stream_codecs import openai_responses as or_stream
 
 type ParseRequest = Callable[[dict[str, Any]], CanonicalRequest]
-type RenderRequest = Callable[[CanonicalRequest], dict[str, Any]]
+type RenderRequest = Callable[[CanonicalRequest, RenderTarget], dict[str, Any]]
 type ParseResponse = Callable[[dict[str, Any]], CanonicalResponse]
 type RenderResponse = Callable[[CanonicalResponse], dict[str, Any]]
 type StreamParse = Callable[[AsyncGenerator[bytes]], AsyncGenerator[Any]]

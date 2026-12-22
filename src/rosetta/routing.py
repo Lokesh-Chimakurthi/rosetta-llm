@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, assert_never
 
+from rosetta.codecs.target import RenderTarget
 from rosetta.config import Config, ModelConfig, ProviderConfig
 
 CLAUDE_CODE_GW_PREFIX = "claude-code/"
@@ -45,6 +46,10 @@ class Route:
                 return False
             case unreachable:
                 assert_never(unreachable)
+
+    def render_target(self) -> RenderTarget:
+        """What this route's request renderer needs to know about the provider."""
+        return RenderTarget(provider_key=self.provider_key)
 
     def request_body(
         self, body: dict[str, Any], fallbacks: Mapping[str, Any] = _NO_FALLBACKS

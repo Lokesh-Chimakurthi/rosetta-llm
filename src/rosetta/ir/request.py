@@ -4,15 +4,10 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field
 
 from rosetta.config import Format
 from rosetta.ir.errors import UntranslatableRequest
-
-
-class _IRBase(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    _raw: dict[str, Any] | None = PrivateAttr(default=None)
 
 
 class CacheControl(BaseModel):
@@ -46,7 +41,7 @@ class CacheControl(BaseModel):
         return self.model_dump()
 
 
-class _Cacheable(_IRBase):
+class _Cacheable(BaseModel):
     cache_control: CacheControl | None = None
 
 
@@ -111,7 +106,7 @@ ContentPart = Annotated[
 ]
 
 
-class Message(_IRBase):
+class Message(BaseModel):
     # `tool` role only appears in OpenAI Chat-style flow; Anthropic uses user-message tool_result blocks.
     role: Literal["system", "user", "assistant", "tool"]
     parts: list[ContentPart] = Field(default_factory=list)
@@ -140,7 +135,29 @@ class SamplingConfig(BaseModel):
     seed: int | None = None
 
 
+class OpenAIParams(BaseModel):
+    """Fields Chat Completions and Responses define identically and Anthropic does not.
+
+    Per https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
+    and https://developers.openai.com/api/reference/cli/resources/responses/methods/create.
+    Anthropic's `service_tier` takes other values.
+    """
+
+    parallel_tool_calls: bool | None = None
+    prompt_cache_key: str | None = None
+    prompt_cache_options: dict[str, Any] | None = None
+    prompt_cache_retention: str | None = None
+    safety_identifier: str | None = None
+    service_tier: str | None = None
+    store: bool | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        return self.model_dump(exclude_none=True)
+
+
 class CanonicalRequest(BaseModel):
+    # None when Rosetta built the request itself (the auto mode classifier's).
+    source_format: Format | None = None
     model: str = ""
     messages: list[Message] = Field(default_factory=list)
     system: str | list[TextPart] | None = None
@@ -152,9 +169,9 @@ class CanonicalRequest(BaseModel):
     reasoning: ReasoningConfig = Field(default_factory=ReasoningConfig)
     stream: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
-    raw_extras: dict[str, Any] = Field(default_factory=dict)
-    # The format whose request carried raw_extras; see codecs.extras.extras_for.
-    raw_extras_format: Format | None = None
+    openai: OpenAIParams = Field(default_factory=OpenAIParams)
+    # Names of the request's top-level fields no IR field holds; never their values.
+    untranslated: tuple[str, ...] = ()
 
     def has_cache_control(self) -> bool:
         """Whether any system block, tool or content part carries a breakpoint."""
@@ -165,7 +182,7 @@ class CanonicalRequest(BaseModel):
         return any(i.cache_control is not None for i in items)
 
     def without_cache_control(self) -> CanonicalRequest:
-        """A copy with every breakpoint removed; `_raw` sidecars are kept."""
+        """A copy with every breakpoint removed."""
         system = (
             [_uncached(p) for p in self.system] if isinstance(self.system, list) else self.system
         )

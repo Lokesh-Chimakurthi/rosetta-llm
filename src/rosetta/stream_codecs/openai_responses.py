@@ -25,7 +25,6 @@ from rosetta.ir.events import (
     PartStartEvent,
     PartStopEvent,
 )
-from rosetta.ir.helpers import with_raw
 from rosetta.ir.response import Usage
 from rosetta.sse import OutboundEvent, sse_events
 from rosetta.stop_reasons import from_responses, to_responses
@@ -134,7 +133,7 @@ class _Parser:
             start = MessageStartEvent(
                 id=str(resp.get("id") or ""), model=str(resp.get("model") or "")
             )
-            return [with_raw(start, data)]
+            return [start]
         if kind == "response.output_item.added":
             item = data.get("item") or {}
             if item.get("type") == "function_call":
@@ -164,11 +163,11 @@ class _Parser:
         if kind == "response.failed":
             error = (data.get("response") or {}).get("error")
             fields = error if isinstance(error, dict) else {}
-            return [_error(fields.get("code"), fields.get("message"), data)]
+            return [_error(fields.get("code"), fields.get("message"))]
         if kind == "error":
             nested = data.get("error") if isinstance(data.get("error"), dict) else {}
             code = data.get("code") or nested.get("code") or nested.get("type")
-            return [_error(code, data.get("message") or nested.get("message"), data)]
+            return [_error(code, data.get("message") or nested.get("message"))]
         return []
 
     def _terminal(self, data: dict[str, Any]) -> list[CanonicalStreamEvent]:
@@ -186,12 +185,11 @@ class _Parser:
             stop=stop,
             usage=usage_rules.from_responses(usage) if isinstance(usage, dict) else None,
         )
-        return [with_raw(delta, data), MessageStopEvent()]
+        return [delta, MessageStopEvent()]
 
 
-def _error(code: object, message: object, raw: dict[str, Any]) -> ErrorEvent:
-    error = ErrorEvent(status=upstream_error_status(code), message=str(message or ""))
-    return with_raw(error, raw)
+def _error(code: object, message: object) -> ErrorEvent:
+    return ErrorEvent(status=upstream_error_status(code), message=str(message or ""))
 
 
 async def parse(chunks: AsyncGenerator[bytes]) -> AsyncGenerator[CanonicalStreamEvent]:

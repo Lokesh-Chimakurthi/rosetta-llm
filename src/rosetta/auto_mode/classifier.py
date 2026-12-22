@@ -224,7 +224,9 @@ class Classifier:
         # The provider's request parameters apply here too: a field its gateway
         # requires is as required for the classifier's calls.
         body, _ = self.route.request_body(
-            RENDER_REQUEST[self.route.provider.format](self._request(session, calls)),
+            RENDER_REQUEST[self.route.provider.format](
+                self._request(session, calls), self.route.render_target()
+            ),
             RENDER_FALLBACKS[self.route.provider.format],
         )
         try:

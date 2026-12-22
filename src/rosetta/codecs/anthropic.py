@@ -14,8 +14,8 @@ import orjson
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import reasoning_carrier
-from rosetta.codecs.extras import extras_for
-from rosetta.ir.helpers import with_raw
+from rosetta.codecs.request_fields import untranslated
+from rosetta.codecs.target import RenderTarget
 from rosetta.ir.request import (
     CacheControl,
     CanonicalRequest,
@@ -39,7 +39,7 @@ from rosetta.stop_reasons import from_anthropic, to_anthropic
 # configured defaults, so a `request_defaults` value replaces it.
 RENDER_FALLBACKS: Mapping[str, Any] = {"max_tokens": 4096}
 
-_REQUEST_TOP_LEVEL_KEYS = frozenset(
+_TRANSLATED_FIELDS = frozenset(
     {
         "model",
         "messages",
@@ -81,37 +81,28 @@ def _parse_content_block(block: dict[str, Any]) -> ContentPart:
     block_type = block.get("type", "")
     cc = CacheControl.from_wire(block.get("cache_control"))
     if block_type == "text":
-        return with_raw(TextPart(text=block.get("text", ""), cache_control=cc), block)
+        return TextPart(text=block.get("text", ""), cache_control=cc)
     if block_type == "image":
         source = block.get("source", {})
-        return with_raw(
-            ImagePart(
-                source_type="url" if source.get("type") == "url" else "base64",
-                media_type=source.get("media_type", "image/png"),
-                data=source.get("url") or source.get("data", ""),
-                cache_control=cc,
-            ),
-            block,
+        return ImagePart(
+            source_type="url" if source.get("type") == "url" else "base64",
+            media_type=source.get("media_type", "image/png"),
+            data=source.get("url") or source.get("data", ""),
+            cache_control=cc,
         )
     if block_type == "document":
         source = block.get("source", {})
-        return with_raw(
-            DocumentPart(
-                media_type=source.get("media_type", "application/pdf"),
-                data=source.get("data", ""),
-                cache_control=cc,
-            ),
-            block,
+        return DocumentPart(
+            media_type=source.get("media_type", "application/pdf"),
+            data=source.get("data", ""),
+            cache_control=cc,
         )
     if block_type == "tool_use":
-        return with_raw(
-            ToolCallPart(
-                call_id=block.get("id", ""),
-                name=block.get("name", ""),
-                arguments_json_text=_arguments_to_text(block.get("input")),
-                cache_control=cc,
-            ),
-            block,
+        return ToolCallPart(
+            call_id=block.get("id", ""),
+            name=block.get("name", ""),
+            arguments_json_text=_arguments_to_text(block.get("input")),
+            cache_control=cc,
         )
     if block_type == "tool_result":
         content = block.get("content", "")
@@ -122,41 +113,32 @@ def _parse_content_block(block: dict[str, Any]) -> ContentPart:
             for item in content:
                 if isinstance(item, dict):
                     parts.append(_parse_content_block(item))
-        return with_raw(
-            ToolResultPart(
-                call_id=block.get("tool_use_id", ""),
-                content_parts=parts,
-                is_error=bool(block.get("is_error", False)),
-                cache_control=cc,
-            ),
-            block,
+        return ToolResultPart(
+            call_id=block.get("tool_use_id", ""),
+            content_parts=parts,
+            is_error=bool(block.get("is_error", False)),
+            cache_control=cc,
         )
     if block_type == "thinking":
         signature = block.get("signature", "")
         encrypted, rid = reasoning_carrier.decode_signature(signature)
-        return with_raw(
-            ReasoningPart(
-                visibility="visible",
-                text=block.get("thinking", ""),
-                signature=signature,
-                encrypted_content=encrypted,
-                reasoning_id=rid,
-                cache_control=cc,
-            ),
-            block,
+        return ReasoningPart(
+            visibility="visible",
+            text=block.get("thinking", ""),
+            signature=signature,
+            encrypted_content=encrypted,
+            reasoning_id=rid,
+            cache_control=cc,
         )
     if block_type == "redacted_thinking":
-        return with_raw(
-            ReasoningPart(
-                visibility="redacted",
-                text="",
-                signature=block.get("data", ""),
-            ),
-            block,
+        return ReasoningPart(
+            visibility="redacted",
+            text="",
+            signature=block.get("data", ""),
         )
     if block_type == "refusal":
-        return with_raw(RefusalPart(text=block.get("refusal", "") or block.get("text", "")), block)
-    return with_raw(TextPart(text=str(block)), block)
+        return RefusalPart(text=block.get("refusal", "") or block.get("text", ""))
+    return TextPart(text=str(block))
 
 
 def _render_content_part(part: ContentPart) -> dict[str, Any]:
@@ -241,7 +223,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
             for block in content:
                 if isinstance(block, dict):
                     parts.append(_parse_content_block(block))
-        messages.append(with_raw(Message(role=role, parts=parts), msg))
+        messages.append(Message(role=role, parts=parts))
 
     system_raw = payload.get("system")
     system: str | list[TextPart] | None
@@ -261,14 +243,11 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         system = None
 
     tools = [
-        with_raw(
-            Tool(
-                name=t.get("name", ""),
-                description=t.get("description", ""),
-                input_schema=t.get("input_schema", {}),
-                cache_control=CacheControl.from_wire(t.get("cache_control")),
-            ),
-            t,
+        Tool(
+            name=t.get("name", ""),
+            description=t.get("description", ""),
+            input_schema=t.get("input_schema", {}),
+            cache_control=CacheControl.from_wire(t.get("cache_control")),
         )
         for t in payload.get("tools", [])
         if isinstance(t, dict)
@@ -289,9 +268,8 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         if effort in ("low", "medium", "high", "xhigh", "max"):
             reasoning.effort = effort
 
-    raw_extras = {k: v for k, v in payload.items() if k not in _REQUEST_TOP_LEVEL_KEYS}
-
     return CanonicalRequest(
+        source_format="anthropic",
         model=payload.get("model", ""),
         messages=messages,
         system=system,
@@ -307,8 +285,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         reasoning=reasoning,
         stream=bool(payload.get("stream", False)),
         metadata=payload.get("metadata") or {},
-        raw_extras=raw_extras,
-        raw_extras_format="anthropic",
+        untranslated=untranslated(payload, _TRANSLATED_FIELDS),
     )
 
 
@@ -319,7 +296,7 @@ def _enforce_tool_result_ordering(parts: list[dict[str, Any]]) -> list[dict[str,
     return tool_results + others
 
 
-def render_request(ir: CanonicalRequest) -> dict[str, Any]:
+def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
     body: dict[str, Any] = {"model": ir.model, "messages": []}
     if ir.max_output_tokens:
         body["max_tokens"] = ir.max_output_tokens
@@ -369,12 +346,11 @@ def render_request(ir: CanonicalRequest) -> dict[str, Any]:
         tools: list[dict[str, Any]] = []
         for t in ir.tools:
             tool_body: dict[str, Any] = {}
-            if hasattr(t, "_raw") and isinstance(t._raw, dict):
-                tool_body.update(t._raw)
             tool_body["name"] = t.name
             tool_body["description"] = t.description
             tool_body["input_schema"] = t.input_schema or {"type": "object", "properties": {}}
-            tool_body.pop("cache_control", None)
+            if t.strict:
+                tool_body["strict"] = True
             if t.cache_control is not None:
                 tool_body["cache_control"] = t.cache_control.to_wire()
             tools.append(tool_body)
@@ -407,8 +383,7 @@ def render_request(ir: CanonicalRequest) -> dict[str, Any]:
     if ir.stream:
         body["stream"] = True
 
-    for k, v in extras_for(ir, "anthropic").items():
-        body.setdefault(k, v)
+    target.drop(*ir.untranslated, *ir.openai.to_wire())
 
     return body
 
@@ -442,15 +417,12 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
     stop_reason = payload.get("stop_reason") or ""
     usage_data = payload.get("usage", {}) or {}
 
-    return with_raw(
-        CanonicalResponse(
-            id=str(payload.get("id") or ""),
-            model=str(payload.get("model") or ""),
-            output_messages=output_messages,
-            stop=from_anthropic(stop_reason, stop_sequence=payload.get("stop_sequence")),
-            usage=usage_rules.from_anthropic(usage_data),
-        ),
-        payload,
+    return CanonicalResponse(
+        id=str(payload.get("id") or ""),
+        model=str(payload.get("model") or ""),
+        output_messages=output_messages,
+        stop=from_anthropic(stop_reason, stop_sequence=payload.get("stop_sequence")),
+        usage=usage_rules.from_anthropic(usage_data),
     )
 
 

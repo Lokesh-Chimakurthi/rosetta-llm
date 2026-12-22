@@ -13,16 +13,17 @@ from typing import Any, Literal
 
 from rosetta import usage as usage_rules
 from rosetta.codecs import reasoning_carrier
-from rosetta.codecs.extras import extras_for
+from rosetta.codecs.request_fields import untranslated
+from rosetta.codecs.target import RenderTarget
 from rosetta.errors import upstream_error_status
 from rosetta.ir.errors import UntranslatableRequest, UpstreamFailed
-from rosetta.ir.helpers import with_raw
 from rosetta.ir.request import (
     CanonicalRequest,
     ContentPart,
     DocumentPart,
     ImagePart,
     Message,
+    OpenAIParams,
     ReasoningConfig,
     ReasoningPart,
     RefusalPart,
@@ -35,8 +36,9 @@ from rosetta.ir.request import (
 from rosetta.ir.response import CanonicalResponse
 from rosetta.stop_reasons import from_responses, to_responses
 
-_REQUEST_TOP_LEVEL_KEYS = frozenset(
+_TRANSLATED_FIELDS = frozenset(
     {
+        *OpenAIParams.model_fields,
         "model",
         "input",
         "instructions",
@@ -84,7 +86,7 @@ def _parse_reasoning_item(item: dict[str, Any]) -> Message:
             encrypted_content=encrypted,
             reasoning_id=rid,
         )
-    return with_raw(Message(role="assistant", parts=[with_raw(part, item)]), item)
+    return Message(role="assistant", parts=[part])
 
 
 def _parse_input_item(item: dict[str, Any]) -> Message | None:
@@ -102,59 +104,44 @@ def _parse_input_item(item: dict[str, Any]) -> Message | None:
                     continue
                 ctype = c.get("type", "")
                 if ctype in ("input_text", "output_text"):
-                    parts.append(with_raw(TextPart(text=c.get("text", "")), c))
+                    parts.append(TextPart(text=c.get("text", "")))
                 elif ctype == "input_image":
                     url = c.get("image_url", "") or ""
                     if isinstance(url, str) and url.startswith("data:"):
                         header, _, b64 = url[5:].partition(",")
                         media_type = header.split(";")[0] or "image/png"
                         parts.append(
-                            with_raw(
-                                ImagePart(source_type="base64", media_type=media_type, data=b64), c
-                            )
+                            ImagePart(source_type="base64", media_type=media_type, data=b64)
                         )
                     else:
                         parts.append(
-                            with_raw(
-                                ImagePart(source_type="url", media_type="image/png", data=url), c
-                            )
+                            ImagePart(source_type="url", media_type="image/png", data=url)
                         )
                 elif ctype == "input_file":
                     parts.append(
-                        with_raw(
-                            DocumentPart(
-                                media_type="application/pdf",
-                                data=c.get("file_data", "") or c.get("file_id", ""),
-                            ),
-                            c,
+                        DocumentPart(
+                            media_type="application/pdf",
+                            data=c.get("file_data", "") or c.get("file_id", ""),
                         )
                     )
                 elif ctype == "input_video":
-                    parts.append(
-                        with_raw(TextPart(text="[Video input not supported by target]"), c)
-                    )
+                    parts.append(TextPart(text="[Video input not supported by target]"))
                 elif ctype == "refusal":
-                    parts.append(with_raw(RefusalPart(text=c.get("refusal", "")), c))
+                    parts.append(RefusalPart(text=c.get("refusal", "")))
         if role not in ("user", "assistant", "system"):
             role = "user"
-        return with_raw(Message(role=role, parts=parts), item)
+        return Message(role=role, parts=parts)
 
     if item_type == "function_call":
-        return with_raw(
-            Message(
-                role="assistant",
-                parts=[
-                    with_raw(
-                        ToolCallPart(
-                            call_id=item.get("call_id", ""),
-                            name=item.get("name", ""),
-                            arguments_json_text=item.get("arguments", "") or "{}",
-                        ),
-                        item,
-                    ),
-                ],
-            ),
-            item,
+        return Message(
+            role="assistant",
+            parts=[
+                ToolCallPart(
+                    call_id=item.get("call_id", ""),
+                    name=item.get("name", ""),
+                    arguments_json_text=item.get("arguments", "") or "{}",
+                ),
+            ],
         )
 
     if item_type == "function_call_output":
@@ -166,19 +153,11 @@ def _parse_input_item(item: dict[str, Any]) -> Message | None:
                     content_parts.append(TextPart(text=c.get("text", "")))
         else:
             content_parts = [TextPart(text=output if isinstance(output, str) else str(output))]
-        return with_raw(
-            Message(
-                role="tool",
-                parts=[
-                    with_raw(
-                        ToolResultPart(
-                            call_id=item.get("call_id", ""), content_parts=content_parts
-                        ),
-                        item,
-                    ),
-                ],
-            ),
-            item,
+        return Message(
+            role="tool",
+            parts=[
+                ToolResultPart(call_id=item.get("call_id", ""), content_parts=content_parts),
+            ],
         )
 
     if item_type == "reasoning":
@@ -187,28 +166,22 @@ def _parse_input_item(item: dict[str, Any]) -> Message | None:
     if item_type == "compaction":
         encrypted = item.get("encrypted_content", "") or ""
         rid = item.get("id", "") or ""
-        return with_raw(
-            Message(
-                role="assistant",
-                parts=[
-                    with_raw(
-                        ReasoningPart(
-                            visibility="redacted",
-                            text="",
-                            signature=f"cm1#{encrypted}@{rid}",
-                            encrypted_content=encrypted,
-                            reasoning_id=rid,
-                        ),
-                        item,
-                    ),
-                ],
-            ),
-            item,
+        return Message(
+            role="assistant",
+            parts=[
+                ReasoningPart(
+                    visibility="redacted",
+                    text="",
+                    signature=f"cm1#{encrypted}@{rid}",
+                    encrypted_content=encrypted,
+                    reasoning_id=rid,
+                ),
+            ],
         )
 
     if item_type == "item_reference":
         # Reference to another item by id — proxy can't resolve; preserve raw.
-        return with_raw(Message(role="user", parts=[TextPart(text="")]), item)
+        return Message(role="user", parts=[TextPart(text="")])
 
     return None
 
@@ -242,15 +215,12 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         ttype = t.get("type", "function")
         kind: Literal["function", "hosted"] = "function" if ttype == "function" else "hosted"
         tools.append(
-            with_raw(
-                Tool(
-                    name=t.get("name", "") or ttype,
-                    description=t.get("description", ""),
-                    input_schema=t.get("parameters", {}) or {},
-                    kind=kind,
-                    strict=bool(t.get("strict", False)),
-                ),
-                t,
+            Tool(
+                name=t.get("name", "") or ttype,
+                description=t.get("description", ""),
+                input_schema=t.get("parameters", {}) or {},
+                kind=kind,
+                strict=bool(t.get("strict", False)),
             )
         )
 
@@ -270,9 +240,8 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
 
     instructions = payload.get("instructions")
 
-    raw_extras = {k: v for k, v in payload.items() if k not in _REQUEST_TOP_LEVEL_KEYS}
-
     return CanonicalRequest(
+        source_format="openai_responses",
         model=payload.get("model", ""),
         messages=messages,
         system=instructions if isinstance(instructions, str) and instructions else None,
@@ -287,12 +256,12 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         reasoning=reasoning,
         stream=bool(payload.get("stream", False)),
         metadata=payload.get("metadata") or {},
-        raw_extras=raw_extras,
-        raw_extras_format="openai_responses",
+        openai=OpenAIParams.model_validate(payload),
+        untranslated=untranslated(payload, _TRANSLATED_FIELDS),
     )
 
 
-def render_request(ir: CanonicalRequest) -> dict[str, Any]:
+def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
     body: dict[str, Any] = {"model": ir.model, "input": []}
 
     if ir.system is not None:
@@ -385,13 +354,7 @@ def render_request(ir: CanonicalRequest) -> dict[str, Any]:
     if ir.tools:
         body["tools"] = [
             {
-                "type": (
-                    "function"
-                    if t.kind == "function"
-                    else (t._raw.get("type") or "function")
-                    if isinstance(t._raw, dict)
-                    else "function"
-                ),
+                "type": "function",
                 "name": t.name,
                 "description": t.description,
                 "parameters": t.input_schema or {"type": "object", "properties": {}},
@@ -420,8 +383,8 @@ def render_request(ir: CanonicalRequest) -> dict[str, Any]:
     if ir.stream:
         body["stream"] = True
 
-    for k, v in extras_for(ir, "openai_responses").items():
-        body.setdefault(k, v)
+    body.update(ir.openai.to_wire())
+    target.drop(*ir.untranslated)
 
     return body
 
@@ -463,29 +426,23 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
                     continue
                 ctype = c.get("type", "")
                 if ctype == "output_text":
-                    parts.append(with_raw(TextPart(text=c.get("text", "")), c))
+                    parts.append(TextPart(text=c.get("text", "")))
                 elif ctype == "refusal":
-                    parts.append(with_raw(RefusalPart(text=c.get("refusal", "")), c))
+                    parts.append(RefusalPart(text=c.get("refusal", "")))
             if parts:
-                output_messages.append(with_raw(Message(role="assistant", parts=parts), item))
+                output_messages.append(Message(role="assistant", parts=parts))
 
         elif item_type == "function_call":
             output_messages.append(
-                with_raw(
-                    Message(
-                        role="assistant",
-                        parts=[
-                            with_raw(
-                                ToolCallPart(
-                                    call_id=item.get("call_id", ""),
-                                    name=item.get("name", ""),
-                                    arguments_json_text=item.get("arguments", "") or "{}",
-                                ),
-                                item,
-                            ),
-                        ],
-                    ),
-                    item,
+                Message(
+                    role="assistant",
+                    parts=[
+                        ToolCallPart(
+                            call_id=item.get("call_id", ""),
+                            name=item.get("name", ""),
+                            arguments_json_text=item.get("arguments", "") or "{}",
+                        ),
+                    ],
                 )
             )
 
@@ -496,23 +453,17 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
             encrypted = item.get("encrypted_content", "") or ""
             rid = item.get("id", "") or ""
             output_messages.append(
-                with_raw(
-                    Message(
-                        role="assistant",
-                        parts=[
-                            with_raw(
-                                ReasoningPart(
-                                    visibility="redacted",
-                                    text="",
-                                    signature=f"cm1#{encrypted}@{rid}",
-                                    encrypted_content=encrypted,
-                                    reasoning_id=rid,
-                                ),
-                                item,
-                            ),
-                        ],
-                    ),
-                    item,
+                Message(
+                    role="assistant",
+                    parts=[
+                        ReasoningPart(
+                            visibility="redacted",
+                            text="",
+                            signature=f"cm1#{encrypted}@{rid}",
+                            encrypted_content=encrypted,
+                            reasoning_id=rid,
+                        ),
+                    ],
                 )
             )
 
@@ -533,15 +484,12 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
 
     usage_data = payload.get("usage")
 
-    return with_raw(
-        CanonicalResponse(
-            id=str(payload.get("id") or ""),
-            model=str(payload.get("model") or ""),
-            output_messages=output_messages,
-            stop=stop,
-            usage=usage_rules.from_responses(usage_data if isinstance(usage_data, dict) else {}),
-        ),
-        payload,
+    return CanonicalResponse(
+        id=str(payload.get("id") or ""),
+        model=str(payload.get("model") or ""),
+        output_messages=output_messages,
+        stop=stop,
+        usage=usage_rules.from_responses(usage_data if isinstance(usage_data, dict) else {}),
     )
 
 

@@ -8,14 +8,15 @@ from collections.abc import Mapping
 from typing import Any
 
 from rosetta import usage as usage_rules
-from rosetta.codecs.extras import extras_for
-from rosetta.ir.helpers import with_raw
+from rosetta.codecs.request_fields import untranslated
+from rosetta.codecs.target import RenderTarget
 from rosetta.ir.request import (
     CacheControl,
     CanonicalRequest,
     ContentPart,
     ImagePart,
     Message,
+    OpenAIParams,
     ReasoningConfig,
     ReasoningPart,
     RefusalPart,
@@ -28,8 +29,9 @@ from rosetta.ir.request import (
 from rosetta.ir.response import CanonicalResponse
 from rosetta.stop_reasons import from_chat, to_chat
 
-_REQUEST_TOP_LEVEL_KEYS = frozenset(
+_TRANSLATED_FIELDS = frozenset(
     {
+        *OpenAIParams.model_fields,
         "model",
         "messages",
         "tools",
@@ -51,27 +53,23 @@ def _parse_content_part(part: dict[str, Any]) -> ContentPart:
     part_type = part.get("type", "text")
     cc = CacheControl.from_wire(part.get("cache_control"))
     if part_type == "text":
-        return with_raw(TextPart(text=part.get("text", ""), cache_control=cc), part)
+        return TextPart(text=part.get("text", ""), cache_control=cc)
     if part_type == "image_url":
         url_data = part.get("image_url", {}) or {}
         url = url_data.get("url", "") if isinstance(url_data, dict) else str(url_data)
         if url.startswith("data:"):
             header, _, b64 = url[5:].partition(",")
             media_type = header.split(";")[0] or "image/png"
-            image = ImagePart(
+            return ImagePart(
                 source_type="base64", media_type=media_type, data=b64, cache_control=cc
             )
-            return with_raw(image, part)
-        image = ImagePart(source_type="url", media_type="image/png", data=url, cache_control=cc)
-        return with_raw(image, part)
+        return ImagePart(source_type="url", media_type="image/png", data=url, cache_control=cc)
     if part_type == "input_audio":
-        return with_raw(
-            TextPart(text="[Audio input not supported by target]", cache_control=cc), part
-        )
+        return TextPart(text="[Audio input not supported by target]", cache_control=cc)
     if part_type == "file":
         filename = part.get("filename", "file")
-        return with_raw(TextPart(text=f"[File attached: {filename}]", cache_control=cc), part)
-    return with_raw(TextPart(text=part.get("text") or str(part), cache_control=cc), part)
+        return TextPart(text=f"[File attached: {filename}]", cache_control=cc)
+    return TextPart(text=part.get("text") or str(part), cache_control=cc)
 
 
 def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
@@ -99,15 +97,12 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
             text = content if isinstance(content, str) else str(content)
             call_id = str(msg.get("tool_call_id") or msg.get("function_call_id") or "")
             parts.append(
-                with_raw(
-                    ToolResultPart(
-                        call_id=call_id,
-                        content_parts=[TextPart(text=text)],
-                    ),
-                    msg,
+                ToolResultPart(
+                    call_id=call_id,
+                    content_parts=[TextPart(text=text)],
                 )
             )
-            messages.append(with_raw(Message(role="tool", parts=parts), msg))
+            messages.append(Message(role="tool", parts=parts))
             continue
 
         if role == "assistant":
@@ -121,14 +116,11 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
             for tc in msg.get("tool_calls") or []:
                 func = tc.get("function", {}) or {}
                 parts.append(
-                    with_raw(
-                        ToolCallPart(
-                            call_id=tc.get("id", ""),
-                            name=func.get("name", ""),
-                            arguments_json_text=func.get("arguments", "") or "{}",
-                            cache_control=CacheControl.from_wire(tc.get("cache_control")),
-                        ),
-                        tc,
+                    ToolCallPart(
+                        call_id=tc.get("id", ""),
+                        name=func.get("name", ""),
+                        arguments_json_text=func.get("arguments", "") or "{}",
+                        cache_control=CacheControl.from_wire(tc.get("cache_control")),
                     )
                 )
 
@@ -140,7 +132,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
             if refusal:
                 parts.append(RefusalPart(text=str(refusal)))
 
-            messages.append(with_raw(Message(role="assistant", parts=parts), msg))
+            messages.append(Message(role="assistant", parts=parts))
             continue
 
         # user (default)
@@ -151,7 +143,7 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
                 if isinstance(item, dict):
                     parts.append(_parse_content_part(item))
         if parts:
-            messages.append(with_raw(Message(role="user", parts=parts), msg))
+            messages.append(Message(role="user", parts=parts))
 
     tools: list[Tool] = []
     for t in payload.get("tools") or []:
@@ -166,15 +158,12 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         ):
             params = {**params, "properties": {}}
         tools.append(
-            with_raw(
-                Tool(
-                    name=func.get("name", ""),
-                    description=func.get("description", ""),
-                    input_schema=params,
-                    strict=bool(t.get("strict", func.get("strict", False))),
-                    cache_control=CacheControl.from_wire(t.get("cache_control")),
-                ),
-                t,
+            Tool(
+                name=func.get("name", ""),
+                description=func.get("description", ""),
+                input_schema=params,
+                strict=bool(t.get("strict", func.get("strict", False))),
+                cache_control=CacheControl.from_wire(t.get("cache_control")),
             )
         )
 
@@ -192,9 +181,8 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
     else:
         stop_sequences = []
 
-    raw_extras = {k: v for k, v in payload.items() if k not in _REQUEST_TOP_LEVEL_KEYS}
-
     return CanonicalRequest(
+        source_format="openai_chat",
         model=payload.get("model", ""),
         messages=messages,
         system="\n\n".join(system_texts) if system_texts else None,
@@ -210,8 +198,8 @@ def parse_request(payload: dict[str, Any]) -> CanonicalRequest:
         reasoning=reasoning,
         stream=bool(payload.get("stream", False)),
         metadata={"user": payload["user"]} if isinstance(payload.get("user"), str) else {},
-        raw_extras=raw_extras,
-        raw_extras_format="openai_chat",
+        openai=OpenAIParams.model_validate(payload),
+        untranslated=untranslated(payload, _TRANSLATED_FIELDS),
     )
 
 
@@ -227,7 +215,7 @@ def _collapsible(parts: list[dict[str, Any]]) -> bool:
     return len(parts) == 1 and parts[0]["type"] == "text" and "cache_control" not in parts[0]
 
 
-def render_request(ir: CanonicalRequest) -> dict[str, Any]:
+def render_request(ir: CanonicalRequest, target: RenderTarget) -> dict[str, Any]:
     """Render the IR as a Chat Completions request body.
 
     Breakpoints the IR carries are written as `cache_control` on system and
@@ -365,13 +353,12 @@ def render_request(ir: CanonicalRequest) -> dict[str, Any]:
     if isinstance(ir.metadata.get("user"), str):
         body["user"] = ir.metadata["user"]
 
-    for k, v in extras_for(ir, "openai_chat").items():
-        body.setdefault(k, v)
+    body.update(ir.openai.to_wire())
+    target.drop(*ir.untranslated)
 
-    # Ask the upstream for a final usage-only chunk on streaming — OpenAI Chat
-    # servers emit it only when requested. A client-sent `stream_options`
-    # (arrives via raw_extras) keeps its own value; non-streaming never sets it.
-    if ir.stream and "stream_options" not in body:
+    # Chat servers send the usage chunk only when asked, and reject the field
+    # on a request that does not stream.
+    if ir.stream:
         body["stream_options"] = {"include_usage": True}
 
     return body
@@ -441,13 +428,10 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
     for tc in msg.get("tool_calls") or []:
         func = tc.get("function", {}) or {}
         parts.append(
-            with_raw(
-                ToolCallPart(
-                    call_id=tc.get("id", ""),
-                    name=func.get("name", ""),
-                    arguments_json_text=func.get("arguments", "") or "{}",
-                ),
-                tc,
+            ToolCallPart(
+                call_id=tc.get("id", ""),
+                name=func.get("name", ""),
+                arguments_json_text=func.get("arguments", "") or "{}",
             )
         )
 
@@ -460,15 +444,12 @@ def parse_response(payload: dict[str, Any]) -> CanonicalResponse:
     finish = choice.get("finish_reason", "") or ""
     usage_data = payload.get("usage")
 
-    return with_raw(
-        CanonicalResponse(
-            id=str(payload.get("id") or ""),
-            model=str(payload.get("model") or ""),
-            output_messages=output_messages,
-            stop=from_chat(finish, has_tool_calls=bool(msg.get("tool_calls"))),
-            usage=usage_rules.from_chat(usage_data if isinstance(usage_data, dict) else {}),
-        ),
-        payload,
+    return CanonicalResponse(
+        id=str(payload.get("id") or ""),
+        model=str(payload.get("model") or ""),
+        output_messages=output_messages,
+        stop=from_chat(finish, has_tool_calls=bool(msg.get("tool_calls"))),
+        usage=usage_rules.from_chat(usage_data if isinstance(usage_data, dict) else {}),
     )
 
 
@@ -513,7 +494,7 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
     if refusal_text:
         message["refusal"] = refusal_text
 
-    result: dict[str, Any] = {
+    return {
         "id": ir.id or f"chatcmpl-{uuid.uuid4().hex}",
         "object": "chat.completion",
         "created": int(time.time()),
@@ -527,9 +508,3 @@ def render_response(ir: CanonicalResponse) -> dict[str, Any]:
         ],
         "usage": usage_rules.to_chat(ir.usage),
     }
-    # Carry through provider-specific response fields when present in _raw.
-    raw: dict[str, Any] = ir._raw if hasattr(ir, "_raw") and isinstance(ir._raw, dict) else {}
-    for field in ("system_fingerprint", "service_tier", "store"):
-        if field in raw:
-            result[field] = raw[field]
-    return result
